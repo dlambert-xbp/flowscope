@@ -140,6 +140,8 @@ We extend `goflow2` parsers as a base; every parsed record funnels into a single
 - Falls back to SNMP automatically if a device does not advertise gNMI
 - Dial-out collector for vendors that prefer push-from-device
 
+**The fleet is multi-vendor.** Arista EOS is the majority and the first gNMI target; Cisco (IOS-XR / NX-OS / IOS-XE, where gNMI is available) follows. Check Point and other platforms without usable streaming telemetry stay on SNMP, with vendor-specific health MIBs where the standard ones fall short. A device is never second-class in the UI because of how its data arrives — the source is a label on the chart, not a different screen.
+
 ### 4.4 BGP state
 
 Two acquisition paths, in preference order:
@@ -155,11 +157,13 @@ Enrichment happens **once, at ingest**, and is stored on the record — never co
 
 | Enrichment | Source | Stored as |
 |---|---|---|
-| Country / city (src + dst) | Offline GeoIP database file (MaxMind GeoLite2 or DB-IP), refreshed on a schedule | Columns on the flow and in rollups |
+| Country / city (src + dst) | Offline GeoIP database file — **DB-IP Lite** (free, no account; CC BY 4.0, so the UI carries an attribution), refreshed monthly. MaxMind GeoLite2 or a commercial database are drop-in alternatives. | Columns on the flow and in rollups |
 | ASN + organisation (src + dst) | Offline ASN database file; BGP-learned origin AS where available | Columns on the flow and in rollups |
 | Site / application / zone tags | Operator-defined subnet → tag mappings (Settings) | Columns on the flow and in rollups |
 | Exporter + interface names | Device inventory (SNMP / gNMI) | Joined at query time from a dictionary |
-| Hostnames (rDNS) | Background resolver against the customer's DNS, cached in a ClickHouse dictionary table with TTL | Dictionary lookup; searchable (`*.amazonaws.com`) |
+| Hostnames | In priority order: operator-maintained IP / subnet → name mappings (edited in Settings, bulk CSV import); device inventory (sysName and interface addresses of every polled device); optional IPAM / DHCP export import; reverse DNS last, best-effort | ClickHouse dictionary; searchable (`*.amazonaws.com`, `*-sql-*`) |
+
+**Most internal addresses have no PTR records**, so reverse DNS cannot be the primary hostname source for internal traffic — it is a bonus for the addresses that do resolve (mostly public ones). The names that matter for troubleshooting come from what the organisation already knows: its devices, its subnets and its address management. Every hostname shown in the UI says where it came from.
 
 Rules:
 
@@ -371,39 +375,43 @@ Multi-region active/active federation is in scope (Phase 4) — we accepted that
 
 Delivered and running in production on a single appliance: sFlow v5 / NetFlow v5 / v9 / IPFIX ingest, ClickHouse storage, the REST api, SNMP v2c/v3 with an encrypted credential store, device inventory and health, LLDP topology, BGP peers via SNMP, the alert engine with webhooks, API tokens and OIDC, and a Helm chart.
 
-Not yet built, despite being described above: the gNMI service, the WebSocket push stream, the OpenAPI spec and generated TS client, rollup tables, sampling-rate scaling, and enrichment beyond on-demand rDNS. The phases below are ordered so that each one makes the next one trustworthy.
+Not yet built, despite being described above: the gNMI service, the WebSocket push stream, the OpenAPI spec and generated TS client, rollup tables, sampling-rate scaling, and enrichment beyond on-demand rDNS.
 
-### Phase 1 — *Stabilise*
+**Priority (decided December 2026): stabilise first, then Monitoring, then Flows.** Monitoring rides mostly on counters and device telemetry, which are already authoritative, so it does not have to wait for the flow-side rollups and enrichment.
+
+### Phase 1 — *Stabilise* (in progress)
 - Alert rules declare their own evaluation interval; expensive rules (7-day baselines) stop running back-to-back and starving ClickHouse
-- SNMP discovery reads the small `exporter_health` table, not a day of raw flows
+- SNMP exporter discovery stops re-scanning a day of raw flows on every tick
 - UI refresh discipline (§5.1): no global 2 s polling; settings edits are never overwritten; rDNS is not re-requested every refresh
-- Fix broken health endpoints; every panel shows errors instead of looking empty
+- Fix broken health endpoints and OIDC routing; every panel shows errors instead of looking empty
+- No silent failures: UDP buffer drops, failed batch inserts, dead listeners counted and shown
 - Security baseline: API auth on, ClickHouse credentials locked down, TLS at the edge, management ports firewalled
-- CI gates actually running (lint toolchain, race tests, integration tests, e2e)
+- Reproducible builds and a repeatable deploy of the appliance; CI gates actually running (lint, race tests, integration tests, e2e)
 
-### Phase 2 — *Numbers you can trust*
+### Phase 2 — *Monitoring workspace + streaming telemetry*
+- Monitoring home (replaces Overview), fleet-wide interfaces, device detail, topology overlays (§5.3)
+- Multi-vendor health: Arista, Cisco, Check Point and the rest of the fleet via SNMP, with vendor MIBs where needed (§4.3)
+- gNMI dial-in for Arista first, then Cisco; dial-out; auto-promotion from SNMP when gNMI is available
+- Baselines and topology-aware root-cause grouping in the alert engine
+- Capacity forecasting
+
+### Phase 3 — *Numbers you can trust (flows)*
 - Sampling-rate scaling for sampled sources
 - 1-minute / 1-hour rollup tables; dashboards read rollups (§3.3)
-- No silent failures: UDP buffer drops, failed batch inserts, dead listeners and timestamp clamps all counted and shown
+- Timestamp sanity (clamp and count exporter clock skew)
 - Retention settings that match the TTLs actually applied
 
-### Phase 3 — *Enrichment*
-- GeoIP + ASN at ingest from offline databases (§4.5)
-- Background rDNS resolver into a searchable hostname dictionary
+### Phase 4 — *Enrichment*
+- GeoIP + ASN at ingest from DB-IP Lite (§4.5)
+- Hostname dictionary: operator mappings + CSV import, device inventory, optional IPAM import, rDNS best-effort
 - Operator-defined subnet → site / application / zone tags
 - Device and interface names everywhere an ID appears today
 
-### Phase 4 — *Flows workspace*
+### Phase 5 — *Flows workspace*
 - Explore / filter-in-place / investigate-any-flow / saved searches (§5.2)
 - Graphing: any-dimension group-by, Sankey, world map, compare-to-previous-period, sparklines, brush-to-zoom
 - WebSocket live stream for live panels and live tail
 - OpenAPI spec + generated TS client, contract-tested in CI
-
-### Phase 5 — *Monitoring workspace + streaming telemetry*
-- Monitoring home, fleet-wide interfaces, device detail, topology overlays (§5.3)
-- gNMI dial-in subscriptions (openconfig/gnmic), then dial-out; auto-promotion from SNMP when gNMI is available
-- Baselines and topology-aware root-cause grouping in the alert engine
-- Capacity forecasting
 
 ### Phase 6 — *Scale and federation*
 - Multi-node ClickHouse, multiple ingest replicas behind the UDP LB, cold tier to blob storage
