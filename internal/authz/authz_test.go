@@ -449,3 +449,53 @@ func TestBypassFiresWhenTokensStoreIsNil(t *testing.T) {
 		t.Errorf("status = %d, want 204", w.Code)
 	}
 }
+
+/* ------------- OIDC configured closes the unauth bypass ------------- */
+
+// When OIDC sessions are configured, auth IS configured: a request with
+// no (or an invalid) session cookie and no token must be rejected even
+// if no shared token or API token exists. Pre-fix, it fell through to
+// the bypass and was granted admin.
+func TestBypassDoesNotFireWhenSessionsConfigured(t *testing.T) {
+	for _, sessErr := range []error{ErrSessionInvalid, errors.New("no cookie")} {
+		tk := &fakeTokens{activeCount: 0}
+		cfg := Config{Tokens: tk, Sessions: &fakeSession{err: sessErr}}
+		mw := cfg.RequireRead()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("handler must not run: OIDC configured, no credential presented")
+		}))
+		w := httptest.NewRecorder()
+		mw.ServeHTTP(w, readReq(""))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("sessErr=%v: status = %d, want 401", sessErr, w.Code)
+		}
+	}
+}
+
+// Same with a nil token store (the other shape bypassActive accepts).
+func TestBypassDoesNotFireWhenSessionsConfiguredNilStore(t *testing.T) {
+	cfg := Config{Sessions: &fakeSession{err: ErrSessionInvalid}}
+	mw := cfg.RequireAdmin()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler must not run")
+	}))
+	w := httptest.NewRecorder()
+	mw.ServeHTTP(w, req(""))
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", w.Code)
+	}
+}
+
+// Shared-token comparison must still reject a value that shares a
+// prefix with, or is a prefix of, the real token.
+func TestSharedTokenPrefixRejected(t *testing.T) {
+	cfg := Config{SharedToken: "s3cret-token"}
+	for _, bad := range []string{"s3cret", "s3cret-token-x", "S3CRET-TOKEN"} {
+		mw := cfg.RequireRead()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("handler must not run for %q", bad)
+		}))
+		w := httptest.NewRecorder()
+		mw.ServeHTTP(w, readReq(bad))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("token %q: status = %d, want 401", bad, w.Code)
+		}
+	}
+}

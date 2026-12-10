@@ -227,12 +227,17 @@ FROM (
     SELECT
         exporter,
         ifindex,
-        intDiv(toInt64(max(in_octets) - min(in_octets) + max(out_octets) - min(out_octets)) * 8,
+        intDiv(toInt64((argMax(in_octets, ts)  - argMin(in_octets, ts))
+                     + (argMax(out_octets, ts) - argMin(out_octets, ts))) * 8,
                greatest(toInt64(?), 1)) AS bps
     FROM iface_counter_samples
     WHERE ts >= now() - INTERVAL ? SECOND` + scopeFrag + `
     GROUP BY exporter, ifindex
-    HAVING max(in_octets) >= min(in_octets) AND max(out_octets) >= min(out_octets)
+    -- latest < earliest means the counter reset (reboot) or wrapped in
+    -- the window: skip. max >= min would be a tautology and let a
+    -- reset produce a ~full-counter-range "delta".
+    HAVING argMax(in_octets, ts)  >= argMin(in_octets, ts)
+       AND argMax(out_octets, ts) >= argMin(out_octets, ts)
 ) AS s
 INNER JOIN (
     SELECT
@@ -366,18 +371,19 @@ FROM (
         exporter,
         ifindex,
         toInt64(
-            (max(in_errors)   - min(in_errors))   +
-            (max(out_errors)  - min(out_errors))  +
-            (max(in_discards) - min(in_discards)) +
-            (max(out_discards)- min(out_discards))
+            (argMax(in_errors, ts)    - argMin(in_errors, ts))    +
+            (argMax(out_errors, ts)   - argMin(out_errors, ts))   +
+            (argMax(in_discards, ts)  - argMin(in_discards, ts))  +
+            (argMax(out_discards, ts) - argMin(out_discards, ts))
         ) AS errs
     FROM iface_counter_samples
     WHERE ts >= now() - INTERVAL ? SECOND` + scopeFrag + `
     GROUP BY exporter, ifindex
-    HAVING max(in_errors)   >= min(in_errors)
-       AND max(out_errors)  >= min(out_errors)
-       AND max(in_discards) >= min(in_discards)
-       AND max(out_discards)>= min(out_discards)
+    -- latest < earliest = counter reset / wrap in window: skip.
+    HAVING argMax(in_errors, ts)    >= argMin(in_errors, ts)
+       AND argMax(out_errors, ts)   >= argMin(out_errors, ts)
+       AND argMax(in_discards, ts)  >= argMin(in_discards, ts)
+       AND argMax(out_discards, ts) >= argMin(out_discards, ts)
 ) AS c
 LEFT JOIN (
     SELECT

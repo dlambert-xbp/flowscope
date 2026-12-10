@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
 // Severity values. Stable strings — reused as Prometheus labels and
@@ -74,7 +76,7 @@ type Engine struct {
 	mu      sync.Mutex
 	rules   []Rule    // guarded by mu
 	version time.Time // max(updated_at) at the time `rules` was last loaded
-	open    map[string]openAlert // key = instance_id|scope|group_key (or rule_id| when no instance)
+	open    map[string]openAlert // guarded by mu; key = instance_id|scope|group_key (or rule_id| when no instance)
 }
 
 type openAlert struct {
@@ -147,8 +149,18 @@ func (e *Engine) WithInstanceSource(src InstanceSettingsSource, registry Templat
 // Run blocks until ctx is cancelled. On the first tick it reconciles
 // open state from the existing ledger so a restart doesn't dupe
 // already-open alerts.
+//
+// Run may be called again on the same Engine after a previous Run
+// returned (cmd/alert re-runs it on every leadership term). Open state
+// is rebuilt from the ledger each time: anything held in memory from a
+// previous term is stale, since another replica may have opened or
+// closed alerts while this one was a follower.
 func (e *Engine) Run(ctx context.Context) error {
-	if err := e.bootstrapOpenState(ctx); err != nil {
+	e.mu.Lock()
+	e.open = make(map[string]openAlert)
+	err := e.bootstrapOpenState(ctx)
+	e.mu.Unlock()
+	if err != nil {
 		slog.Warn("alerteng: bootstrap open state failed", "err", err)
 	}
 	t := time.NewTicker(e.tick)
@@ -225,11 +237,19 @@ func (e *Engine) evaluate(ctx context.Context) {
 	defer e.mu.Unlock()
 
 	currentlyViolating := make(map[string]bool, len(e.open))
+	// failedOwners holds the key owners whose rule errored this tick.
+	// A failed evaluation says nothing about whether the condition
+	// cleared, so their open alerts must be held, not auto-closed —
+	// otherwise a ClickHouse slowdown closes (and later re-opens and
+	// re-notifies) every open alert.
+	failedOwners := make(map[string]bool)
 
 	for _, r := range e.rules {
 		violations, err := r.Evaluate(ctx, e.conn)
 		if err != nil {
 			slog.Warn("alerteng: rule failed", "rule", r.ID(), "err", err)
+			obs.AlertRuleEvalFailuresTotal.WithLabelValues(r.ID()).Inc()
+			failedOwners[keyOwner(r)] = true
 			continue
 		}
 		instanceID := instanceIDOf(r)
@@ -279,6 +299,9 @@ func (e *Engine) evaluate(ctx context.Context) {
 	for key, oa := range e.open {
 		if currentlyViolating[key] {
 			continue
+		}
+		if owner, _, _ := splitAlertKey(key); failedOwners[owner] {
+			continue // rule errored this tick: state unknown, hold
 		}
 		if oa.clearedAt.IsZero() {
 			oa.clearedAt = now

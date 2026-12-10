@@ -46,7 +46,7 @@ spec:
             # hostname; here we derive from the chart's release name
             # so a non-default release name still resolves.
             - name: FLOWSCOPE_INGEST_HEALTH_URL
-              value: "http://{{ include "flowscope.fullname" . }}-ingest:9100/health/ingest"
+              value: "http://{{ include "flowscope.fullname" . }}-ingest-metrics:9100/health/ingest"
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
             {{- range $k, $v := .Values.api.env }}
             - name: {{ $k }}

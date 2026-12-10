@@ -247,4 +247,17 @@ var (
 			Help: "1 if this replica currently holds the alert leader lease, 0 otherwise.",
 		},
 	)
+
+	// AlertRuleEvalFailuresTotal counts rule evaluations that returned
+	// an error (typically a ClickHouse query failure). Labelled by
+	// template rule_id — a bounded set — not by instance id. While a
+	// rule is failing, the engine holds its open alerts as-is rather
+	// than auto-closing them.
+	AlertRuleEvalFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_alert_rule_eval_failures_total",
+			Help: "Alert rule evaluations that failed; open alerts for the rule are held, not closed.",
+		},
+		[]string{"rule"},
+	)
 )

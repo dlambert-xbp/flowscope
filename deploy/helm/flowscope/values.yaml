@@ -118,8 +118,16 @@ ingest:
     tag: ""
   service:
     type: LoadBalancer
+    # Local keeps exporter source IPs (required: NetFlow identifies the
+    # exporter by UDP source). Only applied for LoadBalancer/NodePort.
+    externalTrafficPolicy: Local
+    # Restrict which networks may send flows, e.g. ["10.0.0.0/8"].
+    # Empty = no restriction at the LB (rely on NSG / allowlist).
+    loadBalancerSourceRanges: []
     netflowPort: 2055
     sflowPort: 6343
+    # NOTE: cmd/ingest has no dedicated IPFIX listener; IPFIX is parsed
+    # on the netflow port. Point IPFIX exporters at netflowPort.
     ipfixPort: 4739
   resources:
     requests:
@@ -128,10 +136,8 @@ ingest:
     limits:
       cpu: 2000m
       memory: 1Gi
-  env:
-    FLOWSCOPE_NETFLOW_PORT: "2055"
-    FLOWSCOPE_SFLOW_PORT: "6343"
-    FLOWSCOPE_IPFIX_PORT: "4739"
+  # Listener addresses are derived from service.*Port in the template.
+  env: {}
 
 # alert runs the rule engine + webhook dispatcher. Both loops are
 # wrapped in a ClickHouse-backed leader lease (P0 #5,
