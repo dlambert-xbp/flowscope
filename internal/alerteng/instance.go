@@ -65,6 +65,16 @@ func NewInstanceRule(tpl Template, inst settings.AlertRuleInstance) InstanceRule
 // open-alerts on it.
 func (r InstanceRule) InstanceID() string { return r.instanceID }
 
+// MinInterval forwards the template's IntervalRule cadence (0 when the
+// template doesn't declare one) so wrapping a template in an instance
+// doesn't silently make an expensive rule run every tick.
+func (r InstanceRule) MinInterval() time.Duration {
+	if ir, ok := r.tpl.(IntervalRule); ok {
+		return ir.MinInterval()
+	}
+	return 0
+}
+
 // TemplateID delegates to the underlying template.
 func (r InstanceRule) TemplateID() string { return r.tpl.ID() }
 

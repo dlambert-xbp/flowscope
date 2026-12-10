@@ -63,6 +63,24 @@ type Rule interface {
 	Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error)
 }
 
+// IntervalRule is implemented by rules too expensive to evaluate on
+// every tick (e.g. a 7-day baseline scan). The engine evaluates such a
+// rule at most once per MinInterval; on the ticks in between its open
+// alerts are held exactly as for a failed evaluation — no heartbeat,
+// no auto-close — because the engine has no new information about it.
+// A return value <= 0 means "every tick".
+type IntervalRule interface {
+	MinInterval() time.Duration
+}
+
+// minIntervalOf returns r's MinInterval, or 0 when r doesn't declare one.
+func minIntervalOf(r Rule) time.Duration {
+	if ir, ok := r.(IntervalRule); ok {
+		return ir.MinInterval()
+	}
+	return 0
+}
+
 // Engine evaluates Rules on a tick and writes alert_events rows.
 type Engine struct {
 	conn            driver.Conn
@@ -77,6 +95,9 @@ type Engine struct {
 	rules   []Rule    // guarded by mu
 	version time.Time // max(updated_at) at the time `rules` was last loaded
 	open    map[string]openAlert // guarded by mu; key = instance_id|scope|group_key (or rule_id| when no instance)
+	// lastEval records when each IntervalRule (keyed by keyOwner) was
+	// last evaluated, successful or not. Guarded by mu. Lazily created.
+	lastEval map[string]time.Time
 }
 
 type openAlert struct {
@@ -158,6 +179,7 @@ func (e *Engine) WithInstanceSource(src InstanceSettingsSource, registry Templat
 func (e *Engine) Run(ctx context.Context) error {
 	e.mu.Lock()
 	e.open = make(map[string]openAlert)
+	e.lastEval = make(map[string]time.Time) // new term: evaluate every rule on the first tick
 	err := e.bootstrapOpenState(ctx)
 	e.mu.Unlock()
 	if err != nil {
@@ -242,9 +264,26 @@ func (e *Engine) evaluate(ctx context.Context) {
 	// cleared, so their open alerts must be held, not auto-closed —
 	// otherwise a ClickHouse slowdown closes (and later re-opens and
 	// re-notifies) every open alert.
+	//
+	// Rules skipped this tick because of their MinInterval go in the
+	// same map: the engine learned nothing new about them either.
 	failedOwners := make(map[string]bool)
+	if e.lastEval == nil {
+		e.lastEval = make(map[string]time.Time)
+	}
 
 	for _, r := range e.rules {
+		if iv := minIntervalOf(r); iv > 0 {
+			owner := keyOwner(r)
+			if last, ok := e.lastEval[owner]; ok && now.Sub(last) < iv {
+				failedOwners[owner] = true
+				continue
+			}
+			// Recorded before evaluating so a rule that keeps failing
+			// (e.g. timing out) is also rate-limited, not retried
+			// every tick.
+			e.lastEval[owner] = now
+		}
 		violations, err := r.Evaluate(ctx, e.conn)
 		if err != nil {
 			slog.Warn("alerteng: rule failed", "rule", r.ID(), "err", err)

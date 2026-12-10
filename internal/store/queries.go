@@ -203,7 +203,7 @@ func QueryStorageHealth(ctx context.Context, conn driver.Conn) (StorageHealth, e
 	// actually retained.
 	row := conn.QueryRow(ctx, `
 SELECT
-    coalesce(toUnixTimestamp(now()) - toUnixTimestamp(max(observed)), 0) AS lag_seconds,
+    coalesce(toFloat64(toUnixTimestamp(now()) - toUnixTimestamp(max(observed))), 0) AS lag_seconds,
     coalesce(countIf(observed >= now() - INTERVAL 60 SECOND) / 60.0, 0) AS rate_recent,
     coalesce(countIf(observed >= now() - INTERVAL 60 SECOND), 0) AS rows_60s,
     coalesce(max(observed), toDateTime(0)) AS newest
@@ -235,7 +235,7 @@ WHERE database = currentDatabase()
 	// estimate (replicated/sharded clusters report partial values),
 	// fine for the Storage panel.
 	rows, err := conn.Query(ctx, `
-SELECT name, total_rows
+SELECT name, ifNull(total_rows, 0) AS total_rows
 FROM system.tables
 WHERE database = currentDatabase()
   AND name IN ('flows', 'iface_counter_samples', 'device_inventory')`)

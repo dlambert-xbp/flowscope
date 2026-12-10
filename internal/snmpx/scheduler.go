@@ -58,7 +58,20 @@ type Scheduler struct {
 	// flow-discovered-but-uncredentialed exporter burns N SNMP probes
 	// (N = discovery profiles) every dispatch tick forever.
 	autoBindNextAttempt map[string]time.Time
+
+	// flowExporters caches the exporters found by the 24 h scan of the
+	// flows table; flowExportersAt is when that scan ran. Guarded by mu.
+	flowExporters   []string
+	flowExportersAt time.Time
 }
+
+// flowExportersTTL bounds how often discovery re-scans a day of raw
+// flows for distinct exporters. That scan cost ~8 s of ClickHouse time
+// on the production appliance and ran on every dispatch tick. A brand
+// new flow-only exporter is now picked up within this TTL; exporters
+// with a credential binding or an operator walk-request are still
+// picked up on the next tick, because those sources are not cached.
+const flowExportersTTL = 15 * time.Minute
 
 // autoBindRetryAfter is how long to wait before re-attempting auto-bind
 // for an exporter whose every discovery-flagged profile failed. 10 min
@@ -614,6 +627,7 @@ func stringsContains(s, substr string) bool {
 
 // discoverExporters returns the union of:
 //   - exporters seen in the flows table over the last 24 hours
+//     (cached for flowExportersTTL; see flowExportersCached)
 //   - exporters configured in the credential store (so a brand-new
 //     binding gets walked on the next tick rather than waiting for
 //     the device to also start sending flows)
@@ -622,24 +636,12 @@ func stringsContains(s, substr string) bool {
 // Order is not meaningful; duplicates are collapsed via a set.
 func (s *Scheduler) discoverExporters(ctx context.Context, forced map[string]time.Time) ([]string, error) {
 	seen := make(map[string]struct{}, 32)
-	const q = `
-SELECT DISTINCT IPv6NumToString(exporter)
-FROM flows
-WHERE observed >= now() - INTERVAL 1 DAY`
-	rows, err := s.conn.Query(ctx, q)
+	flowExps, err := s.flowExportersCached(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("snmp: discover query: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		seen[unmap4in6(raw)] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	for _, exp := range flowExps {
+		seen[exp] = struct{}{}
 	}
 
 	if s.creds != nil {
@@ -662,6 +664,53 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	for exp := range seen {
 		out = append(out, exp)
 	}
+	return out, nil
+}
+
+// flowExportersCached returns the distinct exporters seen in flows over
+// the last 24 h, re-running the scan at most once per flowExportersTTL.
+// A failed scan is returned as an error and is not cached, so the next
+// tick retries it (the behaviour before caching). The returned slice is
+// shared with the cache and must be treated as read-only.
+//
+// Why not exporter_health (a much smaller table)? It does not record
+// NetFlow v5 exporters, and it keys sFlow by UDP source rather than the
+// agent address the flows table uses, so switching would change which
+// addresses get walked.
+func (s *Scheduler) flowExportersCached(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	if !s.flowExportersAt.IsZero() && time.Since(s.flowExportersAt) < flowExportersTTL {
+		cached := s.flowExporters
+		s.mu.Unlock()
+		return cached, nil
+	}
+	s.mu.Unlock()
+
+	const q = `
+SELECT DISTINCT IPv6NumToString(exporter)
+FROM flows
+WHERE observed >= now() - INTERVAL 1 DAY`
+	rows, err := s.conn.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("snmp: discover query: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, unmap4in6(raw))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.flowExporters = out
+	s.flowExportersAt = time.Now()
+	s.mu.Unlock()
 	return out, nil
 }
 
