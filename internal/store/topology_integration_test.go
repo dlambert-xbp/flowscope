@@ -7,7 +7,7 @@
 // Run with:
 //
 //	go test -tags=integration ./internal/store/...
-package store
+package store_test
 
 import (
 	"context"
@@ -18,6 +18,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/dlambert-xbp/flowscope/internal/store"
 	"github.com/dlambert-xbp/flowscope/test/integration"
 )
 
@@ -120,7 +121,7 @@ func TestQueryTopology_Empty(t *testing.T) {
 	t.Cleanup(h.Cleanup)
 	// Don't bother truncating — empty container is already clean.
 
-	resp, err := QueryTopology(ctx, h.Conn)
+	resp, err := store.QueryTopology(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("QueryTopology: %v", err)
 	}
@@ -171,7 +172,7 @@ func TestQueryTopology_BidirectionalDedup(t *testing.T) {
 		},
 	})
 
-	resp, err := QueryTopology(ctx, h.Conn)
+	resp, err := store.QueryTopology(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("QueryTopology: %v", err)
 	}
@@ -221,7 +222,7 @@ func TestQueryTopology_DiscoveredOnly(t *testing.T) {
 		},
 	})
 
-	resp, err := QueryTopology(ctx, h.Conn)
+	resp, err := store.QueryTopology(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("QueryTopology: %v", err)
 	}
@@ -272,7 +273,7 @@ func TestQueryTopology_ReachabilityJoin(t *testing.T) {
 		},
 	})
 
-	resp, err := QueryTopology(ctx, h.Conn)
+	resp, err := store.QueryTopology(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("QueryTopology: %v", err)
 	}
@@ -326,7 +327,7 @@ func TestQueryTopology_SysLocation(t *testing.T) {
 		},
 	})
 
-	resp, err := QueryTopology(ctx, h.Conn)
+	resp, err := store.QueryTopology(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("QueryTopology: %v", err)
 	}

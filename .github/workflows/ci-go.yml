@@ -50,19 +50,23 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: golangci-lint
-        # No .golangci.yml in the repo today — the action falls back to
-        # the linter's default enabled set. A project-level config would
-        # be a good follow-up (see PR body).
-        uses: golangci/golangci-lint-action@1b6671e713fd51c7f28eb88acf29c9bf3c2eb15f # v6.5.0
-        with:
-          version: v1.62.2
-
       - name: go test -race (unit)
         # -race forces CGO, which is available on ubuntu-latest by default.
         # `-coverprofile` is cheap and gives us an artifact for trend lines.
+        # Runs before lint so a lint failure can never skip the race gate.
         run: |
           go test -race -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: golangci-lint
+        # No .golangci.yml in the repo today — the linter's default set
+        # (errcheck, govet, ineffassign, staticcheck, unused) applies.
+        # v1.x was built with Go 1.23 and refuses a go1.25 module (exit 3),
+        # so lint never actually ran. only-new-issues gates on the diff;
+        # the pre-existing backlog (~29 findings) is a follow-up.
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          only-new-issues: true
 
       - name: Upload coverage artifact
         if: always()
