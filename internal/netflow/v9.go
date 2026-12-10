@@ -350,7 +350,15 @@ func parseIPFIXTemplates(cache *TemplateCache, exporter netip.Addr, domainID uin
 		tplID := binary.BigEndian.Uint16(body[off : off+2])
 		fieldCount := binary.BigEndian.Uint16(body[off+2 : off+4])
 		off += 4
-		fields := make([]TemplateField, 0, fieldCount)
+		// fieldCount is wire-controlled; each field is ≥4 bytes, so
+		// the remaining body bounds the real count. Cap the capacity
+		// hint so a tiny set claiming 0xFFFF fields can't force a
+		// 512 KB allocation (the loop below still detects truncation).
+		capHint := int(fieldCount)
+		if maxFields := (len(body) - off) / 4; capHint > maxFields {
+			capHint = maxFields
+		}
+		fields := make([]TemplateField, 0, capHint)
 		ok := true
 		for i := uint16(0); i < fieldCount; i++ {
 			if off+4 > len(body) {

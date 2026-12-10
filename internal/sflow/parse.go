@@ -595,7 +595,17 @@ func parseCountersSample(body []byte, exporter netip.Addr, expanded bool) ([]rec
 	numRecords := binary.BigEndian.Uint32(body[off : off+4])
 	off += 4
 
-	out := make([]record.CounterSample, 0, numRecords)
+	// numRecords is attacker-controlled (uint32 off the wire). Never
+	// size an allocation from it directly: every record carries at
+	// least an 8-byte (type, length) header, so the remaining body
+	// bounds how many can actually be present. Without this cap a
+	// 48-byte datagram claiming 0xFFFFFFFF records requests ~0.5 TB
+	// and the runtime aborts the whole ingest process.
+	capHint := numRecords
+	if maxRecs := uint32((len(body) - off) / 8); capHint > maxRecs {
+		capHint = maxRecs
+	}
+	out := make([]record.CounterSample, 0, capHint)
 	for i := uint32(0); i < numRecords; i++ {
 		if off+8 > len(body) {
 			return out, ErrTruncated

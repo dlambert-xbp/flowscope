@@ -17,8 +17,13 @@ services:
     container_name: flowscope-clickhouse
     restart: unless-stopped
     ports:
-      - "8123:8123"   # HTTP interface
-      - "9000:9000"   # native TCP
+      # Loopback only: the services reach ClickHouse over the compose
+      # network (clickhouse:9000), so the host ports exist just for
+      # local tooling. Publishing on 0.0.0.0 exposed the database (and
+      # the passwordless `default` user) to anything that can reach
+      # the host.
+      - "127.0.0.1:8123:8123"   # HTTP interface
+      - "127.0.0.1:9000:9000"   # native TCP
     ulimits:
       nofile:
         soft: 262144

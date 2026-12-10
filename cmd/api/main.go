@@ -280,44 +280,7 @@ func run() error {
 		r.Post("/api/devices/{exporter}/snmp/walk", h.requestSnmpWalk)
 	})
 
-	// Settings reads stay on the proxy-trust path for now — the
-	// Settings UI is operator-only and the writes (below) already
-	// require X-Auth-Token. Folding settings GETs under RequireRead
-	// is a follow-up so this PR stays scoped to flow / alert / topo
-	// reads.
-	r.Get("/api/settings/general", h.listGeneralSettings)
-	r.Get("/api/settings/exporters/allowlist", h.listAllowlist)
-	r.Get("/api/settings/tokens", h.listTokens)
-	r.Get("/api/settings/audit", h.listAudit)
-	r.Get("/api/settings/alert-rules", h.listAlertRules)
-	r.Get("/api/settings/integrations/webhooks", h.listWebhooks)
-	r.Get("/api/settings/oidc", h.getOIDC)
-	r.Get("/api/settings/advanced", h.listAdvanced)
-	r.Group(func(r chi.Router) {
-		r.Use(authCfg.RequireWrite())
-		r.Put("/api/services/custom", h.putCustomService)
-		r.Put("/api/services/custom/{id}", h.putCustomService)
-		r.Delete("/api/services/custom/{id}", h.deleteCustomService)
-		r.Put("/api/settings/general/{name}", h.putGeneralSetting)
-		r.Put("/api/settings/exporters/allowlist/{exporter}", h.putAllowlist)
-		r.Delete("/api/settings/exporters/allowlist/{exporter}", h.deleteAllowlist)
-		r.Put("/api/settings/alert-rules/{id}", h.putAlertRule)
-		r.Post("/api/alerts/instances", h.createAlertInstance)
-		r.Put("/api/alerts/instances/{id}", h.updateAlertInstance)
-		r.Delete("/api/alerts/instances/{id}", h.deleteAlertInstance)
-		r.Post("/api/alerts/instances/{id}/preview", h.previewAlertInstance)
-		r.Post("/api/alerts/instances/preview", h.previewAlertInstanceDryRun)
-		r.Put("/api/settings/integrations/webhooks", h.putWebhook)
-		r.Put("/api/settings/integrations/webhooks/{id}", h.putWebhook)
-		r.Delete("/api/settings/integrations/webhooks/{id}", h.deleteWebhook)
-		r.Post("/api/settings/integrations/webhooks/{id}/test", h.testWebhook)
-		r.Put("/api/settings/oidc", h.putOIDC)
-	})
-	r.Group(func(r chi.Router) {
-		r.Use(authCfg.RequireAdmin())
-		r.Post("/api/settings/tokens", h.createToken)
-		r.Delete("/api/settings/tokens/{id}", h.revokeToken)
-	})
+	mountSettingsRoutes(r, authCfg, h)
 
 	r.Method("GET", "/metrics", obs.Handler())
 
@@ -420,4 +383,60 @@ func parseLogLevel(s string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+// mountSettingsRoutes wires the Settings / config routes and their
+// auth tiers. Split out of run() so auth_routes_test.go can assert the
+// real wiring (not a copy of it): webhooks are write-tier because their
+// URLs embed secrets; token, audit and OIDC routes are admin-tier because
+// they define who gets in (every OIDC login is granted admin).
+func mountSettingsRoutes(r chi.Router, authCfg authz.Config, h *handlers) {
+	// Settings reads are gated like every other /api/* read. Webhook
+	// URLs (Slack/Teams embed their secret in the URL) and header
+	// templates are readable here, so they must not be anonymous.
+	r.Group(func(r chi.Router) {
+		r.Use(authCfg.RequireRead())
+		r.Get("/api/settings/general", h.listGeneralSettings)
+		r.Get("/api/settings/exporters/allowlist", h.listAllowlist)
+		r.Get("/api/settings/alert-rules", h.listAlertRules)
+		r.Get("/api/settings/advanced", h.listAdvanced)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(authCfg.RequireWrite())
+		r.Get("/api/settings/integrations/webhooks", h.listWebhooks)
+	})
+	r.Group(func(r chi.Router) {
+		// Auth-state reads: token inventory, audit trail, OIDC config.
+		r.Use(authCfg.RequireAdmin())
+		r.Get("/api/settings/tokens", h.listTokens)
+		r.Get("/api/settings/audit", h.listAudit)
+		r.Get("/api/settings/oidc", h.getOIDC)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(authCfg.RequireWrite())
+		r.Put("/api/services/custom", h.putCustomService)
+		r.Put("/api/services/custom/{id}", h.putCustomService)
+		r.Delete("/api/services/custom/{id}", h.deleteCustomService)
+		r.Put("/api/settings/general/{name}", h.putGeneralSetting)
+		r.Put("/api/settings/exporters/allowlist/{exporter}", h.putAllowlist)
+		r.Delete("/api/settings/exporters/allowlist/{exporter}", h.deleteAllowlist)
+		r.Put("/api/settings/alert-rules/{id}", h.putAlertRule)
+		r.Post("/api/alerts/instances", h.createAlertInstance)
+		r.Put("/api/alerts/instances/{id}", h.updateAlertInstance)
+		r.Delete("/api/alerts/instances/{id}", h.deleteAlertInstance)
+		r.Post("/api/alerts/instances/{id}/preview", h.previewAlertInstance)
+		r.Post("/api/alerts/instances/preview", h.previewAlertInstanceDryRun)
+		r.Put("/api/settings/integrations/webhooks", h.putWebhook)
+		r.Put("/api/settings/integrations/webhooks/{id}", h.putWebhook)
+		r.Delete("/api/settings/integrations/webhooks/{id}", h.deleteWebhook)
+		r.Post("/api/settings/integrations/webhooks/{id}/test", h.testWebhook)
+	})
+	r.Group(func(r chi.Router) {
+		r.Use(authCfg.RequireAdmin())
+		// OIDC config is admin-only: every OIDC login is granted admin
+		// (auth.go), so whoever controls the issuer controls admin.
+		r.Put("/api/settings/oidc", h.putOIDC)
+		r.Post("/api/settings/tokens", h.createToken)
+		r.Delete("/api/settings/tokens/{id}", h.revokeToken)
+	})
 }

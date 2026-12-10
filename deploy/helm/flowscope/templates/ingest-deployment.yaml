@@ -46,6 +46,12 @@ spec:
               value: {{ .Values.global.clickhouseDSN | quote }}
             - name: FLOWSCOPE_LOG_LEVEL
               value: {{ .Values.global.logLevel | quote }}
+            # cmd/ingest reads *_ADDR (not *_PORT). Derive them from the
+            # Service ports so containerPort and the listener agree.
+            - name: FLOWSCOPE_NETFLOW_ADDR
+              value: ":{{ .Values.ingest.service.netflowPort }}"
+            - name: FLOWSCOPE_SFLOW_ADDR
+              value: ":{{ .Values.ingest.service.sflowPort }}"
             {{- range $k, $v := .Values.ingest.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}
@@ -65,6 +71,16 @@ spec:
   # tuple-hashed external load balancer described in CLAUDE.md so
   # template state stays colocated with data records.
   type: {{ .Values.ingest.service.type }}
+  {{- if or (eq .Values.ingest.service.type "LoadBalancer") (eq .Values.ingest.service.type "NodePort") }}
+  # Local preserves the exporter's source IP. The default (Cluster)
+  # SNATs UDP to a node IP, so every router would appear as a node and
+  # NetFlow v9 template caches from different exporters would collide.
+  externalTrafficPolicy: {{ .Values.ingest.service.externalTrafficPolicy | default "Local" }}
+  {{- end }}
+  {{- with .Values.ingest.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   ports:
     - name: netflow
       port: {{ .Values.ingest.service.netflowPort }}
@@ -78,8 +94,23 @@ spec:
       port: {{ .Values.ingest.service.ipfixPort }}
       targetPort: ipfix
       protocol: UDP
-    # Metrics + /health/ingest exposed over TCP so the api service can
-    # reach it via K8s DNS for the Overview tab's ingest panel.
+  selector:
+    {{- include "flowscope.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+---
+# Metrics + /health/ingest on a cluster-internal Service, so they are
+# not published on the (often public) flow-ingest LoadBalancer. The api
+# reaches it via K8s DNS for the Overview tab's ingest panel.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flowscope.fullname" . }}-ingest-metrics
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  type: ClusterIP
+  ports:
     - name: metrics
       port: 9100
       targetPort: metrics

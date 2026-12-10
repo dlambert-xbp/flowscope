@@ -24,6 +24,7 @@ package authz
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -202,8 +203,10 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 				return
 			}
 
-			// Shared token first — fastest path, no DB hit.
-			if c.SharedToken != "" && plain == c.SharedToken {
+			// Shared token first — fastest path, no DB hit. Constant-
+			// time compare so response timing doesn't leak the token.
+			if c.SharedToken != "" &&
+				subtle.ConstantTimeCompare([]byte(plain), []byte(c.SharedToken)) == 1 {
 				ctx := WithSubject(r.Context(), Subject{
 					Source: "shared",
 					Actor:  "shared",
@@ -269,6 +272,13 @@ func scopeAtLeast(have, min string) bool {
 // the store is logged and treated as "non-empty" so the gate fails
 // closed rather than opening on a transient outage.
 func (c Config) bypassActive(ctx context.Context) bool {
+	// OIDC session auth configured means auth IS configured: a missing
+	// or invalid cookie must be rejected, not waved through as admin.
+	// Bootstrap such a deployment with FLOWSCOPE_AUTH_TOKEN or a minted
+	// API token before relying on OIDC login.
+	if c.Sessions != nil {
+		return false
+	}
 	if c.Tokens == nil {
 		return true
 	}

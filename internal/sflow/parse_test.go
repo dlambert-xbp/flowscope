@@ -3,6 +3,7 @@ package sflow
 import (
 	"encoding/binary"
 	"net/netip"
+	"runtime"
 	"testing"
 
 	"github.com/dlambert-xbp/flowscope/internal/record"
@@ -376,5 +377,29 @@ func TestParse_AppendsToExistingSlices(t *testing.T) {
 	}
 	if len(counters) != 1 || counters[0].IfIndex != 999 {
 		t.Errorf("counters slice mutated: %v", counters)
+	}
+}
+
+// A counters_sample claiming 0xFFFFFFFF records in a 12-byte body must
+// fail fast with ErrTruncated, not size an allocation from the wire
+// count. Pre-fix this requested ~0.5 TB and aborted the process.
+func TestParse_CountersSample_HugeRecordCountDoesNotAllocate(t *testing.T) {
+	var body []byte
+	body = appendU32(body, 1)          // sequence
+	body = appendU32(body, 7)          // source_id
+	body = appendU32(body, 0xFFFFFFFF) // num_records (hostile)
+	pkt := newBuilder(netip.MustParseAddr("10.2.0.11")).
+		addSample(formatCountersSample, body).
+		build()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, counters, _ := Parse(pkt, netip.MustParseAddr("1.2.3.4"), nil, nil)
+	runtime.ReadMemStats(&after)
+	if len(counters) != 0 {
+		t.Errorf("len(counters) = %d, want 0", len(counters))
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
+		t.Errorf("Parse allocated %d bytes for a hostile 48-byte datagram; want < 1 MiB", grew)
 	}
 }
