@@ -34,6 +34,12 @@ export function InterfaceChart({
     queryKey: ['iface_ts', exporter, ifindex, rangeKey],
     queryFn: () => api.interfaceTimeseries(exporter, ifindex, apiRange),
     refetchInterval: useLiveInterval(5000),
+    // Keep the previous window on screen while a new range loads, but
+    // never show another interface's data under this one's labels.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === exporter && prevQuery?.queryKey[2] === ifindex
+        ? prev
+        : undefined,
   })
   const points = ts.data?.points ?? []
   const meta = ts.data

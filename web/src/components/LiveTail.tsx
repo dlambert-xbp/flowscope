@@ -55,12 +55,10 @@ export function LiveTail({
   // coming back to Live tail should resume streaming.
   const [paused, setPaused] = useState(false)
   // Live tail must keep streaming regardless of the global time-range
-  // mode. The QueryClient's default refetchInterval gates polling on
-  // isLive() — perfect for window-scoped queries, exactly wrong for
-  // this component. We pin the per-query refetchInterval to a static
-  // 2s value (a non-function — function-based merging with the default
-  // proved unreliable at isLive() transitions) so live tail stays live
-  // on absolute ranges too.
+  // mode. Window-scoped queries gate polling on useLiveInterval(),
+  // which is exactly wrong for this component. We pin the per-query
+  // refetchInterval to a static 2s value so live tail stays live on
+  // absolute ranges too.
   //
   // Pause is the master switch: `enabled: !paused` puts the query in
   // disabled mode, which suppresses every refetch path — interval,

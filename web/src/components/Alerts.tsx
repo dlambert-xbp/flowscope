@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type ReactNode } from 'react'
 import { api, fmt } from '../api'
 import type { Alert, AlertSummary } from '../api'
-import { useLiveInterval } from '../timeRange'
 import { AlertDetail } from './AlertDetail'
 
 type StateFilter = 'open' | 'acknowledged' | 'closed'
@@ -18,15 +17,20 @@ export function Alerts() {
   // render-on-state-change).
   const [selected, setSelected] = useState<Alert | null>(null)
 
+  // Alerts are not time-windowed, so they poll on a plain interval
+  // rather than useLiveInterval: pinning a fixed range on another tab
+  // must not freeze the alert list. Every alert-derived key starts
+  // with 'alerts' so one invalidateQueries({ queryKey: ['alerts'] })
+  // refreshes the list, summary, badge, Overview rail, and detail.
   const summary = useQuery({
-    queryKey: ['alerts-summary'],
+    queryKey: ['alerts', 'summary'],
     queryFn: () => api.alertSummary(),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: 5000,
   })
   const list = useQuery({
-    queryKey: ['alerts', state],
+    queryKey: ['alerts', 'list', state],
     queryFn: () => api.alerts(state),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: 5000,
   })
   const counts = summary.data
   const totalOpen = counts ? counts.open_critical + counts.open_warning + counts.open_info : 0
@@ -204,19 +208,21 @@ function List({
 
 function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }) {
   const qc = useQueryClient()
+  const [error, setError] = useState<string | null>(null)
+  // Every alert-derived query (list, summary, tab badge, Overview
+  // rail, detail) is keyed under ['alerts', ...], so one prefix
+  // invalidation covers them all.
   const ack = useMutation({
     mutationFn: () => api.ackAlert(alert.id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['alerts'] })
-      qc.invalidateQueries({ queryKey: ['alerts-summary'] })
-    },
+    onMutate: () => setError(null),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['alerts'] }),
+    onError: (e: Error) => setError(e.message),
   })
   const close = useMutation({
     mutationFn: () => api.closeAlert(alert.id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['alerts'] })
-      qc.invalidateQueries({ queryKey: ['alerts-summary'] })
-    },
+    onMutate: () => setError(null),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['alerts'] }),
+    onError: (e: Error) => setError(e.message),
   })
 
   const sevColor =
@@ -295,6 +301,11 @@ function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }
             <Button onClick={() => close.mutate()} disabled={close.isPending} ghost>
               close
             </Button>
+          )}
+          {error && (
+            <div className="max-w-[24ch] text-crit font-mono text-[11px]" role="alert">
+              {error}
+            </div>
           )}
         </div>
       </div>

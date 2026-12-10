@@ -199,13 +199,20 @@ function RefreshButton({ range }: { range: TimeRange }) {
 
 /* ----------------------------- Top strip ----------------------------- */
 
-function Strip() {
-  const { range } = useTimeRange()
-  const summary = useQuery({
-    queryKey: ['summary', 'strip'],
+// useHeadlineSummary is the single /api/summary?seconds=60 query
+// shared by the top strip and the tab bar. One key, one fetch per
+// interval, regardless of how many header widgets read it.
+function useHeadlineSummary() {
+  return useQuery({
+    queryKey: ['summary', 'headline', 60],
     queryFn: () => api.summary(60),
     refetchInterval: useLiveInterval(2000),
   })
+}
+
+function Strip() {
+  const { range } = useTimeRange()
+  const summary = useHeadlineSummary()
   const ifaces = useQuery({
     queryKey: ['interfaces', 'strip'],
     queryFn: () => api.interfaces(60),
@@ -282,20 +289,20 @@ function Pair({ label, value }: { label: string; value: string }) {
 /* ----------------------------- Brand + tabs ----------------------------- */
 
 function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
-  const summary = useQuery({
-    queryKey: ['summary', 'bar'],
-    queryFn: () => api.summary(60),
-    refetchInterval: useLiveInterval(2000),
-  })
+  const summary = useHeadlineSummary()
   const devices = useQuery({
     queryKey: ['devices', 'bar'],
     queryFn: () => api.devices(300),
     refetchInterval: useLiveInterval(10_000),
   })
+  // Alerts are not time-windowed: the badge keeps updating even when
+  // a fixed range is pinned, so a plain interval rather than
+  // useLiveInterval. Shares its key with the Alerts tab and Overview
+  // so all three dedupe to one fetch.
   const alertSummary = useQuery({
-    queryKey: ['alertSummary', 'bar'],
+    queryKey: ['alerts', 'summary'],
     queryFn: () => api.alertSummary(),
-    refetchInterval: useLiveInterval(5_000),
+    refetchInterval: 5_000,
   })
 
   const flowCount = summary.isError ? undefined : summary.data?.flows
@@ -367,9 +374,8 @@ function UserChip() {
     queryFn: () => api.authMe(),
     // The /auth/me endpoint is cheap and stateless; refetching on
     // window focus keeps the chip honest if the operator just logged
-    // out in another tab. The 2s default refetchInterval (set on the
-    // QueryClient) is overkill for an identity check and causes a
-    // visible chip flicker on retry — disable it here.
+    // out in another tab. No interval: polling an identity check is
+    // overkill and causes a visible chip flicker on retry.
     refetchOnWindowFocus: true,
     refetchInterval: false,
     retry: false,

@@ -33,32 +33,49 @@ export function General() {
   })
 
   const [form, setForm] = useState<Form>(DEFAULTS)
+  // Keys the operator has edited but not yet saved. Server data never
+  // overwrites these — only clean fields track the server.
   const [dirty, setDirty] = useState<Set<keyof Form>>(new Set())
 
-  // Hydrate from server once on first load. Subsequent server updates
-  // do not clobber local edits — we'd re-fetch only after saving.
+  // Hydrate from the server on first load and after every refetch
+  // (e.g. post-save, or the global refresh button), but keep any
+  // in-progress edits: dirty fields retain their local value.
   useEffect(() => {
     if (!list.data) return
     const byName: Record<string, unknown> = {}
     for (const r of list.data.rows) byName[r.name] = r.value
-    setForm({
-      ...DEFAULTS,
-      ...(byName as Partial<Form>),
-    } as Form)
-    setDirty(new Set())
+    const server = { ...DEFAULTS, ...(byName as Partial<Form>) } as Form
+    setForm((prev) => {
+      const keep: Partial<Form> = {}
+      for (const k of dirty) Object.assign(keep, { [k]: prev[k] })
+      return { ...server, ...keep }
+    })
   }, [list.dataUpdatedAt])
 
   const qc = useQueryClient()
   const save = useMutation({
-    mutationFn: async () => {
-      // Only PUT keys the operator actually changed. Avoids rewriting
-      // every key (and audit-logging it) on every save.
-      for (const key of dirty) {
-        await api.putGeneralSetting(key, form[key])
+    // Only PUT keys the operator actually changed. Avoids rewriting
+    // every key (and audit-logging it) on every save.
+    mutationFn: async (changes: Partial<Form>) => {
+      for (const [key, value] of Object.entries(changes)) {
+        await api.putGeneralSetting(key, value)
       }
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['app-settings'] }),
+    // Failed save: mark the attempted keys dirty again so the next
+    // refetch doesn't overwrite them and the operator can retry.
+    onError: (_err, changes) =>
+      setDirty((prev) => new Set([...prev, ...(Object.keys(changes) as (keyof Form)[])])),
   })
+  const submit = () => {
+    const changes: Partial<Form> = {}
+    for (const k of dirty) Object.assign(changes, { [k]: form[k] })
+    // Clear dirty up front so the post-save refetch can hydrate the
+    // saved keys; anything edited while the save is in flight is
+    // re-marked dirty by set() and survives that refetch.
+    setDirty(new Set())
+    save.mutate(changes)
+  }
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => {
     setForm({ ...form, [k]: v })
@@ -81,7 +98,7 @@ export function General() {
             tone="accent"
             size="md"
             disabled={dirty.size === 0 || save.isPending}
-            onClick={() => save.mutate()}
+            onClick={submit}
           >
             {save.isPending ? 'saving…' : `save${dirty.size > 0 ? ` (${dirty.size})` : ''}`}
           </Btn>

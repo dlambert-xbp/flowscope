@@ -22,7 +22,8 @@ import type { DNSLookupResult } from '../api'
 //
 // Multiple instances of the same IP de-dup at the TanStack Query
 // cache level, so rendering 50 rows of the same destination only
-// fires one HTTP request.
+// fires one lookup; distinct IPs rendered together are batched into
+// a single HTTP request (see batchedLookup below).
 
 export function Hostname({
   ip,
@@ -54,16 +55,69 @@ export function useReverseDNS(ip: string): DNSLookupResult | undefined {
   const isPriv = isPrivate(ip)
   const q = useQuery({
     queryKey: ['rdns', ip],
-    queryFn: () => api.dnsLookup([ip]),
+    queryFn: () => batchedLookup(ip),
     enabled: !!ip && !isPriv,
-    staleTime: 5 * 60_000,
+    // PTR records don't change within a session; never poll. The
+    // server caches successes for 1h, so match that client-side.
+    staleTime: 60 * 60_000,
+    refetchInterval: false,
     refetchOnWindowFocus: false,
     retry: false,
   })
   if (isPriv) {
     return { ip, hostname: '', skipped: true, at: '' }
   }
-  return q.data?.results?.[ip]
+  return q.data ?? undefined
+}
+
+// Batched rDNS: every useReverseDNS query that starts in the same
+// macrotask is coalesced into one /api/dns/lookup request (chunked
+// at the server's 100-IP cap) instead of one request per IP. The
+// server resolves a batch concurrently, so latency is unchanged.
+const DNS_BATCH_MAX = 100
+
+type Pending = {
+  resolve: (r: DNSLookupResult | null) => void
+  reject: (e: unknown) => void
+}
+
+let pending = new Map<string, Pending[]>()
+let flushScheduled = false
+
+function batchedLookup(ip: string): Promise<DNSLookupResult | null> {
+  return new Promise((resolve, reject) => {
+    const waiters = pending.get(ip)
+    if (waiters) waiters.push({ resolve, reject })
+    else pending.set(ip, [{ resolve, reject }])
+    if (!flushScheduled) {
+      flushScheduled = true
+      setTimeout(flushLookups, 0)
+    }
+  })
+}
+
+function flushLookups() {
+  const batch = pending
+  pending = new Map()
+  flushScheduled = false
+  const ips = Array.from(batch.keys())
+  for (let i = 0; i < ips.length; i += DNS_BATCH_MAX) {
+    const chunk = ips.slice(i, i + DNS_BATCH_MAX)
+    api.dnsLookup(chunk).then(
+      (resp) => {
+        for (const ip of chunk) {
+          // null (not undefined) — TanStack rejects undefined query data.
+          const r = resp.results?.[ip] ?? null
+          for (const w of batch.get(ip) ?? []) w.resolve(r)
+        }
+      },
+      (err: unknown) => {
+        for (const ip of chunk) {
+          for (const w of batch.get(ip) ?? []) w.reject(err)
+        }
+      },
+    )
+  }
 }
 
 // isPrivate matches the server-side rdns.isPrivate so we don't

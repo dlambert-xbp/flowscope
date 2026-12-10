@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
 import type {
@@ -162,6 +162,7 @@ export function Devices({
     queryKey: ['devices', rangeKey],
     queryFn: () => api.devices(apiRange),
     refetchInterval: useLiveInterval(5000),
+    placeholderData: keepPreviousData,
   })
   // Per-(exporter, source) freshness powers the source badges in the
   // left rail. We only need the rows themselves — last_seen drives the
@@ -170,6 +171,7 @@ export function Devices({
     queryKey: ['health-exporters', rangeKey],
     queryFn: () => api.healthExporters(apiRange),
     refetchInterval: useLiveInterval(10_000),
+    placeholderData: keepPreviousData,
   })
   const devices = list.data?.devices ?? []
   const healthRows = health.data?.rows ?? []
@@ -695,6 +697,10 @@ function FeatureHeader({
     queryKey: ['device', exporter, rangeKey],
     queryFn: () => api.device(exporter, apiRange),
     refetchInterval: useLiveInterval(5000),
+    // Keep the previous window while a new range loads; never show
+    // another exporter's data under this one.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === exporter ? prev : undefined,
   })
   const inv = useQuery({
     queryKey: ['device-inventory', exporter],
@@ -1176,6 +1182,10 @@ function ResourcesPanel({ exporter }: { exporter: string }) {
     queryKey: ['device-resources', exporter, rangeKey],
     queryFn: () => api.deviceResources(exporter, apiRange),
     refetchInterval: useLiveInterval(15_000),
+    // Keep the previous window while a new range loads; never show
+    // another exporter's data under this one.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === exporter ? prev : undefined,
   })
   // Selected kind is what the operator clicked to expand into a
   // multi-series chart. One rollup tile per kind; click to expand,
@@ -1756,6 +1766,10 @@ function InterfacesTab({
     queryKey: ['device-ifaces-full', exporter, rangeKey],
     queryFn: () => api.interfaces(apiRange, exporter),
     refetchInterval: useLiveInterval(5000),
+    // Keep the previous window while a new range loads; never show
+    // another exporter's data under this one.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === exporter ? prev : undefined,
   })
   const ifaces = q.data?.interfaces ?? []
   // Default: sort by interface name asc — gives natural ABC order

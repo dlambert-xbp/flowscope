@@ -200,6 +200,9 @@ function ChartTab({
     queryKey: ['flows-timeseries', filters.toString(), JSON.stringify(range)],
     queryFn: () => api.flowsTimeseries(filters, range),
     refetchOnWindowFocus: false,
+    refetchInterval: false,
+    // staleTime 0 so reopening the drawer fetches a fresh snapshot.
+    staleTime: 0,
   })
   const points = q.data?.points ?? []
   const bucket = q.data?.bucket_seconds ?? 0
@@ -494,6 +497,9 @@ function ConnectionStateTab({
     queryKey: ['flows-flags-ts', filters.toString(), JSON.stringify(range)],
     queryFn: () => api.flowsFlagsTimeseries(filters, range),
     refetchOnWindowFocus: false,
+    refetchInterval: false,
+    // staleTime 0 so reopening the drawer fetches a fresh snapshot.
+    staleTime: 0,
   })
   const buckets = q.data?.buckets ?? []
   const totals = buckets.reduce(
@@ -801,6 +807,9 @@ function RecordsTab({
     queryKey: ['drawer-records', filters.toString(), JSON.stringify(range)],
     queryFn: () => api.flowsList(filters, range, { limit: 50, sort: 'observed', dir: 'desc' }),
     refetchOnWindowFocus: false,
+    refetchInterval: false,
+    // staleTime 0 so reopening the drawer fetches a fresh snapshot.
+    staleTime: 0,
   })
   const flows = q.data?.flows ?? []
   return (
