@@ -244,14 +244,18 @@ var (
 		[]string{"kind"},
 	)
 
-	// WebhookDispatcherErrorsTotal counts dispatcher ticks a ClickHouse
-	// error cut short. The cursor stays put, so the next tick reads the
-	// same events again; a stage that keeps failing means webhooks have
-	// stopped going out.
+	// WebhookDispatcherErrorsTotal counts the webhook dispatcher's
+	// ClickHouse errors, by stage. An error reading the cursor, the
+	// events, the endpoints or the delivery ledger ends the tick with
+	// the cursor where it was, so the next tick reads the same events
+	// again; a read stage that keeps failing means webhooks have stopped
+	// going out. 'ledger_write' is a delivery the ledger did not record:
+	// if it was a 'sent' row, a later tick may post that event again. A
+	// tick cut short by shutdown or a lost lease is not counted.
 	WebhookDispatcherErrorsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_webhook_dispatcher_errors_total",
-			Help: "Webhook dispatcher ticks cut short by a ClickHouse error, by stage ('cursor_load', 'events', 'endpoints', 'ledger', 'cursor_save'). The next tick reads the same events again.",
+			Help: "Webhook dispatcher ClickHouse errors, by stage. 'cursor_load', 'events', 'endpoints' and 'ledger' end the tick, and the next reads the same events again; 'cursor_save' leaves the cursor behind; 'ledger_write' is a delivery left unrecorded, which a later tick may post again.",
 		},
 		[]string{"stage"},
 	)

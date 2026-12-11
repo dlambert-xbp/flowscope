@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -21,8 +22,10 @@ import (
 )
 
 // webhookSink is a webhook endpoint that counts the events posted to
-// it, by signature.
+// it, by signature, and how many posts it was answering at once.
 type webhookSink struct {
+	delay time.Duration // how long it takes to answer a post
+	open  gauge
 	mu    sync.Mutex
 	posts map[string]int
 }
@@ -33,6 +36,9 @@ func (s *webhookSink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	s.open.enter()
+	defer s.open.leave()
+	time.Sleep(s.delay)
 	s.mu.Lock()
 	s.posts[ev.Signature]++
 	s.mu.Unlock()
@@ -118,10 +124,11 @@ VALUES (?, 'it', 'http', ?, 1, '', ?)`
 	}
 }
 
-// startSink serves a webhookSink and registers it as the endpoint.
-func startSink(ctx context.Context, t *testing.T, conn driver.Conn) (*webhookSink, *httptest.Server) {
+// startSink serves a webhookSink that takes delay to answer each post,
+// and registers it as the endpoint.
+func startSink(ctx context.Context, t *testing.T, conn driver.Conn, delay time.Duration) (*webhookSink, *httptest.Server) {
 	t.Helper()
-	sink := &webhookSink{posts: map[string]int{}}
+	sink := &webhookSink{delay: delay, posts: map[string]int{}}
 	srv := httptest.NewServer(sink)
 	t.Cleanup(srv.Close)
 	addEndpoint(ctx, t, conn, srv.URL)
@@ -133,6 +140,17 @@ func cursorCount(ctx context.Context, t *testing.T, conn driver.Conn) uint64 {
 	var n uint64
 	if err := conn.QueryRow(ctx, `SELECT count() FROM webhook_dispatcher_state`).Scan(&n); err != nil {
 		t.Fatalf("count cursor rows: %v", err)
+	}
+	return n
+}
+
+// sentRows counts the deliveries the ledger holds as sent.
+func sentRows(ctx context.Context, t *testing.T, conn driver.Conn) uint64 {
+	t.Helper()
+	var n uint64
+	const q = `SELECT count() FROM webhook_deliveries WHERE status = 'sent'`
+	if err := conn.QueryRow(ctx, q).Scan(&n); err != nil {
+		t.Fatalf("count sent deliveries: %v", err)
 	}
 	return n
 }
@@ -164,7 +182,7 @@ func TestDispatcherAgainstClickHouse(t *testing.T) {
 	// of it, and nothing newer was ever sent.
 	t.Run("a second with more events than a batch", func(t *testing.T) {
 		h.Truncate(ctx, t)
-		sink, srv := startSink(ctx, t, h.Conn)
+		sink, srv := startSink(ctx, t, h.Conn, 0)
 		base := newBase()
 
 		var evs []seededEvent
@@ -221,7 +239,7 @@ func TestDispatcherAgainstClickHouse(t *testing.T) {
 	// the tick waits, rather than posting again everything it read.
 	t.Run("ledger unreadable", func(t *testing.T) {
 		h.Truncate(ctx, t)
-		sink, srv := startSink(ctx, t, h.Conn)
+		sink, srv := startSink(ctx, t, h.Conn, 0)
 		base := newBase()
 		evs := []seededEvent{
 			{base, "opened", "a"},
@@ -282,8 +300,7 @@ func TestDispatcherAgainstClickHouse(t *testing.T) {
 		addEndpoint(ctx, t, h.Conn, srv.URL)
 		d := New(h.Conn, nil, nil).WithHTTPClient(srv.Client())
 
-		saveErrs := obs.WebhookDispatcherErrorsTotal.WithLabelValues("cursor_save")
-		before := testutil.ToFloat64(saveErrs)
+		before := stageCounts()
 		d.dispatchOnce(tickCtx)
 		if tickCtx.Err() == nil {
 			t.Fatal("the endpoint was never called, so the tick was not cut short")
@@ -291,8 +308,61 @@ func TestDispatcherAgainstClickHouse(t *testing.T) {
 		if n := cursorCount(ctx, t, h.Conn); n != 0 {
 			t.Errorf("cursor saved %d times by a cancelled tick, want 0", n)
 		}
-		if got := testutil.ToFloat64(saveErrs) - before; got != 0 {
-			t.Errorf("cursor save errors counted = %v, want 0", got)
+		if after := stageCounts(); !maps.Equal(after, before) {
+			t.Errorf("error counts went from %v to %v, want no change", before, after)
+		}
+	})
+
+	// Shutdown can come just after a post went out. The post is still
+	// recorded as sent, so the next leader does not post it again.
+	t.Run("tick cancelled just after a post went out", func(t *testing.T) {
+		h.Truncate(ctx, t)
+		sink, srv := startSink(ctx, t, h.Conn, 0)
+		base := newBase()
+		evs := []seededEvent{{base, "opened", "a"}}
+		seedEvents(ctx, t, h.Conn, evs)
+
+		tickCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		New(h.Conn, nil, nil).
+			WithHTTPClient(cancelAfterPost{srv.Client(), stop}).
+			dispatchOnce(tickCtx)
+		if tickCtx.Err() == nil {
+			t.Fatal("the endpoint was never called, so the tick was not cut short")
+		}
+		if n := cursorCount(ctx, t, h.Conn); n != 0 {
+			t.Errorf("cursor saved %d times by a cancelled tick, want 0", n)
+		}
+
+		// The next leader reads the same event again and finds it sent.
+		New(h.Conn, nil, nil).WithHTTPClient(srv.Client()).dispatchOnce(ctx)
+		sink.check(t, "after the next leader's tick", sendable(evs, base.Add(time.Second)))
+	})
+
+	// One evaluation can fill a second with thousands of events, and a
+	// batch holds the whole of its last second. Its deliveries go out a
+	// few at a time, and every one is recorded.
+	t.Run("a burst goes out a few at a time", func(t *testing.T) {
+		h.Truncate(ctx, t)
+		sink, srv := startSink(ctx, t, h.Conn, 5*time.Millisecond)
+		base := newBase()
+		var evs []seededEvent
+		for i := range 130 {
+			evs = append(evs, seededEvent{base, "opened", fmt.Sprintf("burst-%03d", i)})
+		}
+		seedEvents(ctx, t, h.Conn, evs)
+
+		d := New(h.Conn, nil, nil).WithHTTPClient(srv.Client())
+		d.maxInFlight = 4
+		d.writers = make(chan struct{}, 2)
+		d.dispatchOnce(ctx)
+
+		sink.check(t, "the burst", sendable(evs, base.Add(time.Second)))
+		if got := sink.open.peak(); got != d.maxInFlight {
+			t.Errorf("answered %d posts at once at most, want %d", got, d.maxInFlight)
+		}
+		if n := sentRows(ctx, t, h.Conn); n != uint64(len(evs)) {
+			t.Errorf("ledger holds %d sent deliveries, want %d", n, len(evs))
 		}
 	})
 }
