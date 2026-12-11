@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from '../../../api'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, Field, Section, StyleScope } from '../shared'
+import { Banner, Btn, Field, LoadError, SaveErrorBanner, Section, StyleScope } from '../shared'
 
 // General: small set of curated app-wide settings stored in
 // app_settings (KV). The closed key set lives on the api side
@@ -91,6 +91,19 @@ export function General() {
       />
       <StyleScope />
 
+      {/* Without this, a failed load leaves the form showing built-in
+          defaults as if they were the saved values. */}
+      {list.error && (
+        <div className="px-6 pt-4">
+          <LoadError what="general settings" error={list.error} need="read" />
+          {!list.data && (
+            <div className="text-faint font-mono text-[11px] mt-1">
+              the fields below show built-in defaults, not the saved values
+            </div>
+          )}
+        </div>
+      )}
+
       <Section
         eyebrow="Display"
         actions={
@@ -104,6 +117,8 @@ export function General() {
           </Btn>
         }
       >
+        {/* Save covers both Display and Retention fields. */}
+        {save.error && <SaveErrorBanner error={save.error} need="write" />}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[780px]">
           <Field label="display name" hint="rendered in the brand bar and emails">
             <input

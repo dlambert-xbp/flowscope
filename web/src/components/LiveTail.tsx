@@ -116,9 +116,22 @@ export function LiveTail({
           <span>Live tail</span>
         </button>
         <span className="font-mono text-[11px] text-faint tabular">
-          {recent.isLoading ? 'loading…' : `${flows.length} most recent`}
+          {recent.isLoading
+            ? 'loading…'
+            : recent.error && flows.length === 0
+              ? '—'
+              : `${flows.length} most recent`}
         </span>
-        {!collapsed && !paused && (
+        {/* /api/flows/recent takes no filter chips and no time range, so
+            say so — otherwise rows from every exporter read as if they
+            matched the page's filters. */}
+        <span
+          className="font-mono text-[10px] uppercase tracking-[0.06em] text-dim border border-line px-1.5 py-px"
+          title="Live tail streams the newest flows from every exporter. Filter chips and the page time range are not applied; use Investigate for a filtered, time-bounded view."
+        >
+          unfiltered · all exporters
+        </span>
+        {!collapsed && !paused && !recent.error && (
           <span
             key={pulse}
             aria-hidden
@@ -144,6 +157,8 @@ export function LiveTail({
         <span className="ml-auto font-mono text-[10px] tracking-[0.06em]">
           {paused ? (
             <span className="text-warn">PAUSED · click Resume</span>
+          ) : recent.error ? (
+            <span className="text-crit">FETCH ERROR</span>
           ) : (
             <span className="text-ok">STREAMING · 2s</span>
           )}
@@ -151,7 +166,13 @@ export function LiveTail({
       </div>
       {!collapsed && (
         <div id="live-tail-body">
-          {!recent.isLoading && flows.length === 0 ? (
+          {recent.error && (
+            <div className="px-4 py-3 text-crit font-mono text-[12px] border-b border-line">
+              error · {recent.error.message}
+              {flows.length > 0 && <span className="text-faint"> · showing last loaded rows</span>}
+            </div>
+          )}
+          {recent.error && flows.length === 0 ? null : !recent.isLoading && flows.length === 0 ? (
             <div className="px-4 py-8 text-center text-[12px] font-mono text-dim border-b border-line">
               no flows yet · drive synth to populate
             </div>

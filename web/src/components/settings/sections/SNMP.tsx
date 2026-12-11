@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import {
   api,
   fmt,
@@ -10,7 +10,7 @@ import {
 } from '../../../api'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import { Banner, Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
 
 // SNMP settings — named credential library + per-exporter bindings +
 // bulk discovery scans + auto-bind for flow-discovered exporters.
@@ -107,7 +107,7 @@ export function SNMP() {
       {!isUnavailable && (
         <>
           <Section
-            eyebrow={`Profile library · ${profiles.length}`}
+            eyebrow={`Profile library · ${profilesQ.data ? profiles.length : '—'}`}
             hint="named v2c / v3 profiles · bindings reference one · use-for-discovery profiles auto-bind flow-discovered exporters"
           >
             {editingProfile && (
@@ -117,7 +117,14 @@ export function SNMP() {
               />
             )}
             {profilesQ.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-            {profilesQ.data && profiles.length === 0 && !editingProfile && (
+            {/* Non-503 failures (403, 500…) used to leave this blank.
+                Rows from an earlier good load stay below. */}
+            {profilesQ.error && (
+              <div className="mb-3">
+                <LoadError what="SNMP profiles" error={profilesQ.error} need="read" />
+              </div>
+            )}
+            {profilesQ.data && !profilesQ.error && profiles.length === 0 && !editingProfile && (
               <Empty>
                 no profiles configured · create one to credential your devices
               </Empty>
@@ -132,10 +139,20 @@ export function SNMP() {
           </Section>
 
           <Section
-            eyebrow={`Auto-bind order · ${discoveryProfiles.length}`}
+            eyebrow={`Auto-bind order · ${profilesQ.data ? discoveryProfiles.length : '—'}`}
             hint="profiles tried when a new exporter appears in flow ingest with no binding · 1s tight timeout on first attempt, full timeout on subsequent"
           >
-            <AutoBindOrder profiles={discoveryProfiles} />
+            {/* Derived from the profile library: without it, "no
+                profiles flagged for auto-bind" would be a guess. */}
+            {profilesQ.data ? (
+              <AutoBindOrder profiles={discoveryProfiles} />
+            ) : profilesQ.error ? (
+              <div className="text-faint font-mono text-[12px]">
+                unknown · the profile library failed to load
+              </div>
+            ) : (
+              <div className="text-dim text-[12px] font-mono">loading…</div>
+            )}
           </Section>
 
           <Section
@@ -146,7 +163,7 @@ export function SNMP() {
           </Section>
 
           <Section
-            eyebrow={`Bindings · ${bindings.length}`}
+            eyebrow={`Bindings · ${credsQ.data ? bindings.length : '—'}`}
             hint="per-exporter walk credentials · profile-referenced rows defer to the library"
           >
             {editingBinding && (
@@ -157,7 +174,12 @@ export function SNMP() {
               />
             )}
             {credsQ.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-            {credsQ.data && bindings.length === 0 && !editingBinding && (
+            {credsQ.error && (
+              <div className="mb-3">
+                <LoadError what="SNMP bindings" error={credsQ.error} need="read" />
+              </div>
+            )}
+            {credsQ.data && !credsQ.error && bindings.length === 0 && !editingBinding && (
               <Empty>
                 no per-exporter bindings configured · the snmp service falls back to
                 the cluster-wide v2c community / mock unless an auto-bind profile matches
@@ -253,51 +275,59 @@ function ProfileRow({
     )
 
   return (
-    <tr className="border-b border-line/60 hover:bg-surface">
-      <td className="px-3 py-1.5 text-[12.5px] font-mono text-text">{p.name}</td>
-      <td className="px-3 py-1.5">
-        <Tag tone={p.version === 'v3' ? 'accent' : undefined}>{p.version}</Tag>
-      </td>
-      <td className="px-3 py-1.5 text-[12px] font-mono">{identity}</td>
-      <td className="px-3 py-1.5">
-        {p.use_for_discovery ? (
-          <span className="font-mono text-[11px] text-accent">
-            #{p.discovery_priority || 0} disc
-          </span>
-        ) : (
-          <span className="font-mono text-[11px] text-faint">—</span>
-        )}
-      </td>
-      <td className="px-3 py-1.5 text-right text-[12.5px] font-mono tabular">
-        {boundCount}
-      </td>
-      <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-        {p.updated_at ? fmt.time(p.updated_at).slice(0, 19) : '—'}
-        {p.updated_by ? ` · ${p.updated_by}` : ''}
-      </td>
-      <td className="px-3 py-1.5">
-        <div className="flex justify-end gap-2">
-          <Btn onClick={onEdit}>edit</Btn>
-          <Btn
-            tone="crit"
-            onClick={async () => {
-              const ok = await confirm({
-                title: `Delete profile ${p.name}?`,
-                body:
-                  boundCount > 0
-                    ? `${boundCount} binding(s) reference this profile. The delete will be refused until you unbind them first.`
-                    : 'No bindings reference this profile.',
-                confirmLabel: 'Delete',
-                tone: 'crit',
-              })
-              if (ok) del.mutate()
-            }}
-          >
-            delete
-          </Btn>
-        </div>
-      </td>
-    </tr>
+    <Fragment>
+      <tr className="border-b border-line/60 hover:bg-surface">
+        <td className="px-3 py-1.5 text-[12.5px] font-mono text-text">{p.name}</td>
+        <td className="px-3 py-1.5">
+          <Tag tone={p.version === 'v3' ? 'accent' : undefined}>{p.version}</Tag>
+        </td>
+        <td className="px-3 py-1.5 text-[12px] font-mono">{identity}</td>
+        <td className="px-3 py-1.5">
+          {p.use_for_discovery ? (
+            <span className="font-mono text-[11px] text-accent">
+              #{p.discovery_priority || 0} disc
+            </span>
+          ) : (
+            <span className="font-mono text-[11px] text-faint">—</span>
+          )}
+        </td>
+        <td className="px-3 py-1.5 text-right text-[12.5px] font-mono tabular">
+          {boundCount}
+        </td>
+        <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
+          {p.updated_at ? fmt.time(p.updated_at).slice(0, 19) : '—'}
+          {p.updated_by ? ` · ${p.updated_by}` : ''}
+        </td>
+        <td className="px-3 py-1.5">
+          <div className="flex justify-end gap-2">
+            <Btn onClick={onEdit}>edit</Btn>
+            <Btn
+              tone="crit"
+              disabled={del.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: `Delete profile ${p.name}?`,
+                  body:
+                    boundCount > 0
+                      ? `${boundCount} binding(s) reference this profile. The delete will be refused until you unbind them first.`
+                      : 'No bindings reference this profile.',
+                  confirmLabel: 'Delete',
+                  tone: 'crit',
+                })
+                if (ok) del.mutate()
+              }}
+            >
+              {del.isPending ? 'deleting…' : 'delete'}
+            </Btn>
+          </div>
+        </td>
+      </tr>
+      {/* e.g. 409 when bindings still reference the profile — the
+          api refuses, and that refusal used to be invisible. */}
+      {del.error && (
+        <RowError colSpan={7} error={del.error} need="write" onDismiss={() => del.reset()} />
+      )}
+    </Fragment>
   )
 }
 
@@ -602,8 +632,10 @@ function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
   })
 
   const scan = scanQ.data
-  const matched = scan?.results.filter((r) => r.matched) || []
-  const rejected = scan?.results.filter((r) => !r.matched && !r.silent) || []
+  // results is [] until the first probe finishes; guard it anyway so a
+  // null from an older api can't take the page down mid-scan.
+  const matched = scan?.results?.filter((r) => r.matched) ?? []
+  const rejected = scan?.results?.filter((r) => !r.matched && !r.silent) ?? []
   const selectedProfile = profiles.find((p) => p.id === profileId)
 
   const allMatchedSelected = matched.length > 0 && matched.every((r) => selected.has(r.ip))
@@ -986,6 +1018,7 @@ function CredentialRow({
             <Btn onClick={onEdit}>edit</Btn>
             <Btn
               tone="crit"
+              disabled={del.isPending}
               onClick={async () => {
                 const ok = await confirm({
                   title: `Delete SNMP binding for ${c.exporter}?`,
@@ -995,11 +1028,14 @@ function CredentialRow({
                 if (ok) del.mutate()
               }}
             >
-              delete
+              {del.isPending ? 'deleting…' : 'delete'}
             </Btn>
           </div>
         </td>
       </tr>
+      {del.error && (
+        <RowError colSpan={7} error={del.error} need="write" onDismiss={() => del.reset()} />
+      )}
       {test && (
         <tr>
           <td colSpan={7} className="bg-raise px-4 py-2.5 font-mono text-[11.5px]">

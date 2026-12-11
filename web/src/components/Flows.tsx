@@ -1642,6 +1642,13 @@ function InterfaceLeft({ r, onAdd }: { r: TopInterface; onAdd: (f: Filter) => vo
   const ifLbl = labelInterface(r)
   const ifValue = String(r.ifindex)
   const ifLabel = r.if_descr || `ifindex ${r.ifindex}`
+  // An ifindex only identifies an interface per exporter (ifindex 1
+  // exists on every device), so the [in]/[out] pivots also pin this
+  // row's exporter — the same pair the row's drill-down applies.
+  const addIface = (f: Filter) => {
+    onAdd({ key: 'exporter', value: r.exporter, label: r.sys_name || undefined })
+    onAdd(f)
+  }
   return (
     <span className="font-mono text-[12px] inline-flex items-baseline gap-2 min-w-0">
       <FilterTrigger k="exporter" value={r.exporter} onAdd={onAdd} label={r.sys_name || undefined}>
@@ -1656,7 +1663,7 @@ function InterfaceLeft({ r, onAdd }: { r: TopInterface; onAdd: (f: Filter) => vo
         <FilterTrigger
           k="input_ifindex"
           value={ifValue}
-          onAdd={onAdd}
+          onAdd={addIface}
           label={ifLabel}
           keyLabel="in iface"
         >
@@ -1665,7 +1672,7 @@ function InterfaceLeft({ r, onAdd }: { r: TopInterface; onAdd: (f: Filter) => vo
         <FilterTrigger
           k="output_ifindex"
           value={ifValue}
-          onAdd={onAdd}
+          onAdd={addIface}
           label={ifLabel}
           keyLabel="out iface"
         >

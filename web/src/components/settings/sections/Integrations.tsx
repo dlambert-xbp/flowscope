@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { api, type Webhook } from '../../../api'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Btn, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import { Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
 
 const KINDS: Webhook['kind'][] = ['slack', 'teams', 'pagerduty', 'http']
 const SEVERITIES = ['critical', 'warning', 'info']
@@ -14,6 +14,10 @@ export function Integrations() {
     queryFn: () => api.listWebhooks(),
   })
   const [editing, setEditing] = useState<Webhook | 'new' | null>(null)
+  // Rows only from a successful fetch. Listing webhooks is write-tier
+  // (their URLs embed secrets), so a read-only token gets a 403 here,
+  // which must not read as "no integrations".
+  const rows = list.error ? undefined : list.data?.rows
 
   return (
     <div>
@@ -28,7 +32,10 @@ export function Integrations() {
         }
       />
       <StyleScope />
-      <Section eyebrow={`Webhooks · ${list.data?.count ?? 0}`} hint="secrets sealed under FLOWSCOPE_SNMP_KEY">
+      <Section
+        eyebrow={`Webhooks · ${rows ? (list.data?.count ?? rows.length) : '—'}`}
+        hint="secrets sealed under FLOWSCOPE_SNMP_KEY"
+      >
         {editing && (
           <WebhookForm
             initial={editing === 'new' ? null : editing}
@@ -36,10 +43,11 @@ export function Integrations() {
           />
         )}
         {list.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-        {list.data && list.data.rows.length === 0 && !editing && (
+        {list.error && <LoadError what="webhooks" error={list.error} need="write" />}
+        {rows && rows.length === 0 && !editing && (
           <Empty>no integrations · click "new webhook" to wire one</Empty>
         )}
-        {list.data && list.data.rows.length > 0 && (
+        {rows && rows.length > 0 && (
           <div className="border border-line">
             <table className="w-full">
               <thead>
@@ -53,7 +61,7 @@ export function Integrations() {
                 </tr>
               </thead>
               <tbody>
-                {list.data.rows.map((w) => (
+                {rows.map((w) => (
                   <Row key={w.id} w={w} onEdit={() => setEditing(w)} />
                 ))}
               </tbody>
@@ -81,35 +89,41 @@ function Row({ w, onEdit }: { w: Webhook; onEdit: () => void }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['webhooks'] }),
   })
   return (
-    <tr className="border-b border-line/60 hover:bg-surface">
-      <td className="px-3 py-1.5 text-[12.5px] text-text">{w.name}</td>
-      <td className="px-3 py-1.5"><Tag tone="accent">{w.kind}</Tag></td>
-      <td className="px-3 py-1.5 text-[12px] font-mono text-dim truncate max-w-[40ch]" title={w.url}>{w.url}</td>
-      <td className="px-3 py-1.5 text-[12px] font-mono text-faint">
-        {(w.severity_filter ?? []).join(' · ') || 'all'}
-      </td>
-      <td className="px-3 py-1.5">
-        {w.enabled ? <Tag tone="ok">enabled</Tag> : <Tag tone="warn">disabled</Tag>}
-      </td>
-      <td className="px-3 py-1.5">
-        <div className="flex justify-end gap-2">
-          <Btn onClick={onEdit}>edit</Btn>
-          <Btn
-            tone="crit"
-            onClick={async () => {
-              const ok = await confirm({
-                title: `Delete webhook "${w.name}"?`,
-                confirmLabel: 'Delete',
-                tone: 'crit',
-              })
-              if (ok) del.mutate()
-            }}
-          >
-            delete
-          </Btn>
-        </div>
-      </td>
-    </tr>
+    <Fragment>
+      <tr className="border-b border-line/60 hover:bg-surface">
+        <td className="px-3 py-1.5 text-[12.5px] text-text">{w.name}</td>
+        <td className="px-3 py-1.5"><Tag tone="accent">{w.kind}</Tag></td>
+        <td className="px-3 py-1.5 text-[12px] font-mono text-dim truncate max-w-[40ch]" title={w.url}>{w.url}</td>
+        <td className="px-3 py-1.5 text-[12px] font-mono text-faint">
+          {(w.severity_filter ?? []).join(' · ') || 'all'}
+        </td>
+        <td className="px-3 py-1.5">
+          {w.enabled ? <Tag tone="ok">enabled</Tag> : <Tag tone="warn">disabled</Tag>}
+        </td>
+        <td className="px-3 py-1.5">
+          <div className="flex justify-end gap-2">
+            <Btn onClick={onEdit}>edit</Btn>
+            <Btn
+              tone="crit"
+              disabled={del.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: `Delete webhook "${w.name}"?`,
+                  confirmLabel: 'Delete',
+                  tone: 'crit',
+                })
+                if (ok) del.mutate()
+              }}
+            >
+              {del.isPending ? 'deleting…' : 'delete'}
+            </Btn>
+          </div>
+        </td>
+      </tr>
+      {del.error && (
+        <RowError colSpan={6} error={del.error} need="write" onDismiss={() => del.reset()} />
+      )}
+    </Fragment>
   )
 }
 

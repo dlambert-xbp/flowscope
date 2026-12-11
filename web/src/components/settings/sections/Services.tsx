@@ -1,9 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { Fragment, useState } from 'react'
 import { api, type CustomService, type LibraryRow, type ServiceLookup } from '../../../api'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Btn, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import { Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag, errorText } from '../shared'
 
 // Services panel: layered view of the port → service-name registry.
 //
@@ -108,15 +108,27 @@ function Lookup() {
           />
         </Field>
         <div className="flex-1 min-w-[300px]">
-          <LookupResult result={lookup.data} loading={lookup.isFetching} />
+          <LookupResult result={lookup.data} loading={lookup.isFetching} error={lookup.error} />
         </div>
       </div>
     </Section>
   )
 }
 
-function LookupResult({ result, loading }: { result?: ServiceLookup; loading: boolean }) {
+function LookupResult({
+  result,
+  loading,
+  error,
+}: {
+  result?: ServiceLookup
+  loading: boolean
+  error: Error | null
+}) {
   if (loading) return <div className="text-faint text-[12px] font-mono">resolving…</div>
+  // A failed lookup is not "no well-known mapping".
+  if (error) {
+    return <div className="text-crit font-mono text-[12px]">lookup failed · {errorText(error, 'read')}</div>
+  }
   if (!result || !result.found) {
     return (
       <div className="text-dim text-[12.5px] font-mono">
@@ -170,10 +182,27 @@ function Library() {
     setQ(next)
   }
 
+  // Rows only from a successful fetch; a failure is said, not shown as
+  // an empty library. An older api answered an empty search with
+  // rows: null, so read rows defensively.
+  const data = lib.error ? undefined : lib.data
+  const libRows = data?.rows ?? []
   return (
     <Section
-      eyebrow={`Library · ${lib.data?.counts.built_in ? lib.data.counts.built_in.toLocaleString() + ' entries' : 'loading…'}`}
-      hint={lib.data ? `showing ${offset + 1}–${Math.min(offset + (lib.data.rows.length ?? 0), lib.data.total)} of ${lib.data.total.toLocaleString()}` : ''}
+      eyebrow={`Library · ${
+        data?.counts.built_in
+          ? data.counts.built_in.toLocaleString() + ' entries'
+          : lib.error
+            ? '—'
+            : 'loading…'
+      }`}
+      hint={
+        !data
+          ? ''
+          : data.total === 0
+            ? 'no matches'
+            : `showing ${offset + 1}–${Math.min(offset + libRows.length, data.total)} of ${data.total.toLocaleString()}`
+      }
       actions={
         <>
           <select
@@ -200,31 +229,35 @@ function Library() {
         </>
       }
     >
-      <div className="border border-line">
-        <table className="w-full">
-          <thead>
-            <tr className="border-b border-line bg-raise">
-              <Th>name</Th>
-              <Th>proto</Th>
-              <Th className="r">port</Th>
-              <Th>source</Th>
-              <Th>description</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {lib.data?.rows.map((r) => (
-              <LibraryRow_ key={`${r.proto}-${r.port}-${r.name}`} r={r} />
-            ))}
-            {lib.data && lib.data.rows.length === 0 && (
-              <tr>
-                <td colSpan={5} className="px-3 py-4 text-center text-faint text-[12px] font-mono">
-                  no matches
-                </td>
+      {lib.error ? (
+        <LoadError what="service library" error={lib.error} need="read" />
+      ) : (
+        <div className="border border-line">
+          <table className="w-full">
+            <thead>
+              <tr className="border-b border-line bg-raise">
+                <Th>name</Th>
+                <Th>proto</Th>
+                <Th className="r">port</Th>
+                <Th>source</Th>
+                <Th>description</Th>
               </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {libRows.map((r) => (
+                <LibraryRow_ key={`${r.proto}-${r.port}-${r.name}`} r={r} />
+              ))}
+              {data && libRows.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-3 py-4 text-center text-faint text-[12px] font-mono">
+                    no matches
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="mt-3 flex items-center gap-2 font-mono text-[11px]">
         <Btn onClick={() => setOffset(Math.max(0, offset - limit))} disabled={offset === 0}>
@@ -232,7 +265,7 @@ function Library() {
         </Btn>
         <Btn
           onClick={() => setOffset(offset + limit)}
-          disabled={!lib.data || offset + limit >= lib.data.total}
+          disabled={!data || offset + limit >= data.total}
         >
           next
         </Btn>
@@ -286,10 +319,11 @@ function Custom() {
     queryFn: () => api.listCustomServices(),
   })
   const [editing, setEditing] = useState<CustomService | 'new' | null>(null)
+  const rows = list.error ? undefined : list.data?.rows
 
   return (
     <Section
-      eyebrow={`Custom services · ${list.data?.count ?? 0}`}
+      eyebrow={`Custom services · ${rows ? (list.data?.count ?? rows.length) : '—'}`}
       hint="overlay on top of the built-in registry · narrowest match wins"
       actions={
         <Btn tone="accent" onClick={() => setEditing('new')}>
@@ -308,13 +342,15 @@ function Custom() {
         <div className="text-dim font-mono text-[12px]">loading…</div>
       )}
 
-      {list.data && list.data.rows.length === 0 && (
+      {list.error && <LoadError what="custom services" error={list.error} need="read" />}
+
+      {rows && rows.length === 0 && (
         <Empty>
           no custom services yet · click "new" to add one
         </Empty>
       )}
 
-      {list.data && list.data.rows.length > 0 && (
+      {rows && rows.length > 0 && (
         <div className="border border-line">
           <table className="w-full">
             <thead>
@@ -328,7 +364,7 @@ function Custom() {
               </tr>
             </thead>
             <tbody>
-              {list.data.rows.map((c) => (
+              {rows.map((c) => (
                 <CustomRow key={c.id} c={c} onEdit={() => setEditing(c)} />
               ))}
             </tbody>
@@ -339,51 +375,69 @@ function Custom() {
   )
 }
 
+// invalidateServiceNames refreshes everything that shows a resolved
+// service name after a custom service changes. The api re-primes its
+// resolver before answering a put/delete, so the refetch sees the
+// edit. ['service-name'] (ServiceLabel) is cached with an infinite
+// staleTime, so without this every chip keeps the old name until a
+// full reload. The library is built-in only and is unaffected.
+function invalidateServiceNames(qc: QueryClient) {
+  qc.invalidateQueries({ queryKey: ['custom-services'] })
+  qc.invalidateQueries({ queryKey: ['service-name'] })
+  qc.invalidateQueries({ queryKey: ['service-lookup'] })
+}
+
 function CustomRow({ c, onEdit }: { c: CustomService; onEdit: () => void }) {
   const qc = useQueryClient()
   const confirm = useAppConfirm()
   const del = useMutation({
     mutationFn: () => api.deleteCustomService(c.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['custom-services'] }),
+    onSuccess: () => invalidateServiceNames(qc),
   })
 
   const portText =
     c.port_lo === c.port_hi ? String(c.port_lo) : `${c.port_lo}–${c.port_hi}`
 
   return (
-    <tr className="border-b border-line/60 hover:bg-surface">
-      <td className="px-3 py-1.5 text-[12.5px] text-text">{c.name}</td>
-      <td className="px-3 py-1.5 text-[12.5px] font-mono text-dim uppercase">{c.proto}</td>
-      <td className="px-3 py-1.5 text-[12.5px] font-mono text-text text-right tabular-nums">
-        {portText}
-      </td>
-      <td className="px-3 py-1.5 text-[12px]">
-        {c.group ? <Tag tone="accent">{c.group}</Tag> : <span className="text-faint">—</span>}
-      </td>
-      <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-        {c.updated_at ? c.updated_at.slice(0, 19).replace('T', ' ') : '—'}
-        {c.updated_by ? ` · ${c.updated_by}` : ''}
-      </td>
-      <td className="px-3 py-1.5">
-        <div className="flex justify-end gap-2">
-          <Btn onClick={onEdit}>edit</Btn>
-          <Btn
-            tone="crit"
-            onClick={async () => {
-              const ok = await confirm({
-                title: `Delete ${c.name}?`,
-                body: 'The override is removed and the built-in name (if any) returns.',
-                confirmLabel: 'Delete',
-                tone: 'crit',
-              })
-              if (ok) del.mutate()
-            }}
-          >
-            delete
-          </Btn>
-        </div>
-      </td>
-    </tr>
+    <Fragment>
+      <tr className="border-b border-line/60 hover:bg-surface">
+        <td className="px-3 py-1.5 text-[12.5px] text-text">{c.name}</td>
+        <td className="px-3 py-1.5 text-[12.5px] font-mono text-dim uppercase">{c.proto}</td>
+        <td className="px-3 py-1.5 text-[12.5px] font-mono text-text text-right tabular-nums">
+          {portText}
+        </td>
+        <td className="px-3 py-1.5 text-[12px]">
+          {c.group ? <Tag tone="accent">{c.group}</Tag> : <span className="text-faint">—</span>}
+        </td>
+        <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
+          {c.updated_at ? c.updated_at.slice(0, 19).replace('T', ' ') : '—'}
+          {c.updated_by ? ` · ${c.updated_by}` : ''}
+        </td>
+        <td className="px-3 py-1.5">
+          <div className="flex justify-end gap-2">
+            <Btn onClick={onEdit}>edit</Btn>
+            <Btn
+              tone="crit"
+              disabled={del.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: `Delete ${c.name}?`,
+                  body: 'The override is removed and the built-in name (if any) returns.',
+                  confirmLabel: 'Delete',
+                  tone: 'crit',
+                })
+                if (ok) del.mutate()
+              }}
+            >
+              {del.isPending ? 'deleting…' : 'delete'}
+            </Btn>
+          </div>
+        </td>
+      </tr>
+      {del.error && (
+        <RowError colSpan={6} error={del.error} need="write" onDismiss={() => del.reset()} />
+      )}
+    </Fragment>
   )
 }
 
@@ -404,7 +458,7 @@ function CustomForm({ initial, onClose }: { initial: CustomService | null; onClo
   const save = useMutation({
     mutationFn: () => api.putCustomService(c),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['custom-services'] })
+      invalidateServiceNames(qc)
       onClose()
     },
     onError: (e: Error) => setError(e.message),

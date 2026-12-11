@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api, type AlertRuleAvailable, type AlertRuleSetting } from '../../../api'
 import { SectionHeader } from '../Shell'
-import { Btn, Field, Section, StyleScope, Tag } from '../shared'
+import { Btn, Field, LoadError, SaveErrorBanner, Section, StyleScope, Tag } from '../shared'
 
 // AlertsTuning: per-rule overrides for the Go-coded rules in
 // internal/alerteng. The "available" list comes from the api so a
@@ -36,6 +36,15 @@ export function AlertsTuning() {
 
       {data.isLoading && (
         <div className="px-6 pt-4 text-dim text-[12px] font-mono">loading…</div>
+      )}
+
+      {/* A failed load used to render nothing under the header. Rule
+          forms from an earlier good load stay mounted so unsaved
+          edits survive a failed refetch. */}
+      {data.error && (
+        <div className="px-6 pt-4">
+          <LoadError what="alert rules" error={data.error} need="read" />
+        </div>
       )}
 
       {data.data?.available.map((rule) => (
@@ -85,7 +94,12 @@ function RuleSection({
 
   const save = useMutation({
     mutationFn: (s: AlertRuleSetting) => api.putAlertRule(s),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['alert-rules'] }),
+    // The api also rewrites this rule's seed instance (dual-write), so
+    // the Per-device rules view must refetch too.
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['alert-rules'] })
+      qc.invalidateQueries({ queryKey: ['alert-instances'] })
+    },
     // Failed save: keep the local edits protected from refetches.
     onError: () => setDirty(true),
   })
@@ -122,6 +136,7 @@ function RuleSection({
         </Btn>
       }
     >
+      {save.error && <SaveErrorBanner error={save.error} need="write" />}
       <div className="text-[13px] text-dim mb-3 max-w-[80ch]">{rule.description}</div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3">

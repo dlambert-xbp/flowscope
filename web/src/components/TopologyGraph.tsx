@@ -192,6 +192,11 @@ function DeviceNode({
     <div
       className={`bg-surface border ${borderClass} px-3 py-2 font-mono text-[12px] min-w-0 max-w-[200px]`}
       style={{ width: NODE_WIDTH }}
+      title={
+        data.discovered
+          ? "Seen only in a neighbor's LLDP/CDP: not walked by SNMP, so there is no device page to open."
+          : undefined
+      }
     >
       {/* react-flow needs source + target handles for edges to land. */}
       <Handle type="target" position={Position.Top} className="opacity-0" />
@@ -223,6 +228,13 @@ function DeviceNode({
 }
 
 const nodeTypes = { device: DeviceNode }
+
+// isIPAddress tells a walked device's node ID (its IPv4/IPv6 address)
+// apart from a discovered-only node's synthetic "chassis:<id>" ID.
+function isIPAddress(s: string): boolean {
+  if (/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(s)) return true
+  return s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s)
+}
 
 // dagreLayout runs the dagre top-down layout. Returns the same nodes
 // + edges with x/y populated. Dagre is the right call for L2
@@ -400,6 +412,11 @@ function TopologyGraphInner({ selectedExporter, onSelectExporter }: TopologyGrap
   }, [flow, layouted.nodes, selectedExporter, scoped.effectiveScope])
 
   const handleNodeClick: NodeMouseHandler = (_, n) => {
+    // Only walked devices (keyed by IP) have a device page. LLDP/CDP-
+    // only neighbors carry a synthetic "chassis:<id>" key; selecting
+    // one would 400 on /api/devices/{id}, so those clicks are no-ops
+    // (the node's tooltip says why).
+    if (!isIPAddress(n.id)) return
     // Synchronously inform the host (Devices.tsx) BEFORE any async
     // refetch — render-on-state-change. The host then updates the
     // URL device param + selected state; this component re-renders

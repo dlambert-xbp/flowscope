@@ -1,9 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { api, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import {
+  Banner,
+  Btn,
+  Empty,
+  Field,
+  LoadError,
+  RowError,
+  SaveErrorBanner,
+  Section,
+  StyleScope,
+  Tag,
+  errorText,
+} from '../shared'
 
 // AuthTokens: per-token API tokens + OIDC config. The OIDC login
 // flow ships disabled in v1 (Phase 2) — the form is here so the
@@ -37,15 +49,18 @@ function SessionToken() {
   })()
   const [tok, setTok] = useState(initial)
   const [saved, setSaved] = useState(false)
+  const qc = useQueryClient()
   return (
     <Section
       eyebrow="Session token"
-      hint="sent on writes via X-Auth-Token · stored in localStorage only"
+      hint="sent on every API request via X-Auth-Token · stored in localStorage only"
     >
       <Banner tone="accent">
-        Settings writes go through the <code className="font-mono text-text">X-Auth-Token</code>{' '}
-        header. Paste a token here and it'll be attached to every PUT/POST/DELETE
-        from this browser. Reads stay open behind the proxy.
+        Paste a token here and it'll be attached, as the{' '}
+        <code className="font-mono text-text">X-Auth-Token</code> header, to every API
+        request from this browser: reads (GET) as well as writes (PUT/POST/DELETE). When
+        the server enforces auth, reads need a token with read scope, settings and SNMP
+        changes need write scope, and API tokens, OIDC and the audit log need admin scope.
       </Banner>
       <div className="flex items-end gap-3 max-w-[800px]" data-testid="auth-session-token-form">
         <div className="flex-1">
@@ -70,6 +85,9 @@ function SessionToken() {
           onClick={() => {
             setSettingsAuthToken(tok)
             setSaved(true)
+            // Re-run every query with the new X-Auth-Token: results
+            // (and 401/403s) fetched under the old token are stale.
+            qc.invalidateQueries()
           }}
         >
           {saved ? 'saved' : 'save'}
@@ -79,6 +97,7 @@ function SessionToken() {
             setTok('')
             setSettingsAuthToken('')
             setSaved(false)
+            qc.invalidateQueries()
           }}
         >
           clear
@@ -98,9 +117,12 @@ function Tokens() {
   const [creating, setCreating] = useState(false)
   const [minted, setMinted] = useState<APIToken | null>(null)
 
+  // Rows only once the list has loaded; a failed (e.g. 403) fetch must
+  // not read as "API tokens · 0".
+  const rows = list.error ? undefined : list.data?.rows
   return (
     <Section
-      eyebrow={`API tokens · ${list.data?.count ?? 0}`}
+      eyebrow={`API tokens · ${rows ? (list.data?.count ?? rows.length) : '—'}`}
       hint="bcrypt-hashed in ClickHouse · plaintext shown once"
       actions={
         <Btn tone="accent" size="md" onClick={() => setCreating(true)}>
@@ -120,10 +142,11 @@ function Tokens() {
       {minted && <MintedReveal t={minted} onClose={() => setMinted(null)} />}
 
       {list.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-      {list.data && list.data.rows.length === 0 && !creating && !minted && (
+      {list.error && <LoadError what="API tokens" error={list.error} need="admin" />}
+      {rows && rows.length === 0 && !creating && !minted && (
         <Empty>no tokens · the shared FLOWSCOPE_AUTH_TOKEN env var still works</Empty>
       )}
-      {list.data && list.data.rows.length > 0 && (
+      {rows && rows.length > 0 && (
         <div className="border border-line">
           <table className="w-full">
             <thead>
@@ -138,7 +161,7 @@ function Tokens() {
               </tr>
             </thead>
             <tbody>
-              {list.data.rows.map((t) => (
+              {rows.map((t) => (
                 <TokenRow key={t.id} t={t} />
               ))}
             </tbody>
@@ -166,44 +189,55 @@ function TokenRow({ t }: { t: APIToken }) {
   })
   const revoked = !!t.revoked_at && t.revoked_at !== '0001-01-01T00:00:00Z' && !t.revoked_at.startsWith('1970')
   return (
-    <tr className="border-b border-line/60 hover:bg-surface">
-      <td className="px-3 py-1.5 text-[12.5px] text-text">{t.name}</td>
-      <td className="px-3 py-1.5">
-        <Tag tone={t.scope === 'admin' ? 'crit' : t.scope === 'write' ? 'accent' : undefined}>
-          {t.scope}
-        </Tag>
-      </td>
-      <td className="px-3 py-1.5 text-[12px] font-mono text-faint">fls_{t.prefix}</td>
-      <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-        {t.created_at?.slice(0, 19).replace('T', ' ')} {t.created_by ? `· ${t.created_by}` : ''}
-      </td>
-      <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-        {t.last_used_at && !t.last_used_at.startsWith('0001') && !t.last_used_at.startsWith('1970')
-          ? t.last_used_at.slice(0, 19).replace('T', ' ')
-          : 'never'}
-      </td>
-      <td className="px-3 py-1.5">
-        {revoked ? <Tag tone="crit">revoked</Tag> : <Tag tone="ok">active</Tag>}
-      </td>
-      <td className="px-3 py-1.5 text-right">
-        {!revoked && (
-          <Btn
-            tone="crit"
-            onClick={async () => {
-              const ok = await confirm({
-                title: `Revoke "${t.name}"?`,
-                body: 'Active integrations using this token will start failing.',
-                confirmLabel: 'Revoke',
-                tone: 'crit',
-              })
-              if (ok) revoke.mutate()
-            }}
-          >
-            revoke
-          </Btn>
-        )}
-      </td>
-    </tr>
+    <Fragment>
+      <tr className="border-b border-line/60 hover:bg-surface">
+        <td className="px-3 py-1.5 text-[12.5px] text-text">{t.name}</td>
+        <td className="px-3 py-1.5">
+          <Tag tone={t.scope === 'admin' ? 'crit' : t.scope === 'write' ? 'accent' : undefined}>
+            {t.scope}
+          </Tag>
+        </td>
+        <td className="px-3 py-1.5 text-[12px] font-mono text-faint">fls_{t.prefix}</td>
+        <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
+          {t.created_at?.slice(0, 19).replace('T', ' ')} {t.created_by ? `· ${t.created_by}` : ''}
+        </td>
+        <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
+          {t.last_used_at && !t.last_used_at.startsWith('0001') && !t.last_used_at.startsWith('1970')
+            ? t.last_used_at.slice(0, 19).replace('T', ' ')
+            : 'never'}
+        </td>
+        <td className="px-3 py-1.5">
+          {revoked ? <Tag tone="crit">revoked</Tag> : <Tag tone="ok">active</Tag>}
+        </td>
+        <td className="px-3 py-1.5 text-right">
+          {!revoked && (
+            <Btn
+              tone="crit"
+              disabled={revoke.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: `Revoke "${t.name}"?`,
+                  body: 'Active integrations using this token will start failing.',
+                  confirmLabel: 'Revoke',
+                  tone: 'crit',
+                })
+                if (ok) revoke.mutate()
+              }}
+            >
+              {revoke.isPending ? 'revoking…' : 'revoke'}
+            </Btn>
+          )}
+        </td>
+      </tr>
+      {revoke.error && (
+        <RowError
+          colSpan={7}
+          error={revoke.error}
+          need="admin"
+          onDismiss={() => revoke.reset()}
+        />
+      )}
+    </Fragment>
   )
 }
 
@@ -211,10 +245,16 @@ function CreateForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
   const [name, setName] = useState('')
   const [scope, setScope] = useState<APIToken['scope']>('write')
   const [error, setError] = useState<string | null>(null)
+  const qc = useQueryClient()
   const create = useMutation({
     mutationFn: () => api.createToken(name, scope),
-    onSuccess: (t) => onCreated(t as APIToken),
-    onError: (e: Error) => setError(e.message),
+    onSuccess: (t) => {
+      // The list doesn't poll; refetch so the new token shows up
+      // without a page reload.
+      qc.invalidateQueries({ queryKey: ['api-tokens'] })
+      onCreated(t as APIToken)
+    },
+    onError: (e: Error) => setError(errorText(e, 'admin')),
   })
   return (
     <div className="border border-accent/40 bg-accent-wash px-4 py-4 mb-4">
@@ -322,14 +362,35 @@ function OIDC() {
     save.mutate(c)
   }
 
-  if (!c) return null
+  // Not hydrated yet: say whether it's loading or failed (a 403 here
+  // means the session token isn't admin) instead of rendering nothing.
+  if (!c) {
+    return (
+      <Section eyebrow="OIDC SSO">
+        {data.error ? (
+          <LoadError what="OIDC config" error={data.error} need="admin" />
+        ) : (
+          <div className="text-dim text-[12px] font-mono">loading…</div>
+        )}
+      </Section>
+    )
+  }
 
   // Phase 2 ships in this PR — show the operator the active sign-in
   // entry point when the flag is on, and the rollback hint when it's
-  // off. The Banner tone tracks state so a glance is enough.
-  const enabled = !!c.enabled
+  // off. The Banner tone tracks state so a glance is enough. It tracks
+  // the SAVED config, not the form: an unsaved (or rejected) "enabled"
+  // must not claim the login flow is active.
+  const enabled = !!(data.data ?? c).enabled
   return (
     <Section eyebrow="OIDC SSO" hint={enabled ? 'login flow active' : 'login flow staged · enable to activate'}>
+      {/* The form keeps the last good config (and any edits) when a
+          refetch fails, e.g. after switching to a non-admin token. */}
+      {data.error && (
+        <div className="mb-3">
+          <LoadError what="OIDC config" error={data.error} need="admin" />
+        </div>
+      )}
       {enabled ? (
         <Banner tone="accent">
           <strong className="text-accent">Active.</strong> Users can sign in via
@@ -408,7 +469,13 @@ function OIDC() {
         <Btn tone="accent" size="md" disabled={save.isPending} onClick={submit}>
           {save.isPending ? 'saving…' : 'save'}
         </Btn>
+        {dirty && <span className="font-mono text-[11px] text-warn">unsaved changes</span>}
       </div>
+      {save.error && (
+        <div className="mt-3">
+          <SaveErrorBanner error={save.error} need="admin" />
+        </div>
+      )}
     </Section>
   )
 }

@@ -313,6 +313,24 @@ export type IngestHealth = {
   emit_errors_total: Record<string, number>
   template_cache: { hits: number; misses: number; size: number }
   ring_size: number
+  // Fields below are newer than the endpoint itself: an older ingest
+  // omits them, so every reader must tolerate undefined.
+  //
+  // 1 = bound and receiving, 0 = down; keyed by listener (netflow, ipfix, sflow).
+  listener_up?: Record<string, number>
+  // Kernel UDP socket drops per listener. Empty or missing = not
+  // available on this platform (non-Linux), which is NOT zero drops.
+  udp_socket_drops_total?: Record<string, number>
+  udp_rx_queue_bytes?: Record<string, number>
+  udp_rcvbuf_bytes?: Record<string, number>
+  // ClickHouse batch writer, keyed / labelled by table (flows,
+  // iface_counter_samples).
+  batch_rows_total?: Record<string, number>
+  // label: 'buffer_full' | 'flush_error'
+  batch_rows_dropped_total?: { protocol: string; label: string; value: number }[]
+  // label: 'ok' | 'error'
+  batch_flushes_total?: { protocol: string; label: string; value: number }[]
+  batch_buffered_rows?: Record<string, number>
 }
 
 export type ExporterHealthRow = {
@@ -836,6 +854,20 @@ function maybeRedirectToLogin(r: Response): boolean {
   return true
 }
 
+// HttpError is what getJSON / settingsWrite reject with on a non-2xx
+// response. The message is unchanged from the plain-Error days; the
+// typed status lets the UI tell "the request failed because the token
+// lacks scope" (403) or "no/invalid token" (401) apart from a real
+// outage without parsing message strings.
+export class HttpError extends Error {
+  readonly status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'HttpError'
+    this.status = status
+  }
+}
+
 async function getJSON<T>(url: string): Promise<T> {
   // Phase 1 auth: when the operator has saved an X-Auth-Token in
   // localStorage (Settings page), attach it to every read so the
@@ -855,9 +887,9 @@ async function getJSON<T>(url: string): Promise<T> {
     if (maybeRedirectToLogin(r)) {
       // Reject with an Error so React Query treats this as a failed
       // request; the location.assign above will navigate away.
-      throw new Error(`${url} → 401 (redirecting to /auth/login)`)
+      throw new HttpError(`${url} → 401 (redirecting to /auth/login)`, 401)
     }
-    throw new Error(`${url} → ${r.status} ${r.statusText}`)
+    throw new HttpError(`${url} → ${r.status} ${r.statusText}`, r.status)
   }
   return (await r.json()) as T
 }
@@ -1014,10 +1046,20 @@ export const api = {
     getJSON<Device>(
       `/api/devices/${encodeURIComponent(exporter)}?${timeQuery(range)}`,
     ),
-  deviceInventory: (exporter: string) =>
+  // deviceInventory resolves 404 ("SNMP hasn't walked this exporter
+  // yet", an expected state) to null — TanStack Query rejects undefined
+  // query data — and rejects on every other failure, so a 500 or 403 is
+  // never mistaken for "not walked yet". Every query on
+  // ['device-inventory', exporter] goes through here, so the views
+  // sharing that cache entry (Devices, the Flows interface picker) agree
+  // on what a 404 means whichever of them fetched last.
+  deviceInventory: (exporter: string): Promise<DeviceInventory | null> =>
     getJSON<DeviceInventory>(
       `/api/devices/${encodeURIComponent(exporter)}/inventory`,
-    ),
+    ).catch((e: unknown) => {
+      if (e instanceof HttpError && e.status === 404) return null
+      throw e
+    }),
   deviceResources: (exporter: string, range?: TimeRangeArg) =>
     getJSON<DeviceResourcesResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/resources?${timeQuery(range, 86400)}`,
@@ -1084,7 +1126,7 @@ export const api = {
     })
     if (!r.ok) {
       const txt = await r.text()
-      throw new Error(`DELETE ${exporter} → ${r.status}: ${txt}`)
+      throw new HttpError(`DELETE ${exporter} → ${r.status}: ${txt}`, r.status)
     }
     return r.json()
   },
@@ -1126,7 +1168,9 @@ export const api = {
       method: 'DELETE',
       headers: authHeaders(false),
     })
-    if (!r.ok) throw new Error(`DELETE profile ${id} → ${r.status}: ${await r.text()}`)
+    if (!r.ok) {
+      throw new HttpError(`DELETE profile ${id} → ${r.status}: ${await r.text()}`, r.status)
+    }
     return r.json()
   },
   createScan: async (profile_id: string, range: string) => {
@@ -1422,10 +1466,10 @@ async function settingsWrite<T = unknown>(
   })
   if (!r.ok) {
     if (maybeRedirectToLogin(r)) {
-      throw new Error(`${method} ${url} → 401 (redirecting to /auth/login)`)
+      throw new HttpError(`${method} ${url} → 401 (redirecting to /auth/login)`, 401)
     }
     const text = await r.text()
-    throw new Error(`${method} ${url} → ${r.status}: ${text}`)
+    throw new HttpError(`${method} ${url} → ${r.status}: ${text}`, r.status)
   }
   return (await r.json()) as T
 }

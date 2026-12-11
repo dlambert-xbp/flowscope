@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { api, type AuditEntry } from '../../../api'
 import { SectionHeader } from '../Shell'
-import { Empty, Field, Section, StyleScope, Tag } from '../shared'
+import { Empty, Field, LoadError, Section, StyleScope, Tag } from '../shared'
 
 const RESOURCES = [
   '',
@@ -30,6 +30,9 @@ export function Audit() {
   })
 
   const [expanded, setExpanded] = useState<string | null>(null)
+  // Rows only from a successful fetch: a 403 (non-admin token) must not
+  // read as "Events · 0 · no audit events match".
+  const rows = data.error ? undefined : data.data?.rows
 
   return (
     <div>
@@ -75,12 +78,13 @@ export function Audit() {
         </div>
       </Section>
 
-      <Section eyebrow={`Events · ${data.data?.count ?? 0}`}>
+      <Section eyebrow={`Events · ${rows ? (data.data?.count ?? rows.length) : '—'}`}>
         {data.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-        {data.data && data.data.rows.length === 0 && (
+        {data.error && <LoadError what="audit log" error={data.error} need="admin" />}
+        {rows && rows.length === 0 && (
           <Empty>no audit events match · try clearing filters</Empty>
         )}
-        {data.data && data.data.rows.length > 0 && (
+        {rows && rows.length > 0 && (
           <div className="border border-line">
             <table className="w-full">
               <thead>
@@ -95,7 +99,7 @@ export function Audit() {
                 </tr>
               </thead>
               <tbody>
-                {data.data.rows.map((e, i) => (
+                {rows.map((e, i) => (
                   <Row
                     key={i}
                     e={e}
