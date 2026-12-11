@@ -9,10 +9,14 @@
 //  1. SELECT FINAL the current row for the lease name.
 //  2. If no row, or holder == self, or expires_at < now() → INSERT a
 //     new row with updated expires_at and acquired_at = now().
-//  3. SELECT FINAL again to confirm self is the holder. The second
-//     read closes the race when two followers attempt to acquire
-//     simultaneously — the row with the greater acquired_at wins on
-//     merge, and our confirmation read reflects that.
+//  3. SELECT FINAL again to confirm self is the holder. When two
+//     candidates' rows have both landed, the one with the greater
+//     acquired_at wins on merge, and every confirmation read agrees.
+//  4. Run leads only if the next attempt, a poll later, confirms it
+//     again. Two candidates that find the lease free at the same
+//     moment can each pass step 2 before the other's row lands, and
+//     each read in step 3 before it does; by the next poll both rows
+//     have landed (see attemptOnce).
 //
 // Lease semantics (single-replica preserved):
 //   - On a clean restart the previous holder either released the lease
@@ -252,9 +256,11 @@ SELECT holder, expires_at FROM leader_lease FINAL WHERE name = ?
 }
 
 // Run is the high-level driver. It calls acquire/renew on a loop until
-// ctx is cancelled. When the lease is won, onBecomeLeader is invoked
-// with a child context that is cancelled the moment the lease is lost
-// (deliberately or via DB-reported handover). onBecomeLeader is
+// ctx is cancelled. When the lease is won, and still held one poll
+// later, onBecomeLeader is invoked with a child context that is
+// cancelled the moment the lease is lost (deliberately or via
+// DB-reported handover). Acquire alone does not wait for that second
+// confirmation. onBecomeLeader is
 // expected to start its long-lived goroutines and return when the
 // child context is done — the engine + dispatcher already follow this
 // pattern in cmd/alert/main.go.
@@ -276,6 +282,9 @@ func (l *Lease) Run(ctx context.Context, onBecomeLeader func(ctx context.Context
 	var leaderCancel context.CancelFunc
 	var leaderErrCh chan error
 	leading := false
+	// candidate is set once an attempt has won the lease; the replica
+	// leads only if the next attempt still finds it the holder.
+	candidate := false
 
 	stopLeader := func(reason string) {
 		if !leading {
@@ -308,16 +317,16 @@ func (l *Lease) Run(ctx context.Context, onBecomeLeader func(ctx context.Context
 	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
 
-	// Try once immediately so single-replica deployments don't wait
-	// for the first tick.
-	l.attemptOnce(ctx, &leading, &leaderCancel, &leaderErrCh, onBecomeLeader, stopLeader)
+	// Try once immediately: a replica that wins becomes a candidate now
+	// and leads from the first tick.
+	l.attemptOnce(ctx, &leading, &candidate, &leaderCancel, &leaderErrCh, onBecomeLeader, stopLeader)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
-			l.attemptOnce(ctx, &leading, &leaderCancel, &leaderErrCh, onBecomeLeader, stopLeader)
+			l.attemptOnce(ctx, &leading, &candidate, &leaderCancel, &leaderErrCh, onBecomeLeader, stopLeader)
 		}
 	}
 }
@@ -329,6 +338,7 @@ func (l *Lease) Run(ctx context.Context, onBecomeLeader func(ctx context.Context
 func (l *Lease) attemptOnce(
 	ctx context.Context,
 	leading *bool,
+	candidate *bool,
 	leaderCancel *context.CancelFunc,
 	leaderErrCh *chan error,
 	onBecomeLeader func(ctx context.Context) error,
@@ -337,23 +347,38 @@ func (l *Lease) attemptOnce(
 	err := l.acquireOnce(ctx)
 	switch {
 	case err == nil:
-		if !*leading {
-			l.logger.Info("leaderlease: acquired", "name", l.name, "holder", l.holder, "ttl", l.ttl.String())
-			obs.AlertLeaseAcquiredTotal.Inc()
-			obs.AlertLeaseHeld.Set(1)
-			lctx, cancel := context.WithCancel(ctx)
-			*leaderCancel = cancel
-			errCh := make(chan error, 1)
-			*leaderErrCh = errCh
-			go func() {
-				defer close(errCh)
-				if cbErr := onBecomeLeader(lctx); cbErr != nil {
-					errCh <- cbErr
-				}
-			}()
-			*leading = true
+		if *leading {
+			return
 		}
+		// Winning once is not enough to lead. Two replicas that find
+		// the lease free at the same moment both pass the insert's "no
+		// other fresh holder" check before either row has landed, and
+		// the read after an insert can come before the other insert
+		// lands, so both can see themselves as the holder. A poll later
+		// both rows have landed and every replica's SELECT FINAL picks
+		// the same one: lead only if that is still this replica.
+		if !*candidate {
+			*candidate = true
+			l.logger.Debug("leaderlease: won the lease; leading if still the holder next poll", "name", l.name, "holder", l.holder)
+			return
+		}
+		*candidate = false
+		l.logger.Info("leaderlease: acquired", "name", l.name, "holder", l.holder, "ttl", l.ttl.String())
+		obs.AlertLeaseAcquiredTotal.Inc()
+		obs.AlertLeaseHeld.Set(1)
+		lctx, cancel := context.WithCancel(ctx)
+		*leaderCancel = cancel
+		errCh := make(chan error, 1)
+		*leaderErrCh = errCh
+		go func() {
+			defer close(errCh)
+			if cbErr := onBecomeLeader(lctx); cbErr != nil {
+				errCh <- cbErr
+			}
+		}()
+		*leading = true
 	case errors.Is(err, ErrNotLeader):
+		*candidate = false
 		if *leading {
 			stopLeader("not the leader on renew")
 		}
