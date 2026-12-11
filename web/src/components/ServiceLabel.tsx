@@ -17,9 +17,8 @@ export function protoNumberToString(proto: number): string {
 
 // useServiceName resolves a (proto, port) tuple via /api/services/lookup
 // and caches the answer indefinitely — service names don't change
-// during a session, so refetching every 2 seconds (the project default)
-// would only burn requests. The override here disables polling and
-// declares the value never stale.
+// during a session. Polling is off (the project default); the value
+// is also declared never stale so remounts don't refetch it.
 export function useServiceName(proto: number, port: number) {
   const protoStr = protoNumberToString(proto)
   return useQuery<ServiceLookup>({

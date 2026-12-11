@@ -13,6 +13,13 @@ A self-hostable, Azure-native appliance that gives an enterprise network team **
 - **Streaming telemetry** — gNMI dial-in / dial-out, OpenConfig models
 - **Synthetic correlation** — BGP session state, interface up/down, capacity headroom
 
+The product is organised around two jobs an operator actually has:
+
+- **Flows — "where is the traffic going, and why?"** Find and follow *any* flow, enriched with hostnames, countries, ASNs, owners and your own site/application tags, and dig into it with graphing at least as deep as the best dedicated flow tools.
+- **Monitoring — "is every device healthy, and what is about to break?"** Everything about a device — SNMP, gNMI streaming telemetry, sFlow counters, BGP, LLDP — in one place, with baselines and topology-aware alerting that say something meaningful instead of the threshold noise of a traditional NMS.
+
+Both share one device inventory, one alert engine and one graphing language, so a saturated interface in Monitoring is one click from *who* is saturating it in Flows.
+
 It must be:
 
 - **Polished** — looks and feels like a product, not a homelab project
@@ -84,9 +91,12 @@ Two physical tiers, one logical view:
 | Tier | Store | Retention | Purpose |
 |---|---|---|---|
 | **Hot** | In-process ring (Go channel-fed deque, ~5k entries per ingest replica) | seconds | Sub-second live views before ClickHouse commits land |
-| **Warm + Cold** | ClickHouse with TTL policies — `flows`, `iface_counter_samples`, `events` | 7 days local SSD → 90+ days S3/ADLS via TTL move | Historical drilldown, top-N aggregations, forensics, capacity planning |
+| **Warm + Cold** | ClickHouse with TTL policies — `flows`, `iface_counter_samples`, `events` | 7 days local SSD → 90+ days S3/ADLS via TTL move | Historical drilldown, forensics, per-flow investigation |
+| **Rollups** | ClickHouse materialized views into `SummingMergeTree` tables, 1-minute and 1-hour grain, keyed by the common dimensions (exporter, interface, src/dst, port/proto, country, ASN, tags) | 30–90+ days (hours grain: 13 months) | Every dashboard, top-N, Sankey, map and trend chart |
 
 ClickHouse handles the warm/cold split transparently via partition TTL clauses: hot partitions live on premium SSD, age out to blob storage, all queryable as one table. No external mover, no Parquet rotation logic, no DuckDB swap.
+
+**Dashboards read rollups, investigations read raw.** A chart that re-aggregates days of raw flows every few seconds is how a flow tool becomes slow; the rollup tables make any graph over any window a small read. Raw flows are reserved for drill-down to individual records, where the window is already narrow.
 
 **Key invariant:** sFlow / gNMI counter samples are *authoritative* for interface throughput. Flow-derived totals are estimates. Anywhere the UI shows a rate, it prefers counter-sample diffs and falls back to flow buckets, labeling the source explicitly (`counters` | `gnmi` | `flows`).
 
@@ -112,6 +122,8 @@ No shared mutable global outside of explicitly synchronized stores. New state cr
 
 We extend `goflow2` parsers as a base; every parsed record funnels into a single `record.Emit` fan-out so there is exactly one place to instrument, rate-limit, or extend.
 
+**Volumes must be true.** Sampled sources (sFlow, sampled NetFlow/IPFIX) are scaled by their sampling rate at ingest, and the rate is stored with the record. A flow tool whose byte counts are off by the sampling ratio cannot be trusted for anything else.
+
 ### 4.2 SNMP
 
 - v2c and v3 supported via `gosnmp/gosnmp`
@@ -128,6 +140,8 @@ We extend `goflow2` parsers as a base; every parsed record funnels into a single
 - Falls back to SNMP automatically if a device does not advertise gNMI
 - Dial-out collector for vendors that prefer push-from-device
 
+**The fleet is multi-vendor.** Arista EOS is the majority and the first gNMI target; Cisco (IOS-XR / NX-OS / IOS-XE, where gNMI is available) follows. Check Point and other platforms without usable streaming telemetry stay on SNMP, with vendor-specific health MIBs where the standard ones fall short. A device is never second-class in the UI because of how its data arrives — the source is a label on the chart, not a different screen.
+
 ### 4.4 BGP state
 
 Two acquisition paths, in preference order:
@@ -136,6 +150,26 @@ Two acquisition paths, in preference order:
 2. SNMP `bgpPeerTable` walk on demand (compatibility)
 
 Up/down transitions feed the alert engine.
+
+### 4.5 Enrichment
+
+Enrichment happens **once, at ingest**, and is stored on the record — never computed per page view in the browser. That is what makes "every flow to Germany" or "everything owned by AS16509" an instant filter instead of a scan.
+
+| Enrichment | Source | Stored as |
+|---|---|---|
+| Country / city (src + dst) | Offline GeoIP database file — **DB-IP Lite** (free, no account; CC BY 4.0, so the UI carries an attribution), refreshed monthly. MaxMind GeoLite2 or a commercial database are drop-in alternatives. | Columns on the flow and in rollups |
+| ASN + organisation (src + dst) | Offline ASN database file; BGP-learned origin AS where available | Columns on the flow and in rollups |
+| Site / application / zone tags | Operator-defined subnet → tag mappings (Settings) | Columns on the flow and in rollups |
+| Exporter + interface names | Device inventory (SNMP / gNMI) | Joined at query time from a dictionary |
+| Hostnames | In priority order: operator-maintained IP / subnet → name mappings (edited in Settings, bulk CSV import); device inventory (sysName and interface addresses of every polled device); optional IPAM / DHCP export import; reverse DNS last, best-effort | ClickHouse dictionary; searchable (`*.amazonaws.com`, `*-sql-*`) |
+
+**Most internal addresses have no PTR records**, so reverse DNS cannot be the primary hostname source for internal traffic — it is a bonus for the addresses that do resolve (mostly public ones). The names that matter for troubleshooting come from what the organisation already knows: its devices, its subnets and its address management. Every hostname shown in the UI says where it came from.
+
+Rules:
+
+- **No flow-time network calls.** GeoIP/ASN are local files; rDNS runs asynchronously off the hot path and never blocks ingest.
+- **No data leaves the tenant.** Database files are pulled in; nothing about the customer's traffic is sent out to look anything up.
+- Every enrichment miss or resolver failure increments a counter, like every other failure.
 
 ---
 
@@ -150,58 +184,65 @@ All dashboards must:
 - Survive empty data (zero exporters, zero flows) with no console exceptions.
 - Meet WCAG 2.2 AA on color contrast, focus order, keyboard navigation.
 
-### 5.1 Overview tab — "Is the system healthy?"
+### 5.1 Workspaces
 
-The first thing a NOC sees. Six tiles, refreshed every 2 seconds via WebSocket push:
+The top-level navigation is four tabs:
 
-1. **Flow rate** — flows/sec, packets/sec, bytes/sec (line graph, last 15 min)
-2. **Device polling latency** — p50 / p95 / p99 SNMP RTT per device, plus gNMI subscription lag
-3. **Exporter health** — count of exporters seen in last 60s vs configured; red tile if any are silent
-4. **Receiver health** — UDP socket buffer drops, parser exceptions/min, template cache hit rate, per-replica
-5. **Storage** — ClickHouse insert lag, oldest/newest flow timestamp, disk free per node, replication health
-6. **Alert summary** — open alerts by severity, MTTA on closed alerts last 24h
+| Tab | Question it answers |
+|---|---|
+| **Flows** | Where is the traffic going, who is sending it, and why? |
+| **Monitoring** | Is every device and link healthy, and what is about to break? |
+| **Alerts** | What needs a human right now? |
+| **Settings** | Configuration, credentials, enrichment, access. |
 
-This tab is the answer to *"is FlowScope itself working?"* — a question every other vendor forces you to answer with five separate consoles.
+There is no separate "Overview" tab. The fleet-health summary is the **home page of Monitoring**, and FlowScope's own health (receivers, storage, enrichment) is a view inside it.
 
-### 5.2 Flows tab — "Look at all view"
+**Refresh discipline.** Live panels opt in to a refresh cadence that matches their data (headline numbers ~2 s, aggregates and charts 5–10 s). Investigation views, flow detail and every configuration screen never auto-refresh — they change when the user acts or when the data they edited is saved. An in-progress edit is never overwritten by a background refresh. Polling is the fallback; a WebSocket push stream replaces it for live panels.
 
-A grid of cards, every card a top-N panel:
+### 5.2 Flows — "find it, follow it, explain it"
 
-- Top Talkers (src/dst pairs, by bytes and by packets)
-- Top Protocols (TCP / UDP / ICMP / GRE / ESP / etc.)
-- Top Services (well-known port + heuristic mapping; e.g., 443 → HTTPS, 22 → SSH)
-- Top BGP Connections (when BGP context joined to flows via FIB lookup)
-- Top ASNs (when GeoIP / IRR enrichment enabled)
-- Top Conversations (5-tuple)
+**Explore.** A dashboard of top-N panels — talkers, conversations, services, protocols, countries, ASNs, interfaces, site/application tags — every one rendered from rollups and every row clickable.
 
-Every row in every card is **clickable**:
+**Filter in place.** Clicking any value offers *filter to* or *exclude*; filter chips at the top hold the active set and the URL holds the whole view, so every view is shareable and deep-linkable. Filters work on enriched fields: hostname patterns, country, ASN/organisation, tags, exporter and interface by name.
 
-- Click a talker → drilldown view filtered to that src/dst, with the rest of the cards re-aggregated within the filter
-- Click a service → same, scoped to that port/protocol
-- Filter chips at the top of the tab show the active filter set; click an `x` to remove
+**Investigate any flow.** From any row, open the conversation: both directions, over time, with bytes/packets/flows timelines, TCP-flag mix, the exporters and interfaces it traversed, src/dst enrichment (hostname, country, ASN, owner, tags) and a comparison against the previous period. Saved searches let an operator come back to "that flow" tomorrow.
 
-The drilldown UX is the differentiator. Most tools make you start over with a query builder. We just refilter in place — the URL holds the filter state, so deep-linking and sharing a view both work.
+**Graphing.** The bar is the best dedicated flow-analytics tools, delivered with FlowScope's own design language:
 
-### 5.3 Devices tab — "Tell me everything about this box"
+- Group by *any* dimension, split by a second, stacked or overlaid over time
+- Sankey views of src → dst → service (or any three dimensions)
+- A world map of traffic by country, in and out
+- Top-N tables with inline trend sparklines
+- Compare with the previous period (yesterday / last week) on any chart
+- Brush-to-zoom on time; click-to-filter on every mark
 
-Tree of exporters on the left, device detail on the right. Device detail has sub-tabs:
+**Live tail** of incoming flows, honouring the active filters.
 
-- **Summary** — sysDescr, sysObjectID, uptime, location, contact, software version (gNMI / SNMP), serial, last-seen, first-seen
-- **Interfaces** — table with admin/oper status, MTU, MAC, in/out errors, in/out discards, ingress/egress rate. Click a row → modal with per-interface counter-sample timeseries + flow breakdown for that interface
-- **Flows** — recent flows touching this exporter, with the same filter-as-you-click model from the Flows tab
-- **Neighbors** — LLDP / CDP topology view, links rendered via react-flow
-- **BGP** — neighbor table, session state, prefixes received/advertised, last state change
-- **Health** — CPU, memory, temperature, fan/PSU state when available via gNMI / entitySensor MIB
-- **Live** — on-demand panels: ARP table, MAC table, route table. SNMP/gNMI fired only when the user opens the panel.
+### 5.3 Monitoring — "everything about every device"
 
-Everything cross-links. From a flow row → the source device. From an interface → the flows traversing it. From a BGP neighbor → the device on the other end if it is also under FlowScope.
+**Fleet home.** Health at a glance: devices up/down/degraded, the busiest and most error-prone interfaces, BGP sessions not Established, devices whose telemetry has gone quiet, open alerts — plus FlowScope's own pipeline health.
+
+**Interfaces, fleet-wide.** One sortable view across every device: utilization in/out, errors, discards, flaps, with each rate labelled by source (`gnmi` | `counters` | `flows`). Click an interface for its timeseries *and the flows traversing it*.
+
+**Device detail.** Summary (model, software, serial, uptime, location), interfaces, health (CPU, memory, temperature, fans, PSUs), neighbors (LLDP/CDP), BGP, the device's flows, and on-demand live panels (ARP, MAC, routes — fetched only when opened).
+
+**Topology.** The LLDP/CDP graph with link utilization and alert state overlaid.
+
+**Meaningful, not noisy.** What a traditional NMS doesn't do:
+
+- **Streaming first.** gNMI at ~10 s resolution where devices support it, so bursts are not averaged away by a 5-minute poll.
+- **Baselines, not just thresholds.** "Unusual for this interface at this hour of the week" alongside the classic static limits.
+- **Topology-aware alerting.** A core link or upstream failure produces one root-cause incident, not one alert per downstream device.
+- **Flows + device data together.** A saturated link shows who is saturating it, without a second product.
+- **Capacity forecasting.** Trend-based "this uplink reaches 80% in ~6 weeks".
 
 ### 5.4 Alerts tab
 
-- Open / acknowledged / closed views
+- Open / acknowledged / closed views, flow and device alerts in one inbox
 - Per-alert timeline with the underlying samples that triggered it
+- Acknowledge / close from the list *and* the detail view, attributed to the signed-in user
 - Acknowledgement notes, assignee
-- Webhook delivery log per alert (for proving Pagerduty / Slack actually fired)
+- Webhook delivery log per alert (for proving PagerDuty / Slack actually fired)
 - Runbook field rendered as markdown
 
 ---
@@ -218,7 +259,7 @@ Built-in rule types:
 - **Exporter silence** — no flow received from exporter for N seconds
 - **BGP neighbor state change** — Established → anything else
 - **Device unreachable** — gNMI subscription dropped *and* SNMP ping fails
-- **Flow anomaly** — top-talker delta vs. trailing 7-day baseline (Phase 3)
+- **Flow anomaly** — top-talker delta vs. trailing 7-day baseline (evaluated on its own slower interval; reads rollups once they exist)
 
 Notification channels:
 
@@ -330,37 +371,53 @@ Multi-region active/active federation is in scope (Phase 4) — we accepted that
 
 ## 10. Roadmap
 
-### Phase 1 — *Foundations on the new stack*
-- Go ingest service: NetFlow v5/v9, IPFIX, sFlow v5 parsers (`goflow2`-derived), single `record.Emit` fan-out
-- ClickHouse schema: `flows`, `iface_counter_samples`, `events`; TTL-tiered (7d hot SSD → 90d cold blob)
-- Go api service: REST + WebSocket; OpenAPI spec; typed TS client generation
-- React SPA: Overview, Flows, Devices, Interfaces tabs at parity with current product
-- SNMP v2c/v3 via gosnmp; AES-256-GCM credential store with Key Vault master key
-- Token auth, Helm chart for AKS, single-cluster deployment, Prometheus `/metrics`
-- CI: `go test -race`, `golangci-lint`, `vitest`, `playwright` e2e, container build + sign
+### Where we are (December 2026)
 
-### Phase 2 — *Operations-grade*
-- Alert engine (singleton service, leader-elected) with built-in rule types and webhook/email/syslog channels
-- BGP neighbor table ingestion (SNMP first, gNMI when available)
-- LLDP/CDP topology view, react-flow rendering
-- OIDC SSO (Entra ID)
-- ClickHouse cold-tier validated at 90+ day retention on real customer scale
+Delivered and running in production on a single appliance: sFlow v5 / NetFlow v5 / v9 / IPFIX ingest, ClickHouse storage, the REST api, SNMP v2c/v3 with an encrypted credential store, device inventory and health, LLDP topology, BGP peers via SNMP, the alert engine with webhooks, API tokens and OIDC, and a Helm chart.
 
-### Phase 3 — *Streaming telemetry*
-- gNMI dial-in subscriptions (openconfig/gnmic), OpenConfig models
-- gNMI dial-out collector for devices that prefer push
-- Auto-promotion: when a device advertises gNMI, scheduler stops issuing duplicate SNMP polls for the overlapping OIDs
-- Flow anomaly detection (top-talker delta vs trailing 7-day baseline), evaluated by alert engine
+Not yet built, despite being described above: the gNMI service, the WebSocket push stream, the OpenAPI spec and generated TS client, rollup tables, sampling-rate scaling, and enrichment beyond on-demand rDNS.
 
-### Phase 4 — *Scale and federation*
-- RBAC: read-only / admin / per-exporter-group, claims-driven
-- Multi-appliance federation — one query, multiple sites, signed HTTPS read fan-out
-- IRR / GeoIP / threat-intel enrichment (file-based, no flow-time network calls)
+**Priority (decided December 2026): stabilise first, then Monitoring, then Flows.** Monitoring rides mostly on counters and device telemetry, which are already authoritative, so it does not have to wait for the flow-side rollups and enrichment.
 
-### Phase 5 — *Polish & long-tail*
-- Capacity-planning reports (90-day interface trend → "this link will saturate in N weeks")
-- ClickHouse → external archival exporter for compliance retention beyond the appliance
-- Stable, versioned REST contract with published OpenAPI spec
+### Phase 1 — *Stabilise* (in progress)
+- Alert rules declare their own evaluation interval; expensive rules (7-day baselines) stop running back-to-back and starving ClickHouse
+- SNMP exporter discovery stops re-scanning a day of raw flows on every tick
+- UI refresh discipline (§5.1): no global 2 s polling; settings edits are never overwritten; rDNS is not re-requested every refresh
+- Fix broken health endpoints and OIDC routing; every panel shows errors instead of looking empty
+- No silent failures: UDP buffer drops, failed batch inserts, dead listeners counted and shown
+- Security baseline: API auth on, ClickHouse credentials locked down, TLS at the edge, management ports firewalled
+- Reproducible builds and a repeatable deploy of the appliance; CI gates actually running (lint, race tests, integration tests, e2e)
+
+### Phase 2 — *Monitoring workspace + streaming telemetry*
+- Monitoring home (replaces Overview), fleet-wide interfaces, device detail, topology overlays (§5.3)
+- Multi-vendor health: Arista, Cisco, Check Point and the rest of the fleet via SNMP, with vendor MIBs where needed (§4.3)
+- gNMI dial-in for Arista first, then Cisco; dial-out; auto-promotion from SNMP when gNMI is available
+- Baselines and topology-aware root-cause grouping in the alert engine
+- Capacity forecasting
+
+### Phase 3 — *Numbers you can trust (flows)*
+- Sampling-rate scaling for sampled sources
+- 1-minute / 1-hour rollup tables; dashboards read rollups (§3.3)
+- Timestamp sanity (clamp and count exporter clock skew)
+- Retention settings that match the TTLs actually applied
+
+### Phase 4 — *Enrichment*
+- GeoIP + ASN at ingest from DB-IP Lite (§4.5)
+- Hostname dictionary: operator mappings + CSV import, device inventory, optional IPAM import, rDNS best-effort
+- Operator-defined subnet → site / application / zone tags
+- Device and interface names everywhere an ID appears today
+
+### Phase 5 — *Flows workspace*
+- Explore / filter-in-place / investigate-any-flow / saved searches (§5.2)
+- Graphing: any-dimension group-by, Sankey, world map, compare-to-previous-period, sparklines, brush-to-zoom
+- WebSocket live stream for live panels and live tail
+- OpenAPI spec + generated TS client, contract-tested in CI
+
+### Phase 6 — *Scale and federation*
+- Multi-node ClickHouse, multiple ingest replicas behind the UDP LB, cold tier to blob storage
+- RBAC: read-only / admin / per-exporter-group, claims-driven from OIDC
+- Multi-appliance federation — one query, multiple sites
+- Threat-intel enrichment (file-based), compliance archival export
 
 ---
 

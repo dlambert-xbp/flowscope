@@ -65,10 +65,13 @@ function RuleSection({
     runbook: current?.runbook ?? '',
     channels: current?.channels ?? [],
   }))
+  // True while the operator has unsaved edits. A refetch of
+  // ['alert-rules'] produces a new `current` object; only hydrate
+  // from it when the form is clean so in-progress edits survive.
   const [dirty, setDirty] = useState(false)
 
   useEffect(() => {
-    if (current) {
+    if (current && !dirty) {
       setSetting({
         rule_id: rule.rule_id,
         enabled: current.enabled,
@@ -77,17 +80,21 @@ function RuleSection({
         runbook: current.runbook ?? '',
         channels: current.channels ?? [],
       })
-      setDirty(false)
     }
   }, [current])
 
   const save = useMutation({
-    mutationFn: () => api.putAlertRule(setting),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['alert-rules'] })
-      setDirty(false)
-    },
+    mutationFn: (s: AlertRuleSetting) => api.putAlertRule(s),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['alert-rules'] }),
+    // Failed save: keep the local edits protected from refetches.
+    onError: () => setDirty(true),
   })
+  const submit = () => {
+    // Clear dirty up front so the post-save refetch hydrates the
+    // saved values; edits made while the save is in flight re-mark it.
+    setDirty(false)
+    save.mutate(setting)
+  }
 
   const update = (patch: Partial<AlertRuleSetting>) => {
     setSetting({ ...setting, ...patch })
@@ -109,7 +116,7 @@ function RuleSection({
           tone="accent"
           size="md"
           disabled={!dirty || save.isPending}
-          onClick={() => save.mutate()}
+          onClick={submit}
         >
           {save.isPending ? 'saving…' : 'save'}
         </Btn>

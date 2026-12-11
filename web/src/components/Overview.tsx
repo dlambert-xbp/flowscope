@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { api, fmt, isEpoch } from '../api'
 import type {
@@ -38,26 +38,30 @@ export function Overview({
     queryKey: ['summary', rangeKey],
     queryFn: () => api.summary(apiRange),
     refetchInterval: useLiveInterval(2000),
+    placeholderData: keepPreviousData,
   })
   const streams = useQuery({
     queryKey: ['health-streams', rangeKey],
     queryFn: () => api.healthStreams(apiRange),
     refetchInterval: useLiveInterval(5000),
+    placeholderData: keepPreviousData,
   })
   const devices = useQuery({
     queryKey: ['devices', rangeKey],
     queryFn: () => api.devices(apiRange),
     refetchInterval: useLiveInterval(5000),
+    placeholderData: keepPreviousData,
   })
   const alertSummary = useQuery({
-    queryKey: ['alert-summary'],
+    queryKey: ['alerts', 'summary'],
     queryFn: () => api.alertSummary(),
-    refetchInterval: useLiveInterval(5000),
+    // Alerts aren't time-windowed; keep polling under a pinned range.
+    refetchInterval: 5000,
   })
   const openAlerts = useQuery({
-    queryKey: ['alerts-open'],
+    queryKey: ['alerts', 'list', 'open'],
     queryFn: () => api.alerts('open'),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: 5000,
   })
   const storage = useQuery({
     queryKey: ['health-storage'],
@@ -68,6 +72,7 @@ export function Overview({
     queryKey: ['health-exporters', rangeKey],
     queryFn: () => api.healthExporters(apiRange),
     refetchInterval: useLiveInterval(10000),
+    placeholderData: keepPreviousData,
   })
   // The ingest health endpoint returns 503 when the api service
   // isn't configured with FLOWSCOPE_INGEST_HEALTH_URL. Catch the

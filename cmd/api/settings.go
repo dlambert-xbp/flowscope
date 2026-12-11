@@ -977,16 +977,24 @@ func (h *handlers) listAdvanced(w http.ResponseWriter, r *http.Request) {
 func advancedFields() []AdvancedField {
 	return []AdvancedField{
 		{
-			Name: "FLOWSCOPE_NETFLOW_PORT", Service: "ingest", EnvVar: "FLOWSCOPE_NETFLOW_PORT",
-			Description: "UDP listener for NetFlow v5/v9.", Reload: "restart", DefaultText: "2055",
+			Name: "FLOWSCOPE_NETFLOW_ADDR", Service: "ingest", EnvVar: "FLOWSCOPE_NETFLOW_ADDR",
+			Description: "UDP listen address for NetFlow v5/v9 (IPFIX is accepted here too).", Reload: "restart", DefaultText: ":2055",
 		},
 		{
-			Name: "FLOWSCOPE_SFLOW_PORT", Service: "ingest", EnvVar: "FLOWSCOPE_SFLOW_PORT",
-			Description: "UDP listener for sFlow v5.", Reload: "restart", DefaultText: "6343",
+			Name: "FLOWSCOPE_SFLOW_ADDR", Service: "ingest", EnvVar: "FLOWSCOPE_SFLOW_ADDR",
+			Description: "UDP listen address for sFlow v5.", Reload: "restart", DefaultText: ":6343",
 		},
 		{
-			Name: "FLOWSCOPE_IPFIX_PORT", Service: "ingest", EnvVar: "FLOWSCOPE_IPFIX_PORT",
-			Description: "UDP listener for IPFIX.", Reload: "restart", DefaultText: "4739",
+			Name: "FLOWSCOPE_IPFIX_ADDR", Service: "ingest", EnvVar: "FLOWSCOPE_IPFIX_ADDR",
+			Description: "UDP listen address for IPFIX on its standard port. 'off' disables it.", Reload: "restart", DefaultText: ":4739",
+		},
+		{
+			Name: "FLOWSCOPE_UDP_RCVBUF_BYTES", Service: "ingest", EnvVar: "FLOWSCOPE_UDP_RCVBUF_BYTES",
+			Description: "Kernel receive buffer requested per flow listener; absorbs bursts. Capped by the host's net.core.rmem_max.", Reload: "restart", DefaultText: "8388608",
+		},
+		{
+			Name: "FLOWSCOPE_FLOW_BUFFER_MAX_ROWS", Service: "ingest", EnvVar: "FLOWSCOPE_FLOW_BUFFER_MAX_ROWS",
+			Description: "Flow rows held in memory while ClickHouse is slow; beyond this new rows are dropped and counted.", Reload: "restart", DefaultText: "250000",
 		},
 		{
 			Name: "FLOWSCOPE_HTTP_ADDR", Service: "api", EnvVar: "FLOWSCOPE_HTTP_ADDR",

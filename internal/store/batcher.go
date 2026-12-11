@@ -18,17 +18,23 @@ import (
 // the `flows` table. It accumulates rows in memory and flushes whenever
 // the batch reaches MaxSize OR ages past MaxInterval, whichever first.
 //
-// Per CLAUDE.md "Concurrency model": backpressure is explicit. If the
-// ClickHouse cluster cannot keep up, Consume blocks at the size cap,
-// the parser pool stalls, and dropped-packet counters increment on the
-// listener side rather than memory growing unbounded.
+// Consume never waits on ClickHouse: a slow listener would only move
+// the loss into the kernel socket buffer and stall the live ring too.
+// Instead the buffer is capped at MaxBuffered rows. When ClickHouse
+// cannot keep up, records beyond the cap are dropped and counted in
+// flowscope_batch_rows_dropped_total{reason="buffer_full"}, and a flush
+// that fails or exceeds FlushTimeout drops its batch under
+// reason="flush_error". Memory stays bounded and no loss is silent.
 type FlowBatcher struct {
-	conn        driver.Conn
-	maxSize     int
-	maxInterval time.Duration
+	conn         driver.Conn
+	maxSize      int
+	maxInterval  time.Duration
+	maxBuffered  int           // 0 = uncapped (struct literals in tests)
+	flushTimeout time.Duration // 0 = no timeout (struct literals in tests)
+	stats        *batchStats   // nil = no metrics (struct literals in tests)
 
 	mu      sync.Mutex
-	buf     []record.Flow
+	buf     []record.Flow // guarded by mu
 	flushCh chan struct{}
 
 	stopOnce sync.Once
@@ -43,6 +49,14 @@ type FlowBatcherOptions struct {
 	MaxSize int
 	// MaxInterval is the time-based flush ceiling. Default: 200ms.
 	MaxInterval time.Duration
+	// MaxBuffered caps the rows held in memory while flushes are slow
+	// or failing; records arriving at the cap are dropped and counted.
+	// Raised to MaxSize if smaller. Default: 50 × MaxSize.
+	MaxBuffered int
+	// FlushTimeout bounds one flush (prepare + append + send); a flush
+	// that runs longer is abandoned and its rows counted as dropped.
+	// Default: 30s.
+	FlushTimeout time.Duration
 }
 
 // NewFlowBatcher constructs and starts a FlowBatcher. The returned
@@ -54,28 +68,49 @@ func NewFlowBatcher(conn driver.Conn, opts FlowBatcherOptions) *FlowBatcher {
 	if opts.MaxInterval <= 0 {
 		opts.MaxInterval = 200 * time.Millisecond
 	}
+	if opts.MaxBuffered <= 0 {
+		opts.MaxBuffered = defaultBufferedFlushes * opts.MaxSize
+	}
+	if opts.MaxBuffered < opts.MaxSize {
+		opts.MaxBuffered = opts.MaxSize
+	}
+	if opts.FlushTimeout <= 0 {
+		opts.FlushTimeout = defaultFlushTimeout
+	}
 	b := &FlowBatcher{
-		conn:        conn,
-		maxSize:     opts.MaxSize,
-		maxInterval: opts.MaxInterval,
-		buf:         make([]record.Flow, 0, opts.MaxSize),
-		flushCh:     make(chan struct{}, 1),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		conn:         conn,
+		maxSize:      opts.MaxSize,
+		maxInterval:  opts.MaxInterval,
+		maxBuffered:  opts.MaxBuffered,
+		flushTimeout: opts.FlushTimeout,
+		stats:        newBatchStats("flows"),
+		buf:          make([]record.Flow, 0, opts.MaxSize),
+		flushCh:      make(chan struct{}, 1),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	go b.run()
 	return b
 }
 
 // Consume implements record.Sink. It buffers the flow and signals the
-// flusher if the buffer is full.
+// flusher once a full batch is waiting. At the MaxBuffered cap the flow
+// is dropped and counted instead; Consume still returns nil because the
+// drop is already accounted for and an error would only make every
+// listener log one warning per record.
 func (b *FlowBatcher) Consume(ctx context.Context, f record.Flow) error {
 	b.mu.Lock()
+	if b.maxBuffered > 0 && len(b.buf) >= b.maxBuffered {
+		b.mu.Unlock()
+		b.stats.dropFull()
+		return nil
+	}
 	b.buf = append(b.buf, f)
-	full := len(b.buf) >= b.maxSize
+	n := len(b.buf)
+	b.stats.setBuffered(n)
 	b.mu.Unlock()
 
-	if full {
+	if n >= b.maxSize {
 		select {
 		case b.flushCh <- struct{}{}:
 		default:
@@ -84,6 +119,9 @@ func (b *FlowBatcher) Consume(ctx context.Context, f record.Flow) error {
 	}
 	return nil
 }
+
+// MaxBuffered returns the row cap beyond which Consume drops records.
+func (b *FlowBatcher) MaxBuffered() int { return b.maxBuffered }
 
 // Close stops the flush loop and writes any pending records before
 // returning. It is safe to call multiple times.
@@ -106,18 +144,22 @@ func (b *FlowBatcher) run() {
 		select {
 		case <-b.stop:
 			_ = b.flush(context.Background())
+			b.stats.report(time.Now(), true)
 			return
 		case <-ticker.C:
 			_ = b.flush(context.Background())
 		case <-b.flushCh:
 			_ = b.flush(context.Background())
 		}
+		b.stats.report(time.Now(), false)
 	}
 }
 
 // flush writes the current buffer to ClickHouse. It atomically swaps
 // the buffer for a fresh one before doing IO, so Consume callers never
-// wait on the network.
+// wait on the network. The write is bounded by flushTimeout; a failed or
+// timed-out batch is counted as dropped and not retried (a retry could
+// double-write an insert that committed before the error surfaced).
 func (b *FlowBatcher) flush(ctx context.Context) error {
 	b.mu.Lock()
 	if len(b.buf) == 0 {
@@ -126,13 +168,20 @@ func (b *FlowBatcher) flush(ctx context.Context) error {
 	}
 	batch := b.buf
 	b.buf = make([]record.Flow, 0, b.maxSize)
+	b.stats.setBuffered(0)
 	b.mu.Unlock()
 
+	if b.flushTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.flushTimeout)
+		defer cancel()
+	}
 	start := time.Now()
 	err := b.write(ctx, batch)
 	obs.BatchFlushDuration.WithLabelValues("flows").Observe(time.Since(start).Seconds())
 	if err != nil {
 		obs.BatchFlushesTotal.WithLabelValues("flows", "error").Inc()
+		b.stats.flushFailed(len(batch), err)
 		return err
 	}
 	obs.BatchFlushesTotal.WithLabelValues("flows", "ok").Inc()

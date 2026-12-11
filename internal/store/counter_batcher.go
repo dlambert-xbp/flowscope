@@ -20,13 +20,20 @@ import (
 // Counter samples arrive at much lower rates than flow samples
 // (typically 1 row per interface per second), so default sizing is
 // correspondingly lower than the flow batcher.
+//
+// Like FlowBatcher, Consume never waits on ClickHouse: the buffer is
+// capped at MaxBuffered rows and a flush is bounded by FlushTimeout, with
+// every dropped row counted in flowscope_batch_rows_dropped_total.
 type CounterBatcher struct {
-	conn        driver.Conn
-	maxSize     int
-	maxInterval time.Duration
+	conn         driver.Conn
+	maxSize      int
+	maxInterval  time.Duration
+	maxBuffered  int           // 0 = uncapped (struct literals in tests)
+	flushTimeout time.Duration // 0 = no timeout (struct literals in tests)
+	stats        *batchStats   // nil = no metrics (struct literals in tests)
 
 	mu      sync.Mutex
-	buf     []record.CounterSample
+	buf     []record.CounterSample // guarded by mu
 	flushCh chan struct{}
 
 	stopOnce sync.Once
@@ -40,6 +47,13 @@ type CounterBatcherOptions struct {
 	MaxSize int
 	// MaxInterval is the time-based flush ceiling. Default: 1s.
 	MaxInterval time.Duration
+	// MaxBuffered caps the rows held in memory while flushes are slow
+	// or failing; samples arriving at the cap are dropped and counted.
+	// Raised to MaxSize if smaller. Default: 50 × MaxSize.
+	MaxBuffered int
+	// FlushTimeout bounds one flush; a flush that runs longer is
+	// abandoned and its rows counted as dropped. Default: 30s.
+	FlushTimeout time.Duration
 }
 
 // NewCounterBatcher constructs and starts a CounterBatcher. The
@@ -51,27 +65,47 @@ func NewCounterBatcher(conn driver.Conn, opts CounterBatcherOptions) *CounterBat
 	if opts.MaxInterval <= 0 {
 		opts.MaxInterval = time.Second
 	}
+	if opts.MaxBuffered <= 0 {
+		opts.MaxBuffered = defaultBufferedFlushes * opts.MaxSize
+	}
+	if opts.MaxBuffered < opts.MaxSize {
+		opts.MaxBuffered = opts.MaxSize
+	}
+	if opts.FlushTimeout <= 0 {
+		opts.FlushTimeout = defaultFlushTimeout
+	}
 	b := &CounterBatcher{
-		conn:        conn,
-		maxSize:     opts.MaxSize,
-		maxInterval: opts.MaxInterval,
-		buf:         make([]record.CounterSample, 0, opts.MaxSize),
-		flushCh:     make(chan struct{}, 1),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		conn:         conn,
+		maxSize:      opts.MaxSize,
+		maxInterval:  opts.MaxInterval,
+		maxBuffered:  opts.MaxBuffered,
+		flushTimeout: opts.FlushTimeout,
+		stats:        newBatchStats("iface_counter_samples"),
+		buf:          make([]record.CounterSample, 0, opts.MaxSize),
+		flushCh:      make(chan struct{}, 1),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	go b.run()
 	return b
 }
 
-// Consume implements record.CounterSink. Buffers the sample and
-// signals the flusher if the buffer is at capacity.
+// Consume implements record.CounterSink. Buffers the sample and signals
+// the flusher once a full batch is waiting. At the MaxBuffered cap the
+// sample is dropped and counted; Consume still returns nil (see
+// FlowBatcher.Consume).
 func (b *CounterBatcher) Consume(ctx context.Context, c record.CounterSample) error {
 	b.mu.Lock()
+	if b.maxBuffered > 0 && len(b.buf) >= b.maxBuffered {
+		b.mu.Unlock()
+		b.stats.dropFull()
+		return nil
+	}
 	b.buf = append(b.buf, c)
-	full := len(b.buf) >= b.maxSize
+	n := len(b.buf)
+	b.stats.setBuffered(n)
 	b.mu.Unlock()
-	if full {
+	if n >= b.maxSize {
 		select {
 		case b.flushCh <- struct{}{}:
 		default:
@@ -100,15 +134,20 @@ func (b *CounterBatcher) run() {
 		select {
 		case <-b.stop:
 			_ = b.flush(context.Background())
+			b.stats.report(time.Now(), true)
 			return
 		case <-ticker.C:
 			_ = b.flush(context.Background())
 		case <-b.flushCh:
 			_ = b.flush(context.Background())
 		}
+		b.stats.report(time.Now(), false)
 	}
 }
 
+// flush writes the current buffer to ClickHouse, bounded by
+// flushTimeout. A failed batch is counted as dropped and not retried
+// (see FlowBatcher.flush).
 func (b *CounterBatcher) flush(ctx context.Context) error {
 	b.mu.Lock()
 	if len(b.buf) == 0 {
@@ -117,13 +156,20 @@ func (b *CounterBatcher) flush(ctx context.Context) error {
 	}
 	batch := b.buf
 	b.buf = make([]record.CounterSample, 0, b.maxSize)
+	b.stats.setBuffered(0)
 	b.mu.Unlock()
 
+	if b.flushTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.flushTimeout)
+		defer cancel()
+	}
 	start := time.Now()
 	err := b.write(ctx, batch)
 	obs.BatchFlushDuration.WithLabelValues("iface_counter_samples").Observe(time.Since(start).Seconds())
 	if err != nil {
 		obs.BatchFlushesTotal.WithLabelValues("iface_counter_samples", "error").Inc()
+		b.stats.flushFailed(len(batch), err)
 		return err
 	}
 	obs.BatchFlushesTotal.WithLabelValues("iface_counter_samples", "ok").Inc()

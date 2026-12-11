@@ -89,9 +89,12 @@ All services read configuration from environment variables, with Key Vault refer
 
 | Variable | Service | Purpose |
 |---|---|---|
-| `FLOWSCOPE_NETFLOW_PORT` | ingest | UDP listener (default 2055) |
-| `FLOWSCOPE_SFLOW_PORT` | ingest | UDP listener (default 6343) |
-| `FLOWSCOPE_IPFIX_PORT` | ingest | UDP listener (default 4739) |
+| `FLOWSCOPE_NETFLOW_ADDR` | ingest | NetFlow v5/v9/IPFIX UDP listener (default `:2055`) |
+| `FLOWSCOPE_SFLOW_ADDR` | ingest | sFlow v5 UDP listener (default `:6343`) |
+| `FLOWSCOPE_IPFIX_ADDR` | ingest | IPFIX UDP listener (default `:4739`; same handler as NetFlow; `off` disables) |
+| `FLOWSCOPE_METRICS_ADDR` | ingest | `/metrics` + `/health/ingest` listener (default `:9100`) |
+| `FLOWSCOPE_UDP_RCVBUF_BYTES` | ingest | Receive buffer requested per listener socket (default 8 MiB; `0` = kernel default). Capped by the host's `net.core.rmem_max` — ingest logs a warning when it is |
+| `FLOWSCOPE_FLOW_BUFFER_MAX_ROWS` | ingest | Flow rows held in memory while ClickHouse is slow before new ones are dropped and counted (default 250 000) |
 | `FLOWSCOPE_HTTP_ADDR` | api | Listen address (default `:8080`) |
 | `FLOWSCOPE_CLICKHOUSE_DSN` | all | ClickHouse cluster DSN |
 | `FLOWSCOPE_AUTH_TOKEN_REF` | api | Key Vault reference for the API auth token |
@@ -106,7 +109,7 @@ All services read configuration from environment variables, with Key Vault refer
 
 ### Concurrency model (Go)
 
-- **`ingest`**: one goroutine per UDP listener, fan-in via buffered channels into a parser worker pool, then into `record.Emit` which writes to (a) the in-process hot ring and (b) the ClickHouse batch writer goroutine. Backpressure is explicit — if the batch writer can't keep up, the parser pool blocks on the channel and dropped-packet counters increment on the listener side.
+- **`ingest`**: one goroutine per UDP listener that reads, parses and calls `record.Emit`, which writes to (a) the in-process hot ring and (b) the ClickHouse batchers. Loss is bounded and counted, never silent: the kernel's per-socket drops (receive buffer full) are sampled into `flowscope_udp_socket_drops_total`; the batchers never block a listener, and rows they cannot write — buffer at its cap while ClickHouse is slow, or a failed/timed-out insert — are counted in `flowscope_batch_rows_dropped_total{table,reason}`. A listener or metrics server that dies stops the process so the orchestrator restarts it.
 - **`api`**: `net/http` with `chi` for routing, stateless. WebSocket endpoint streams hot-ring updates and Overview metrics. Reads come from ClickHouse with prepared queries and a small per-request cache.
 - **`alert`**: singleton via leader election (using a ClickHouse Keeper lock or equivalent). Single evaluation loop on a ticker; rules are pure functions over query results, idempotent.
 - **`snmp`**: `errgroup`-managed worker pool sized via `FLOWSCOPE_SNMP_WORKERS`. Per-device cadence stored in the `devices` table. In-flight walks deduped by `(exporter, oid)` key.

@@ -25,14 +25,29 @@ type IngestHealth struct {
 	EmitErrors    map[string]uint64   `json:"emit_errors_total"`
 	TemplateCache IngestTemplateCache `json:"template_cache"`
 	RingSize      float64             `json:"ring_size"`
+
+	// Listener and kernel receive health, by listener. UDPSocketDrops
+	// is empty (not zero) where the kernel's per-socket counters can't
+	// be read, so the UI can say "unavailable" instead of "0".
+	ListenerUp     map[string]float64 `json:"listener_up"`
+	UDPSocketDrops map[string]uint64  `json:"udp_socket_drops_total"`
+	UDPRxQueue     map[string]float64 `json:"udp_rx_queue_bytes"`
+	UDPRcvBuf      map[string]float64 `json:"udp_rcvbuf_bytes"`
+
+	// ClickHouse write path, by table. Pairs carry the table in
+	// Protocol and the reason (drops) or result (flushes) in Label.
+	BatchRows        map[string]uint64  `json:"batch_rows_total"`
+	BatchRowsDropped []IngestPair       `json:"batch_rows_dropped_total"`
+	BatchFlushes     []IngestPair       `json:"batch_flushes_total"`
+	BatchBuffered    map[string]float64 `json:"batch_buffered_rows"`
 }
 
 // IngestPair is one row in a per-pair counter dump. Sorted
 // lexicographically for stable JSON output so dashboards can diff
 // snapshots cleanly.
 type IngestPair struct {
-	Protocol string `json:"protocol"`
-	Label    string `json:"label"` // reason for errors, kind for records
+	Protocol string `json:"protocol"` // or table, for batch metrics
+	Label    string `json:"label"`    // reason for errors, kind for records, result for flushes
 	Value    uint64 `json:"value"`
 }
 
@@ -71,6 +86,16 @@ func SnapshotIngestHealth() IngestHealth {
 			Size:   gaugeValue(TemplateCacheSize),
 		},
 		RingSize: gaugeValue(RingSize),
+
+		ListenerUp:     gaugeVecToMap(ListenerUp, "listener"),
+		UDPSocketDrops: counterVecToMap(UDPSocketDrops, "listener"),
+		UDPRxQueue:     gaugeVecToMap(UDPRxQueueBytes, "listener"),
+		UDPRcvBuf:      gaugeVecToMap(UDPRcvBufBytes, "listener"),
+
+		BatchRows:        counterVecToMap(BatchRowsTotal, "table"),
+		BatchRowsDropped: counterVecToPairs(BatchRowsDropped, "table", "reason"),
+		BatchFlushes:     counterVecToPairs(BatchFlushesTotal, "table", "result"),
+		BatchBuffered:    gaugeVecToMap(BatchBufferedRows, "table"),
 	}
 }
 
@@ -121,6 +146,28 @@ func counterVecToMap(v *prometheus.CounterVec, labelKey string) map[string]uint6
 		for _, lp := range d.GetLabel() {
 			if lp.GetName() == labelKey {
 				out[lp.GetValue()] = uint64(d.GetCounter().GetValue())
+				break
+			}
+		}
+	}
+	return out
+}
+
+func gaugeVecToMap(v *prometheus.GaugeVec, labelKey string) map[string]float64 {
+	out := map[string]float64{}
+	collect := make(chan prometheus.Metric, 32)
+	go func() {
+		v.Collect(collect)
+		close(collect)
+	}()
+	for m := range collect {
+		var d dto.Metric
+		if err := m.Write(&d); err != nil {
+			continue
+		}
+		for _, lp := range d.GetLabel() {
+			if lp.GetName() == labelKey {
+				out[lp.GetValue()] = d.GetGauge().GetValue()
 				break
 			}
 		}

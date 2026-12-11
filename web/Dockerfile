@@ -6,10 +6,11 @@
 
 FROM node:22-alpine AS build
 WORKDIR /src
-COPY package.json ./
-# We don't ship a lockfile yet — slice 8 is the bootstrap. A follow-up
-# slice locks it. `npm install` works either way.
-RUN npm install --no-audit --no-fund --loglevel=error
+COPY package.json package-lock.json ./
+# npm ci installs exactly what package-lock.json pins (and fails if it
+# is out of sync with package.json), so every image build gets the
+# same dependency tree.
+RUN npm ci --no-audit --no-fund --loglevel=error
 COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
 RUN npm run build

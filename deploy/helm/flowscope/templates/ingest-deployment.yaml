@@ -52,6 +52,8 @@ spec:
               value: ":{{ .Values.ingest.service.netflowPort }}"
             - name: FLOWSCOPE_SFLOW_ADDR
               value: ":{{ .Values.ingest.service.sflowPort }}"
+            - name: FLOWSCOPE_IPFIX_ADDR
+              value: ":{{ .Values.ingest.service.ipfixPort }}"
             {{- range $k, $v := .Values.ingest.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}

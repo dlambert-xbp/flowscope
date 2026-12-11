@@ -19,6 +19,7 @@ package alerteng
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
@@ -114,7 +115,7 @@ HAVING curr_status != ''
 		var (
 			rawExporter, ifDescr, curr, prev string
 			ifindex                          uint32
-			lastPolled                       any // DateTime64; we don't render it directly
+			lastPolled                       time.Time // DateTime64; scanned to keep the column order, not rendered
 		)
 		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &curr, &prev, &lastPolled); err != nil {
 			return nil, err
@@ -471,6 +472,13 @@ type TopTalkerBaselineAnomaly struct {
 func (TopTalkerBaselineAnomaly) ID() string              { return "top_talker_baseline_anomaly" }
 func (TopTalkerBaselineAnomaly) Severity() string        { return SeverityWarning }
 func (TopTalkerBaselineAnomaly) DefaultSeverity() string { return SeverityWarning }
+
+// MinInterval: the query scans 7 days of raw flows (~36 s on the
+// production appliance) and its baseline has hour granularity, so
+// evaluating it every 10 s tick kept ClickHouse permanently busy for
+// no extra signal. 10 minutes bounds detection latency well inside
+// the hour it measures.
+func (TopTalkerBaselineAnomaly) MinInterval() time.Duration { return 10 * time.Minute }
 func (TopTalkerBaselineAnomaly) Runbook() string {
 	return "Fires when a (src,dst) pair's bytes in the last hour are more than the configured " +
 		"multiplier of the same hour-of-day baseline averaged over the last 7 days. Investigate " +

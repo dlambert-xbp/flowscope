@@ -295,15 +295,32 @@ function OIDC() {
     queryFn: () => api.getOIDC(),
   })
   const [c, setC] = useState<OIDCConfig | null>(null)
+  // True while the operator has unsaved edits. Server refetches (the
+  // post-save invalidation, the global refresh button) only hydrate
+  // the form when it's clean, so in-progress edits are never wiped.
+  const [dirty, setDirty] = useState(false)
   useEffect(() => {
-    if (data.data) setC(data.data)
+    if (data.data && !dirty) setC(data.data)
   }, [data.dataUpdatedAt])
+  const edit = (next: OIDCConfig) => {
+    setC(next)
+    setDirty(true)
+  }
 
   const qc = useQueryClient()
   const save = useMutation({
-    mutationFn: () => api.putOIDC(c as OIDCConfig),
+    mutationFn: (cfg: OIDCConfig) => api.putOIDC(cfg),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['oidc'] }),
+    // Failed save: keep the local edits protected from refetches.
+    onError: () => setDirty(true),
   })
+  const submit = () => {
+    if (!c) return
+    // Clear dirty up front so the post-save refetch hydrates the
+    // saved config; edits made while the save is in flight re-mark it.
+    setDirty(false)
+    save.mutate(c)
+  }
 
   if (!c) return null
 
@@ -340,7 +357,7 @@ function OIDC() {
         <Field label="enabled" hint="flipping this on activates /auth/login for users">
           <select
             value={c.enabled ? 'on' : 'off'}
-            onChange={(e) => setC({ ...c, enabled: e.target.value === 'on' })}
+            onChange={(e) => edit({ ...c, enabled: e.target.value === 'on' })}
             className="s-input"
           >
             <option value="off">disabled</option>
@@ -350,14 +367,14 @@ function OIDC() {
         <Field label="issuer" hint="https://login.microsoftonline.com/<tenant>/v2.0">
           <input
             value={c.issuer ?? ''}
-            onChange={(e) => setC({ ...c, issuer: e.target.value })}
+            onChange={(e) => edit({ ...c, issuer: e.target.value })}
             className="s-input"
           />
         </Field>
         <Field label="client id">
           <input
             value={c.client_id ?? ''}
-            onChange={(e) => setC({ ...c, client_id: e.target.value })}
+            onChange={(e) => edit({ ...c, client_id: e.target.value })}
             className="s-input"
           />
         </Field>
@@ -365,7 +382,7 @@ function OIDC() {
           <input
             type="password"
             value={c.client_secret ?? ''}
-            onChange={(e) => setC({ ...c, client_secret: e.target.value })}
+            onChange={(e) => edit({ ...c, client_secret: e.target.value })}
             placeholder={c.has_secret ? '••••••••' : ''}
             className="s-input"
           />
@@ -373,7 +390,7 @@ function OIDC() {
         <Field label="redirect URI" hint="must be registered with the IdP">
           <input
             value={c.redirect_uri ?? ''}
-            onChange={(e) => setC({ ...c, redirect_uri: e.target.value })}
+            onChange={(e) => edit({ ...c, redirect_uri: e.target.value })}
             placeholder="https://flowscope.example.com/auth/callback"
             className="s-input"
           />
@@ -381,14 +398,14 @@ function OIDC() {
         <Field label="scopes">
           <input
             value={c.scopes ?? ''}
-            onChange={(e) => setC({ ...c, scopes: e.target.value })}
+            onChange={(e) => edit({ ...c, scopes: e.target.value })}
             placeholder="openid email profile"
             className="s-input"
           />
         </Field>
       </div>
       <div className="flex items-center gap-3 mt-4">
-        <Btn tone="accent" size="md" disabled={save.isPending} onClick={() => save.mutate()}>
+        <Btn tone="accent" size="md" disabled={save.isPending} onClick={submit}>
           {save.isPending ? 'saving…' : 'save'}
         </Btn>
       </div>

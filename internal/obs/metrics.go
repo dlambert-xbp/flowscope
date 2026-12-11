@@ -16,9 +16,8 @@ import (
 // Listener / receiver metrics.
 var (
 	// UDPPacketsReceived counts datagrams accepted from the kernel
-	// per listener. Drops at the kernel buffer level are not yet
-	// counted — that requires reading /proc/net/snmp UdpInErrors
-	// or SO_RXQ_OVFL, both Linux-only. TODO.
+	// per listener. Datagrams the kernel dropped before ingest could
+	// read them are counted separately in UDPSocketDrops.
 	UDPPacketsReceived = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_udp_packets_received_total",
@@ -67,6 +66,54 @@ var (
 			Help: "UDP datagrams dropped at the listener because the source is not on the exporter allowlist (or is disabled).",
 		},
 		[]string{"exporter"},
+	)
+
+	// UDPSocketDrops counts datagrams the kernel discarded on a
+	// listener's socket before ingest read them — almost always a
+	// full receive buffer (ingest fell behind a burst), occasionally
+	// a bad checksum. Linux only: sampled from the per-socket drops
+	// column of /proc/self/net/udp{,6}. A rising value means flows
+	// are being lost; raise FLOWSCOPE_UDP_RCVBUF_BYTES (and the
+	// host's net.core.rmem_max) or give ingest more CPU.
+	UDPSocketDrops = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_udp_socket_drops_total",
+			Help: "Datagrams the kernel dropped on a listener socket before ingest read them (receive buffer full or bad checksum), by listener.",
+		},
+		[]string{"listener"},
+	)
+
+	// UDPRxQueueBytes is the listener socket's current receive-queue
+	// depth, sampled together with UDPSocketDrops. A value close to
+	// UDPRcvBufBytes means drops are imminent.
+	UDPRxQueueBytes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "flowscope_udp_rx_queue_bytes",
+			Help: "Bytes waiting in a listener socket's kernel receive queue, by listener.",
+		},
+		[]string{"listener"},
+	)
+
+	// UDPRcvBufBytes is the receive buffer size the kernel granted
+	// each listener socket, as getsockopt(SO_RCVBUF) reports it (Linux
+	// doubles the requested value for its own bookkeeping).
+	UDPRcvBufBytes = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "flowscope_udp_rcvbuf_bytes",
+			Help: "Kernel receive buffer size (SO_RCVBUF) of each listener socket, by listener.",
+		},
+		[]string{"listener"},
+	)
+
+	// ListenerUp is 1 while a listener is bound and reading and 0
+	// once it has stopped. A listener that stops unexpectedly also
+	// takes the process down so the orchestrator restarts it.
+	ListenerUp = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "flowscope_listener_up",
+			Help: "1 while the UDP listener is bound and reading, 0 after it stops, by listener.",
+		},
+		[]string{"listener"},
 	)
 )
 
@@ -117,6 +164,31 @@ var (
 			Name:    "flowscope_batch_flush_duration_seconds",
 			Help:    "Latency of batch flush to ClickHouse, by table.",
 			Buckets: prometheus.ExponentialBucketsRange(0.001, 5, 12),
+		},
+		[]string{"table"},
+	)
+
+	// BatchRowsDropped counts rows that were parsed but never reached
+	// ClickHouse. reason is "buffer_full" (the batcher hit its memory
+	// cap because flushes are not keeping up) or "flush_error" (the
+	// insert failed or timed out). Failed batches are not retried, so
+	// an insert that committed despite reporting an error can never
+	// be written twice.
+	BatchRowsDropped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_batch_rows_dropped_total",
+			Help: "Rows dropped before reaching ClickHouse, by table and reason (buffer_full / flush_error).",
+		},
+		[]string{"table", "reason"},
+	)
+
+	// BatchBufferedRows is the number of rows waiting in a batcher's
+	// buffer for the next flush. It climbs toward the batcher's cap
+	// when ClickHouse inserts slow down.
+	BatchBufferedRows = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "flowscope_batch_buffered_rows",
+			Help: "Rows buffered in memory awaiting the next ClickHouse flush, by table.",
 		},
 		[]string{"table"},
 	)

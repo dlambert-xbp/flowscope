@@ -13,6 +13,7 @@ package alerteng
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -38,6 +39,7 @@ type InstanceRule struct {
 	params     map[string]any
 	severity   string // override; empty falls back to tpl.DefaultSeverity()
 	runbook    string // override; empty falls back to tpl.Runbook()
+	updatedAt  time.Time
 }
 
 // NewInstanceRule constructs an InstanceRule. The engine builds these
@@ -58,12 +60,32 @@ func NewInstanceRule(tpl Template, inst settings.AlertRuleInstance) InstanceRule
 		params:     params,
 		severity:   severity,
 		runbook:    inst.Runbook,
+		updatedAt:  inst.UpdatedAt,
 	}
 }
 
 // InstanceID exposes the underlying instance id so the engine can key
 // open-alerts on it.
 func (r InstanceRule) InstanceID() string { return r.instanceID }
+
+// DefinitionStamp identifies this version of the instance's definition:
+// the instance store bumps updated_at on every edit, so the stamp
+// changes exactly when the operator changes the rule. The engine uses
+// it to notice disables and deletes on refresh and to evaluate an
+// edited IntervalRule at once.
+func (r InstanceRule) DefinitionStamp() string {
+	return r.instanceID + "@" + strconv.FormatInt(r.updatedAt.UnixNano(), 10)
+}
+
+// MinInterval forwards the template's IntervalRule cadence (0 when the
+// template doesn't declare one) so wrapping a template in an instance
+// doesn't silently make an expensive rule run every tick.
+func (r InstanceRule) MinInterval() time.Duration {
+	if ir, ok := r.tpl.(IntervalRule); ok {
+		return ir.MinInterval()
+	}
+	return 0
+}
 
 // TemplateID delegates to the underlying template.
 func (r InstanceRule) TemplateID() string { return r.tpl.ID() }
@@ -119,8 +141,10 @@ func (r InstanceRule) Evaluate(ctx context.Context, conn driver.Conn) ([]Violati
 // engine, which matters during multi-replica upgrades where a newer
 // api has written rows for a template the older engine doesn't know.
 //
-// version is the max(updated_at) across the returned rows; the engine
-// uses it to short-circuit refresh ticks when nothing has changed.
+// version is the max(updated_at) across the returned rows, kept for
+// logging. It can't see an instance being disabled or deleted (the row
+// just leaves the set), so the engine detects changes by comparing the
+// rules' DefinitionStamps instead (see rulesFingerprint).
 func LoadInstanceRules(ctx context.Context, src InstanceSettingsSource, registry TemplateRegistry) ([]Rule, time.Time, error) {
 	if src == nil {
 		// No instance source — fall back to the legacy default-rules

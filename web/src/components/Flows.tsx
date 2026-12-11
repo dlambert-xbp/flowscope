@@ -17,7 +17,7 @@ import type {
 } from '../api'
 import { labelExporter, labelInterface } from '../api'
 import { useFilters, toQuery, keyLabelFor, FILTER_KEYS, type Filter, type FilterKey } from '../filters'
-import { rangeLabel, toApi, type TimeRange } from '../timeRange'
+import { rangeLabel, toApi, useLiveInterval, type TimeRange } from '../timeRange'
 import { ServiceLabel, useServiceName } from './ServiceLabel'
 import { LiveTail } from './LiveTail'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
@@ -1319,6 +1319,13 @@ function TalkersList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: List
   const q = useQuery({
     queryKey: ['top-talkers', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topTalkers(qs, range, topN, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   return (
     <ListShell loading={q.isLoading} empty={!q.data?.rows.length} error={q.error as Error | undefined}>
@@ -1370,6 +1377,13 @@ function ServicesList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: Lis
   const q = useQuery({
     queryKey: ['top-services', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topServices(qs, range, topN, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   return (
     <ListShell loading={q.isLoading} empty={!q.data?.rows.length} error={q.error as Error | undefined}>
@@ -1398,6 +1412,13 @@ function ProtocolsList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: Li
   const q = useQuery({
     queryKey: ['top-protocols', qs.toString(), rangeKey, sortBy],
     queryFn: () => api.topProtocols(qs, range, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   // Protocols return all rows already sorted by the chosen dimension
   // server-side; we still slice to topN client-side so the visual
@@ -1440,6 +1461,13 @@ function ASNList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: ListBase
   const q = useQuery({
     queryKey: ['top-asn', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topASN(qs, range, topN, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   const rows = (q.data?.rows ?? []).filter((r) => r.src_as !== 0 || r.dst_as !== 0)
   const dropped = (q.data?.rows.length ?? 0) - rows.length
@@ -1524,6 +1552,13 @@ function ConversationsList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }
   const q = useQuery({
     queryKey: ['top-conversations', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topConversations(qs, range, topN, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   return (
     <ListShell loading={q.isLoading} empty={!q.data?.rows.length} error={q.error as Error | undefined}>
@@ -1555,6 +1590,13 @@ function InterfacesList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: L
   const q = useQuery({
     queryKey: ['top-interfaces', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topInterfaces(qs, range, topN, sortBy),
+    refetchInterval: useLiveInterval(10_000),
+    // Keep rows on screen across range / N changes only; a new filter
+    // or sort metric is a different question, so show loading instead.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === qs.toString() && prevQuery?.queryKey[3] === sortBy
+        ? prev
+        : undefined,
   })
   return (
     <ListShell loading={q.isLoading} empty={!q.data?.rows.length} error={q.error as Error | undefined}>
@@ -1884,7 +1926,7 @@ function Investigate({
   const filterKey = qs.toString()
   useEffect(() => {
     setPage(0)
-  }, [filterKey, pageSize, sort, dir])
+  }, [filterKey, rangeKey, pageSize, sort, dir])
 
   const offset = page * pageSize
   // Investigate is for studying — no auto-refresh, no window-focus
@@ -1901,6 +1943,7 @@ function Investigate({
       }),
     enabled: !collapsed,
     refetchOnWindowFocus: false,
+    refetchInterval: false,
   })
   const data: FlowsListResponse | undefined = q.data
   const flows: RecentFlow[] = data?.flows ?? []

@@ -34,7 +34,7 @@ export function AlertDetail({
   // when closed so query state doesn't accumulate, and gated on id so
   // an empty fetch doesn't fire during the close-then-reopen flicker.
   const detail = useQuery({
-    queryKey: ['alert-detail', id],
+    queryKey: ['alerts', 'detail', id],
     queryFn: () => api.alertDetail(id),
     enabled: open && id !== '',
     refetchOnWindowFocus: false,

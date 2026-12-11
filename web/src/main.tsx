@@ -4,23 +4,22 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { App } from './App'
 import { AppConfirmProvider } from './components/ui/appConfirm'
 import { hydrateConfig } from './config'
-import { TimeRangeProvider, isLive } from './timeRange'
+import { TimeRangeProvider } from './timeRange'
 import './index.css'
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      // Live-vs-fixed contract: trailing-window presets stream;
-      // absolute ranges freeze. The function form is evaluated each
-      // time TanStack schedules an interval, so a brush (which flips
-      // the range to absolute and the live-mode flag to false) takes
-      // effect on the next evaluation. Per-query overrides should
-      // wrap their cadence in useLiveInterval(ms) for the same
-      // behaviour with React-reactive updates.
-      refetchInterval: () => (isLive() ? 2000 : false),
-      refetchOnWindowFocus: () => isLive(),
+      // Nothing polls unless it opts in. Live dashboard queries set
+      // their own cadence via useLiveInterval(ms) (trailing-window
+      // presets stream, absolute ranges freeze); alert queries use a
+      // plain interval; config/settings/static queries never poll.
+      // A global default interval would clobber in-progress settings
+      // edits and flood per-row lookups (rDNS, service names).
+      refetchInterval: false,
+      refetchOnWindowFocus: false,
       retry: 1,
-      staleTime: 0,
+      staleTime: 30_000,
     },
   },
 })

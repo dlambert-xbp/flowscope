@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -43,6 +44,20 @@ const allowlistRefreshInterval = 30 * time.Second
 
 const ringCapacity = 5000 // VISION.md §3.3
 
+// defaultUDPRcvBuf is the receive buffer each listener asks the kernel
+// for (FLOWSCOPE_UDP_RCVBUF_BYTES). Exporters send in bursts — a router
+// flushing its flow cache, an sFlow agent batching samples — and the
+// usual 208 KiB–1 MiB socket default overflows within a second if ingest
+// stalls briefly. The kernel caps the request at net.core.rmem_max.
+const defaultUDPRcvBuf = 8 << 20
+
+// udpStatsInterval is how often the kernel's per-socket drop counters
+// are sampled into Prometheus.
+const udpStatsInterval = 5 * time.Second
+
+// listenerOff disables an optional listener (FLOWSCOPE_IPFIX_ADDR=off).
+const listenerOff = "off"
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("ingest exited with error", "err", err)
@@ -56,11 +71,45 @@ func run() error {
 
 	netflowAddr := envOr("FLOWSCOPE_NETFLOW_ADDR", ":2055")
 	sflowAddr := envOr("FLOWSCOPE_SFLOW_ADDR", ":6343")
+	// IPFIX exporters default to UDP 4739. The NetFlow handler already
+	// dispatches IPFIX (version 10), so this socket runs the same code;
+	// it exists so exporters left on the standard port aren't silently
+	// ignored. "off" disables it.
+	ipfixAddr := envOr("FLOWSCOPE_IPFIX_ADDR", ":4739")
 	metricsAddr := envOr("FLOWSCOPE_METRICS_ADDR", ":9100")
 	chDSN := envOr("FLOWSCOPE_CLICKHOUSE_DSN", "")
+	rcvBuf, err := envInt("FLOWSCOPE_UDP_RCVBUF_BYTES", defaultUDPRcvBuf)
+	if err != nil {
+		return err
+	}
+	// 0 keeps the batcher default (50 flushes' worth of rows).
+	flowBufferRows, err := envInt("FLOWSCOPE_FLOW_BUFFER_MAX_ROWS", 0)
+	if err != nil {
+		return err
+	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	// ctx is also cancelled when a listener or the metrics server fails,
+	// so one broken component stops the whole process — and the
+	// orchestrator restarts it — instead of ingest running half-deaf
+	// with nothing but a log line to show for it.
+	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
+
+	var (
+		fatalMu  sync.Mutex
+		fatalErr error // first component failure; guarded by fatalMu
+	)
+	fail := func(component string, err error) {
+		slog.Error("component failed; stopping ingest so it is restarted", "component", component, "err", err)
+		fatalMu.Lock()
+		if fatalErr == nil {
+			fatalErr = fmt.Errorf("%s: %w", component, err)
+		}
+		fatalMu.Unlock()
+		cancel()
+	}
 
 	// Spine: one ring + one flow Emitter + one counter Emitter for the
 	// whole process. Persistence sinks register here.
@@ -89,6 +138,7 @@ func run() error {
 		flowBatcher = store.NewFlowBatcher(conn, store.FlowBatcherOptions{
 			MaxSize:     5000,
 			MaxInterval: 200 * time.Millisecond,
+			MaxBuffered: flowBufferRows,
 		})
 		flowSinks = append(flowSinks, flowBatcher)
 
@@ -100,6 +150,7 @@ func run() error {
 
 		slog.Info("clickhouse batchers started",
 			"flow_max_size", 5000, "flow_max_interval", "200ms",
+			"flow_buffer_max_rows", flowBatcher.MaxBuffered(),
 			"counter_max_size", 500, "counter_max_interval", "1s",
 		)
 	} else {
@@ -124,35 +175,54 @@ func run() error {
 		slog.Info("allowlist: ClickHouse disabled — gate stays permissive (accept-all)")
 	}
 
+	udpStats := newUDPListenerStats()
 	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		if err := runNetFlowListener(ctx, netflowAddr, flowEmitter, templateCache, tracker, gate); err != nil {
-			slog.Error("netflow listener exited", "err", err)
+	// startListener binds addr and serves it until ctx ends. Any other
+	// way out — a bind failure, a read error — is fatal for the process.
+	startListener := func(name, addr string, serve func(context.Context, *net.UDPConn) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := serveUDP(ctx, name, addr, rcvBuf, udpStats, serve)
+			if err == nil && ctx.Err() == nil {
+				err = errors.New("listener stopped unexpectedly")
+			}
+			if err != nil {
+				fail(name+" listener", err)
+			}
+		}()
+	}
+	netflowServe := func(name string) func(context.Context, *net.UDPConn) error {
+		return func(ctx context.Context, conn *net.UDPConn) error {
+			return serveNetFlow(ctx, name, conn, flowEmitter, templateCache, tracker, gate)
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		if err := runSFlowListener(ctx, sflowAddr, flowEmitter, counterEmitter, tracker, gate); err != nil {
-			slog.Error("sflow listener exited", "err", err)
-		}
-	}()
+	}
+	startListener("netflow", netflowAddr, netflowServe("netflow"))
+	if ipfixAddr != listenerOff {
+		startListener("ipfix", ipfixAddr, netflowServe("ipfix"))
+	}
+	startListener("sflow", sflowAddr, func(ctx context.Context, conn *net.UDPConn) error {
+		return serveSFlow(ctx, conn, flowEmitter, counterEmitter, tracker, gate)
+	})
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		if err := obs.ServeMetrics(ctx, metricsAddr); err != nil {
-			slog.Error("metrics server exited", "err", err)
+			fail("metrics server", err)
 		}
 	}()
 	go ringSizeReporter(ctx, ring)
+	go udpStats.run(ctx, udpStatsInterval)
 	if chConn != nil {
 		go runExporterHealthFlusher(ctx, chConn, tracker)
 	}
 
 	slog.Info("flowscope ingest started",
 		"netflow", netflowAddr,
+		"ipfix", ipfixAddr,
 		"sflow", sflowAddr,
 		"metrics", metricsAddr,
+		"udp_rcvbuf_bytes", rcvBuf,
 		"ring_capacity", ringCapacity,
 		"clickhouse", chDSN != "",
 	)
@@ -174,22 +244,38 @@ func run() error {
 			slog.Warn("counter batcher close", "err", err)
 		}
 	}
-	return nil
+	fatalMu.Lock()
+	defer fatalMu.Unlock()
+	return fatalErr
 }
 
-// runNetFlowListener serves the NetFlow / IPFIX UDP port. Dispatches
-// by version word: 5 → fixed v5 parser, 9 / 10 → template-driven
-// v9 / IPFIX parser sharing the supplied TemplateCache.
-//
-// gate enforces the exporter_allowlist BEFORE parse. Drops increment
-// flowscope_ingest_dropped_unauthorized_total inside Allow.
-func runNetFlowListener(ctx context.Context, addr string, emitter *record.Emitter, cache *netflow.TemplateCache, tracker *seqtrack.Tracker, gate *allowlistGate) error {
+// serveUDP binds one UDP listener, sizes its receive buffer, registers
+// it for kernel drop sampling and runs serve on it. flowscope_listener_up
+// is 1 for exactly as long as serve runs.
+func serveUDP(ctx context.Context, name, addr string, rcvBuf int, stats *udpListenerStats, serve func(context.Context, *net.UDPConn) error) error {
 	conn, err := openUDP(ctx, addr)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	sizeRcvBuf(name, conn, rcvBuf)
+	stats.track(name, conn)
+	up := obs.ListenerUp.WithLabelValues(name)
+	up.Set(1)
+	defer up.Set(0)
+	slog.Info("udp listener bound", "listener", name, "addr", conn.LocalAddr().String())
+	return serve(ctx, conn)
+}
 
+// serveNetFlow reads a NetFlow / IPFIX socket. Dispatches by version
+// word: 5 → fixed v5 parser, 9 / 10 → template-driven v9 / IPFIX parser
+// sharing the supplied TemplateCache. name labels the socket's metrics
+// ("netflow" or "ipfix"; both accept every version).
+//
+// gate enforces the exporter_allowlist BEFORE parse. Drops increment
+// flowscope_ingest_dropped_unauthorized_total inside Allow.
+func serveNetFlow(ctx context.Context, name string, conn *net.UDPConn, emitter *record.Emitter, cache *netflow.TemplateCache, tracker *seqtrack.Tracker, gate *allowlistGate) error {
+	received := obs.UDPPacketsReceived.WithLabelValues(name)
 	buf := make([]byte, 65535)
 	scratch := make([]record.Flow, 0, 32)
 
@@ -201,10 +287,11 @@ func runNetFlowListener(ctx context.Context, addr string, emitter *record.Emitte
 			}
 			return fmt.Errorf("read udp: %w", err)
 		}
+		received.Inc()
 		if n < 4 {
+			obs.ParseErrorsTotal.WithLabelValues("netflow", "short_packet").Inc()
 			continue
 		}
-		obs.UDPPacketsReceived.WithLabelValues("netflow").Inc()
 		exporter := src.Addr().Unmap()
 		// Allowlist gate: drop unauthorized sources before paying
 		// the parse cost. Empty allowlist = accept-all.
@@ -258,22 +345,17 @@ func runNetFlowListener(ctx context.Context, addr string, emitter *record.Emitte
 	}
 }
 
-// runSFlowListener serves the sFlow v5 UDP port. Each datagram can
-// contain both flow_samples and counters_samples; the parser produces
-// both in one call and the listener routes each through its emitter.
+// serveSFlow reads the sFlow v5 socket. Each datagram can contain both
+// flow_samples and counters_samples; the parser produces both in one
+// call and the listener routes each through its emitter.
 //
 // gate enforces the exporter_allowlist BEFORE parse. We gate on the
 // UDP source address (not the post-parse sFlow agent_address) so the
 // drop happens before we touch the payload — agent_address is
 // declared inside the datagram itself and could be spoofed
 // independent of the underlying source.
-func runSFlowListener(ctx context.Context, addr string, flowEmitter *record.Emitter, counterEmitter *record.CounterEmitter, tracker *seqtrack.Tracker, gate *allowlistGate) error {
-	conn, err := openUDP(ctx, addr)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
+func serveSFlow(ctx context.Context, conn *net.UDPConn, flowEmitter *record.Emitter, counterEmitter *record.CounterEmitter, tracker *seqtrack.Tracker, gate *allowlistGate) error {
+	received := obs.UDPPacketsReceived.WithLabelValues("sflow")
 	buf := make([]byte, 65535)
 	flowScratch := make([]record.Flow, 0, 32)
 	counterScratch := make([]record.CounterSample, 0, 8)
@@ -286,10 +368,11 @@ func runSFlowListener(ctx context.Context, addr string, flowEmitter *record.Emit
 			}
 			return fmt.Errorf("read udp: %w", err)
 		}
+		received.Inc()
 		if n < 28 {
+			obs.ParseErrorsTotal.WithLabelValues("sflow.v5", "short_packet").Inc()
 			continue
 		}
-		obs.UDPPacketsReceived.WithLabelValues("sflow").Inc()
 		fallback := src.Addr().Unmap()
 		// Allowlist gate: drop unauthorized sources before parse.
 		// Empty allowlist = accept-all. We deliberately gate on the
@@ -442,6 +525,21 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envInt reads a non-negative integer from key, returning def when the
+// variable is unset or empty. A malformed value is an error rather than
+// a silent fallback, so a typo can't quietly run with the default.
+func envInt(key string, def int) (int, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s=%q: want a non-negative integer", key, v)
+	}
+	return n, nil
 }
 
 func parseLogLevel(s string) slog.Level {
