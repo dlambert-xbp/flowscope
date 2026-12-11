@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, fmt } from '../api'
+import { api, fmt, saveFile } from '../api'
 import type {
   FlowsListDir,
   FlowsListResponse,
@@ -1890,6 +1890,106 @@ function TopServiceLeft({ r, onAdd }: { r: TopService; onAdd: (f: Filter) => voi
 const PAGE_SIZE_OPTIONS = [50, 100, 200] as const
 const COLLAPSE_KEY = 'flowscope.investigate.collapsed'
 
+type ExportState =
+  | { kind: 'idle' }
+  | { kind: 'busy' }
+  | { kind: 'done'; previousView: boolean; rows: number; truncated: boolean }
+  | { kind: 'error'; previousView: boolean; message: string }
+
+// ExportCSV downloads every row the Investigate table pages through,
+// for the same filters, window and order, as one CSV file. The server
+// caps the rows in a file; when more matched, the note says so rather
+// than letting a short file pass for the whole set.
+function ExportCSV({
+  qs,
+  range,
+  sort,
+  dir,
+}: {
+  qs: URLSearchParams
+  range: TimeRangeArg
+  sort: FlowsListSort
+  dir: FlowsListDir
+}) {
+  const [state, setState] = useState<ExportState>({ kind: 'idle' })
+  // shape names the rows an export covers: filters, window and order.
+  const shape = `${qs.toString()}|${JSON.stringify(range)}|${sort}|${dir}`
+  const shapeRef = useRef(shape)
+  // A finished export's note describes the file it saved, so it goes
+  // when the view changes. An export still running carries on; its
+  // note, when it lands, says the file is for the previous view, so a
+  // truncated file is never saved without the warning.
+  useEffect(() => {
+    shapeRef.current = shape
+    setState((s) => (s.kind === 'done' || s.kind === 'error' ? { kind: 'idle' } : s))
+  }, [shape])
+  // Leaving the view cancels a running export rather than saving a
+  // file nobody is waiting for.
+  const running = useRef<AbortController | null>(null)
+  useEffect(() => () => running.current?.abort(), [])
+  const run = async () => {
+    const ranWith = shape
+    const ctl = new AbortController()
+    running.current = ctl
+    setState({ kind: 'busy' })
+    try {
+      const out = await api.exportFlowsCSV(qs, range, { sort, dir }, ctl.signal)
+      if (ctl.signal.aborted) return
+      saveFile(out.blob, out.filename)
+      setState({
+        kind: 'done',
+        previousView: shapeRef.current !== ranWith,
+        rows: out.rows,
+        truncated: out.truncated,
+      })
+    } catch (e) {
+      if (ctl.signal.aborted) return
+      setState({
+        kind: 'error',
+        previousView: shapeRef.current !== ranWith,
+        message: (e as Error).message,
+      })
+    } finally {
+      if (running.current === ctl) running.current = null
+    }
+  }
+  const prefix =
+    (state.kind === 'done' || state.kind === 'error') && state.previousView
+      ? 'previous view · '
+      : ''
+  return (
+    <div className="flex items-center gap-2">
+      {state.kind === 'done' && (
+        <span
+          role="status"
+          data-testid="flows-export-status"
+          className={`font-mono text-[11px] ${state.truncated ? 'text-warn' : 'text-faint'}`}
+        >
+          {prefix}
+          {state.truncated
+            ? `exported the first ${fmt.num(state.rows)} rows, the export limit · narrow the filters or window for the rest`
+            : `exported ${fmt.num(state.rows)} ${state.rows === 1 ? 'row' : 'rows'}`}
+        </span>
+      )}
+      {state.kind === 'error' && (
+        <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-crit">
+          {prefix}export failed · {state.message}
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={run}
+        disabled={state.kind === 'busy'}
+        data-testid="flows-export-csv"
+        title="Download every row matching these filters in this window, in this order, as CSV"
+        className="font-mono text-[11px] tracking-[0.06em] px-2 py-0.5 border border-line text-dim hover:text-text hover:border-accent disabled:opacity-60 disabled:cursor-wait"
+      >
+        {state.kind === 'busy' ? 'exporting…' : 'export csv'}
+      </button>
+    </div>
+  )
+}
+
 // Investigate is the bottom panel of the Flows tab. Paginated,
 // server-sorted (observed / bytes / packets), filtered through the
 // same chip set as the Top panels above. Click any cell value to add
@@ -2069,6 +2169,7 @@ function Investigate({
         </span>
         {!collapsed && (
           <div className="ml-auto flex items-center gap-3">
+            <ExportCSV qs={qs} range={range} sort={sort} dir={dir} />
             <Selector
               label="rows"
               value={String(pageSize)}
@@ -2323,6 +2424,7 @@ function ServerTh({
       <button
         type="button"
         onClick={() => onToggle(sortKey)}
+        data-testid={`investigate-sort-${sortKey}`}
         className={`th-sort ${align === 'r' ? 'th-sort-r' : ''} ${isActive ? 'is-active' : ''}`}
       >
         <span>{children}</span>

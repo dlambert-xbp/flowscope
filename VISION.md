@@ -203,7 +203,7 @@ There is no separate "Overview" tab. The fleet-health summary is the **home page
 
 **Explore.** A dashboard of top-N panels — talkers, conversations, services, protocols, countries, ASNs, interfaces, site/application tags — every one rendered from rollups and every row clickable.
 
-**Filter in place.** Clicking any value offers *filter to* or *exclude*; filter chips at the top hold the active set and the URL holds the whole view, so every view is shareable and deep-linkable. Filters work on enriched fields: hostname patterns, country, ASN/organisation, tags, exporter and interface by name.
+**Filter in place.** Clicking any value offers *filter to* or *exclude*; filter chips at the top hold the active set and the URL holds the whole view, so every view is shareable and deep-linkable, and the matching flows download as CSV. Filters work on enriched fields: hostname patterns, country, ASN/organisation, tags, exporter and interface by name.
 
 **Investigate any flow.** From any row, open the conversation: both directions, over time, with bytes/packets/flows timelines, TCP-flag mix, the exporters and interfaces it traversed, src/dst enrichment (hostname, country, ASN, owner, tags) and a comparison against the previous period. Saved searches let an operator come back to "that flow" tomorrow.
 

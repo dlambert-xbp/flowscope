@@ -320,6 +320,16 @@ export type StorageHealth = {
 export type FlowsListSort = 'observed' | 'bytes' | 'packets'
 export type FlowsListDir = 'asc' | 'desc'
 
+// FlowsExport is one CSV file from api.exportFlowsCSV: rows data rows,
+// at most limit, and truncated when more flows matched than limit.
+export type FlowsExport = {
+  blob: Blob
+  filename: string
+  rows: number
+  limit: number
+  truncated: boolean
+}
+
 export type FlowTimeseriesPoint = {
   ts: string
   bytes: number
@@ -969,6 +979,41 @@ export const api = {
         filters,
       ),
     ),
+  // exportFlowsCSV fetches the Investigate rows for the same filters,
+  // range and order as flowsList, without paging, as a CSV file. The
+  // server caps the rows in a file and says whether more matched.
+  // Aborting signal cancels the request and the download.
+  exportFlowsCSV: async (
+    filters: URLSearchParams,
+    range: TimeRangeArg | undefined,
+    { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
+    signal?: AbortSignal,
+  ): Promise<FlowsExport> => {
+    const url = withFilters(
+      `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
+      filters,
+    )
+    const r = await fetch(url, {
+      cache: 'no-store',
+      headers: authHeaders(false),
+      credentials: 'same-origin',
+      signal,
+    })
+    if (!r.ok) {
+      if (maybeRedirectToLogin(r)) {
+        throw new HttpError(`${url} → 401 (redirecting to /auth/login)`, 401)
+      }
+      throw new HttpError(await errorMessage(r), r.status)
+    }
+    const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')
+    return {
+      blob: await r.blob(),
+      filename: name?.[1] ?? 'flowscope-flows.csv',
+      rows: Number(r.headers.get('X-Flowscope-Rows') ?? 0),
+      limit: Number(r.headers.get('X-Flowscope-Limit') ?? 0),
+      truncated: r.headers.get('X-Flowscope-Truncated') === 'true',
+    }
+  },
   flowsTimeseries: (
     filters: URLSearchParams,
     range?: TimeRangeArg,
@@ -1438,6 +1483,33 @@ async function settingsWrite<T = unknown>(
     throw new HttpError(`${method} ${url} → ${r.status}: ${text}`, r.status)
   }
   return (await r.json()) as T
+}
+
+// errorMessage reads the server's {"error": "..."} body, falling back
+// to the status line when the body is not JSON.
+async function errorMessage(r: Response): Promise<string> {
+  try {
+    const body = (await r.json()) as { error?: unknown }
+    if (typeof body.error === 'string' && body.error) return body.error
+  } catch {
+    // not JSON
+  }
+  return `${r.status} ${r.statusText}`
+}
+
+// saveFile hands a downloaded file to the browser's own download
+// handling, the same as following a link with a download attribute.
+export function saveFile(blob: Blob, filename: string): void {
+  const href = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = href
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  // The click starts the download; give the browser time to read the
+  // blob before its URL is released.
+  setTimeout(() => URL.revokeObjectURL(href), 60_000)
 }
 
 function withFilters(url: string, filters: URLSearchParams): string {
