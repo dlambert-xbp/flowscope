@@ -48,10 +48,14 @@ write_files:
       clickhouse soft nofile 262144
       clickhouse hard nofile 262144
 
-  - path: /etc/sysctl.d/90-flowscope.conf
+  - path: /etc/sysctl.d/99-flowscope.conf
     permissions: "0644"
     content: |
-      vm.max_map_count = 262144
+      # sysctl.d files apply in filename order and the last assignment wins.
+      # This name sorts after the Ubuntu image's 10-map-count.conf and
+      # 99-cloudimg-udp.conf (rmem_max = 1 MiB), so these values hold at boot.
+      # 1048576 is Ubuntu 24.04's own max_map_count: don't set it lower.
+      vm.max_map_count = 1048576
       net.core.rmem_max = 67108864
       net.core.wmem_max = 67108864
 
