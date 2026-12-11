@@ -211,8 +211,9 @@ func (r InterfaceUtilizationHigh) EvaluateScoped(ctx context.Context, conn drive
 	}
 	// We compute bps as (latest_octets - earliest_octets) * 8 / window
 	// over the trailing window, then pct = bps * 100 / if_speed_bps.
-	// The join uses the latest device_snmp_interfaces snapshot per
-	// (exporter, ifindex). Counters can wrap on 32-bit interfaces but
+	// The join uses the latest snapshot per (exporter, ifindex), read
+	// from device_snmp_interfaces_latest (migration 000021) so a tick
+	// doesn't re-aggregate a week of walks. Counters can wrap on 32-bit interfaces but
 	// most modern gear exports 64-bit ifHC* so we treat negatives as
 	// "skip this interface" rather than complicate the SQL.
 	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
@@ -246,7 +247,7 @@ INNER JOIN (
         ifindex,
         argMax(if_descr, polled_at)     AS if_descr,
         argMax(if_speed_bps, polled_at) AS if_speed_bps
-    FROM device_snmp_interfaces
+    FROM device_snmp_interfaces_latest
     WHERE polled_at >= now() - INTERVAL 7 DAY` + scopeFrag + `
     GROUP BY exporter, ifindex
 ) AS iface USING (exporter, ifindex)
@@ -391,7 +392,7 @@ LEFT JOIN (
         exporter,
         ifindex,
         argMax(if_descr, polled_at) AS if_descr
-    FROM device_snmp_interfaces
+    FROM device_snmp_interfaces_latest
     WHERE polled_at >= now() - INTERVAL 7 DAY` + scopeFrag + `
     GROUP BY exporter, ifindex
 ) AS iface USING (exporter, ifindex)

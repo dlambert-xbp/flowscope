@@ -477,6 +477,10 @@ func TestEvaluator_InterfaceErrorsRate_FiresAboveThreshold(t *testing.T) {
 	if v.Labels["per_min"] != "30" {
 		t.Errorf("per_min label = %q; want 30", v.Labels["per_min"])
 	}
+	// The name comes from the interface's latest walk snapshot.
+	if v.Labels["if_descr"] != "Te1/0/11" {
+		t.Errorf("if_descr label = %q; want Te1/0/11", v.Labels["if_descr"])
+	}
 }
 
 // TestEvaluator_InterfaceErrorsRate_QuietBelowThreshold confirms zero
