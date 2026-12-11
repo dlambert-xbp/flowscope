@@ -128,7 +128,9 @@ func (h *handlers) servicesLibrary(w http.ResponseWriter, r *http.Request) {
 		Frequency   float64        `json:"frequency,omitempty"`
 	}
 
-	var rows []row
+	// Non-nil so a search with no matches encodes as [] rather than
+	// null, which the Library view (and any client) can iterate.
+	rows := make([]row, 0)
 	// Walk the well-known port space. We filter aggressively so a
 	// query like "?q=vxlan&proto=udp" returns fast even though the
 	// underlying dataset is ~22k rows.
