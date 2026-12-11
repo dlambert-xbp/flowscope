@@ -5,6 +5,7 @@ package leaderlease_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -226,5 +227,69 @@ func TestLeaderLease_ConcurrentRunReturnsErrNotLeader(t *testing.T) {
 	err := follower.Acquire(ctx)
 	if !errors.Is(err, leaderlease.ErrNotLeader) {
 		t.Fatalf("follower got %v, want ErrNotLeader", err)
+	}
+}
+
+// Replicas that start at the same moment, with the lease free, must
+// never lead together. Each can see itself as the holder on the read
+// that follows its insert, because the others' inserts have not landed
+// yet, so Run leads only once the next poll confirms it. Three replicas
+// start together, twenty times over: enough for that race to show when
+// the confirmation is missing. The poll (500 ms) is long next to an
+// insert, so with it the test does not fail on a slow ClickHouse.
+func TestLeaderLease_SimultaneousStarts_NeverTwoLeaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	db := leaderlease.FromConn(h.Conn)
+
+	for round := range 20 {
+		var (
+			mu            sync.Mutex
+			leaders, most int
+		)
+		onLead := func(lctx context.Context) error {
+			mu.Lock()
+			leaders++
+			most = max(most, leaders)
+			mu.Unlock()
+			<-lctx.Done()
+			mu.Lock()
+			leaders--
+			mu.Unlock()
+			return nil
+		}
+
+		roundCtx, stop := context.WithCancel(ctx)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, holder := range []string{"replica-a", "replica-b", "replica-c"} {
+			l := leaderlease.New(db, leaderlease.Config{
+				Name:          fmt.Sprintf("race-%02d", round),
+				Holder:        holder,
+				TTL:           3 * time.Second,
+				RenewInterval: time.Second,
+			})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = l.Run(roundCtx, onLead)
+			}()
+		}
+		close(start)
+		// Past the confirming poll (500 ms here) and two renews more.
+		time.Sleep(1500 * time.Millisecond)
+		stop()
+		wg.Wait()
+
+		mu.Lock()
+		got := most
+		mu.Unlock()
+		if got != 1 {
+			t.Errorf("round %d: at most %d replicas led at once, want exactly 1", round, got)
+		}
 	}
 }

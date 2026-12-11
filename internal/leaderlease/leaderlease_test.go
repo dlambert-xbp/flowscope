@@ -305,3 +305,71 @@ func TestDefaultHolderID_NonEmpty(t *testing.T) {
 		t.Fatal("default holder id should never be empty")
 	}
 }
+
+// Winning the lease once is not enough to lead. Two replicas that find
+// it free at the same moment can each see itself as the holder on the
+// read after its insert, because the other insert has not landed yet.
+// A replica leads only if its next attempt, a poll later, still finds
+// it the holder; by then both rows have landed and the replicas agree.
+func TestAttemptOnce_LeadsOnlyIfStillHolderNextPoll(t *testing.T) {
+	db := &fakeDB{}
+	l := New(db, Config{Name: "alert", Holder: "node-a", TTL: 30 * time.Second})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		leading, candidate bool
+		leaderCancel       context.CancelFunc
+		leaderErrCh        chan error
+		started            atomic.Int32
+	)
+	onLead := func(lctx context.Context) error {
+		started.Add(1)
+		<-lctx.Done()
+		return nil
+	}
+	stop := func(string) {
+		if leading {
+			leaderCancel()
+			if err := <-leaderErrCh; err != nil {
+				t.Errorf("leader callback: %v", err)
+			}
+			leading = false
+		}
+	}
+	attempt := func() {
+		l.attemptOnce(ctx, &leading, &candidate, &leaderCancel, &leaderErrCh, onLead, stop)
+	}
+	setHolder := func(holder string, expires time.Time) {
+		db.mu.Lock()
+		db.currentHolder, db.expiresAt = holder, expires
+		db.mu.Unlock()
+	}
+
+	attempt()
+	if leading || !candidate {
+		t.Fatalf("after one win: leading=%v candidate=%v, want a candidate not yet leading", leading, candidate)
+	}
+
+	// The other replica's row lands and wins before the next poll.
+	setHolder("node-b", time.Now().Add(time.Minute))
+	attempt()
+	if leading || candidate {
+		t.Fatalf("after losing the confirmation: leading=%v candidate=%v, want a follower", leading, candidate)
+	}
+
+	// The lease is free again: two wins in a row lead.
+	setHolder("", time.Time{})
+	attempt()
+	if leading {
+		t.Fatal("led after a single win")
+	}
+	attempt()
+	if !leading {
+		t.Fatal("did not lead after a second win")
+	}
+	stop("test over")
+	if n := started.Load(); n != 1 {
+		t.Errorf("leader callback started %d times, want 1", n)
+	}
+}
