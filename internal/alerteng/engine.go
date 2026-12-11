@@ -229,6 +229,12 @@ func (e *Engine) Run(ctx context.Context) error {
 	if err != nil {
 		slog.Warn("alerteng: bootstrap open state failed", "err", err)
 	}
+	// A replica that wins the lease may have been a follower since
+	// before an operator disabled, deleted or edited an instance, and
+	// its rules are the set it loaded then. Load the current set before
+	// the first tick so a new term never fires stale rules while it
+	// waits for the first refresh tick.
+	e.refreshRules(ctx)
 	t := time.NewTicker(e.tick)
 	defer t.Stop()
 

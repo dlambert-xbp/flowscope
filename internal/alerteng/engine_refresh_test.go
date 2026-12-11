@@ -2,8 +2,11 @@ package alerteng
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
@@ -135,4 +138,66 @@ func TestInstanceRule_DefinitionStampTracksEdits(t *testing.T) {
 	if a.DefinitionStamp() == other.DefinitionStamp() {
 		t.Error("two instances share a stamp")
 	}
+}
+
+// ledgerlessConn is recConn whose alert_events ledger can't be read:
+// Run's bootstrap fails (logged, then skipped), so a test can drive the
+// rest of Run without ClickHouse.
+type ledgerlessConn struct{ *recConn }
+
+func (ledgerlessConn) Query(context.Context, string, ...any) (driver.Rows, error) {
+	return nil, errors.New("ledger unavailable")
+}
+
+// A replica that wins the lease may have been a follower since before an
+// operator disabled an instance. Run must evaluate the current instance
+// set from the start of the term, not the set it loaded at process start
+// until the first refresh tick a minute later.
+func TestRun_LoadsCurrentRulesWhenTermStarts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	registry := BuildTemplateRegistry()
+	src := &stubInstanceSource{}
+	rules, version, err := LoadInstanceRules(ctx, src, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An hour-long tick: nothing is evaluated, and only Run's own load
+	// at the start of the term can apply the change below before the
+	// 60s refresh tick.
+	e := New(ledgerlessConn{&recConn{}}, rules, time.Hour).WithInstanceSource(src, registry, version)
+
+	// While this replica was a follower, the operator disabled one.
+	disabled := src.rows[0].InstanceID
+	src.rows[0].Enabled = false
+	src.rows[0].UpdatedAt = time.Now().UTC().Add(time.Minute)
+
+	loaded := func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, r := range e.rules {
+			if instanceIDOf(r) == disabled {
+				return true
+			}
+		}
+		return false
+	}
+	if !loaded() {
+		t.Fatal("precondition: the engine should start with the stale rule set")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = e.Run(ctx)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for loaded() {
+		if time.Now().After(deadline) {
+			t.Fatalf("disabled instance %s is still loaded after the term started", disabled)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
 }
