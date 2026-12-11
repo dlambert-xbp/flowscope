@@ -115,7 +115,7 @@ HAVING curr_status != ''
 		var (
 			rawExporter, ifDescr, curr, prev string
 			ifindex                          uint32
-			lastPolled                       any // DateTime64; we don't render it directly
+			lastPolled                       time.Time // DateTime64; scanned to keep the column order, not rendered
 		)
 		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &curr, &prev, &lastPolled); err != nil {
 			return nil, err

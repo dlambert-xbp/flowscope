@@ -694,7 +694,7 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	if err != nil {
 		return nil, fmt.Errorf("snmp: discover query: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []string
 	for rows.Next() {
 		var raw string
