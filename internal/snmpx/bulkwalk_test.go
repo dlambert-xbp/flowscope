@@ -33,13 +33,22 @@ type fakeAgent struct {
 	maxReply int
 	// answerFirst answers only the first N requests, then none. 0: all.
 	answerFirst int
+	// lose, when set, loses the reply to every request whose OID it
+	// returns true for.
+	lose func(oid string) bool
 	// tooBig, when set, makes a GETBULK asking for n rows fail with
 	// error-status tooBig.
 	tooBig func(n uint32) bool
 	// tamper, when set, rewrites the varbinds of every reply.
 	tamper func(vars []gosnmp.SnmpPDU) []gosnmp.SnmpPDU
-	log    []agentExchange
-	errs   []string
+	// bulkErr, when set, is asked for the error-status of every GETBULK
+	// reply, with the request's OID and the number of GETBULKs answered
+	// before it. An error reply carries the request's varbind back, as
+	// RFC 3416 has it.
+	bulkErr func(oid string, answered int) gosnmp.SNMPError
+	bulks   int // GETBULKs answered
+	log     []agentExchange
+	errs    []string
 }
 
 type agentExchange struct {
@@ -123,10 +132,20 @@ func (a *fakeAgent) answer(req *gosnmp.SnmpPacket) []byte {
 	}
 	switch req.PDUType {
 	case gosnmp.GetBulkRequest:
-		if a.tooBig != nil && a.tooBig(req.MaxRepetitions) {
+		status := gosnmp.NoError
+		if a.bulkErr != nil {
+			status = a.bulkErr(ex.oid, a.bulks)
+		}
+		a.bulks++
+		switch {
+		case a.tooBig != nil && a.tooBig(req.MaxRepetitions):
 			resp.Error = gosnmp.TooBig
 			resp.Variables = []gosnmp.SnmpPDU{{Name: ex.oid, Type: gosnmp.Null}}
-		} else {
+		case status != gosnmp.NoError:
+			resp.Error = status
+			resp.ErrorIndex = 1
+			resp.Variables = []gosnmp.SnmpPDU{{Name: ex.oid, Type: gosnmp.Null}}
+		default:
 			resp.Variables = bulkFrom(mib, ex.oid, int(req.MaxRepetitions))
 		}
 	case gosnmp.GetRequest:
@@ -148,7 +167,8 @@ func (a *fakeAgent) answer(req *gosnmp.SnmpPacket) []byte {
 	ex.size = len(out)
 	ex.dropped = !known ||
 		(a.answerFirst > 0 && len(a.log) >= a.answerFirst) ||
-		(a.maxReply > 0 && len(out) > a.maxReply)
+		(a.maxReply > 0 && len(out) > a.maxReply) ||
+		(a.lose != nil && a.lose(ex.oid))
 	a.log = append(a.log, ex)
 	if ex.dropped {
 		return nil
@@ -223,6 +243,10 @@ func pduStr(oid, s string) gosnmp.SnmpPDU {
 
 func pduBytes(oid string, b []byte) gosnmp.SnmpPDU {
 	return gosnmp.SnmpPDU{Name: "." + oid, Type: gosnmp.OctetString, Value: b}
+}
+
+func pduOID(oid, value string) gosnmp.SnmpPDU {
+	return gosnmp.SnmpPDU{Name: "." + oid, Type: gosnmp.ObjectIdentifier, Value: "." + value}
 }
 
 func pduInt(oid string, v int) gosnmp.SnmpPDU {
@@ -515,6 +539,54 @@ func TestSessionWalkShrinksOnTooBig(t *testing.T) {
 	agent.set(func(a *fakeAgent) { a.tooBig = func(uint32) bool { return true } })
 	if _, err := walkNames(t, s, OIDIfType); err == nil || !strings.Contains(err.Error(), "too big") {
 		t.Errorf("walk = %v; want a too-big error", err)
+	}
+}
+
+// An agent that fails partway through a table answers with an
+// error-status, as an AgentX master does when a subagent stops answering.
+// The walk must say so rather than end as if the table were whole. An
+// error to the first request, before any row, ends the walk with no rows
+// instead, as gosnmp's BulkWalk ends it, and noSuchName, an SNMPv1
+// agent's end of its view, ends it at any point.
+func TestSessionWalkFailsOnAnErrorPartway(t *testing.T) {
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": ifMIB(60, longAliasesAfter20)})
+	s := openAgentSession(t, agent, "public")
+	cases := []struct {
+		name    string
+		status  gosnmp.SNMPError
+		after   int // GETBULKs answered in full before the error
+		wantErr bool
+	}{
+		{"genErr partway", gosnmp.GenErr, 1, true},
+		{"authorizationError partway", gosnmp.AuthorizationError, 2, true},
+		{"genErr to the first request", gosnmp.GenErr, 0, false},
+		{"noSuchName partway", gosnmp.NoSuchName, 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent.set(func(a *fakeAgent) {
+				start := a.bulks
+				a.bulkErr = func(_ string, answered int) gosnmp.SNMPError {
+					if answered-start >= tc.after {
+						return tc.status
+					}
+					return gosnmp.NoError
+				}
+			})
+			names, err := walkNames(t, s, OIDIfDescr)
+			switch {
+			case tc.wantErr && (err == nil || !strings.Contains(err.Error(), tc.status.String())):
+				t.Errorf("walk returned %d rows, err %v; want an error naming %v", len(names), err, tc.status)
+			case !tc.wantErr && err != nil:
+				t.Errorf("walk: %v; want it to end without an error", err)
+			}
+			if tc.after == 0 && len(names) != 0 {
+				t.Errorf("got %d rows; want none", len(names))
+			}
+			if tc.after > 0 && (len(names) == 0 || len(names) >= 60) {
+				t.Errorf("got %d of the 60 rows; want the ones before the error", len(names))
+			}
+		})
 	}
 }
 
