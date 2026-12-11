@@ -237,7 +237,14 @@ func (rc *RealClient) WalkBGP(ctx context.Context, target string) ([]BGPPeer, er
 		gerr = fmt.Errorf("default vrf: %w", gerr)
 	}
 	named, vrfs, nerr := walkBGPPerVRFArista(ctx, rc.cfg, target)
-	if vrfs > 0 {
+	// ARISTA-BGP4V2-MIB's other instances are other VRFs' peers under
+	// made-up "vrf-N" names. They are kept only when VRF discovery worked
+	// and found none, as on an EOS too old for ARISTA-VRF-MIB: then nothing
+	// else shows those peers. When it found VRFs, their walks name the
+	// peers. When it failed (vrfs is 0 and nerr set), the walk is tried
+	// again next pass, and "vrf-N" rows written now would stand beside the
+	// named ones as peers of their own.
+	if vrfs > 0 || nerr != nil {
 		global = defaultVRFOnly(global)
 	}
 	return append(global, named...), errors.Join(gerr, nerr)
