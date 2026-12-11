@@ -243,6 +243,18 @@ var (
 		},
 		[]string{"kind"},
 	)
+
+	// WebhookDispatcherErrorsTotal counts dispatcher ticks a ClickHouse
+	// error cut short. The cursor stays put, so the next tick reads the
+	// same events again; a stage that keeps failing means webhooks have
+	// stopped going out.
+	WebhookDispatcherErrorsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_webhook_dispatcher_errors_total",
+			Help: "Webhook dispatcher ticks cut short by a ClickHouse error, by stage ('cursor_load', 'events', 'endpoints', 'ledger', 'cursor_save'). The next tick reads the same events again.",
+		},
+		[]string{"stage"},
+	)
 )
 
 // SNMP scheduler metrics. Labeled by exporter so the Overview panel

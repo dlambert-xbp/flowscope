@@ -129,6 +129,11 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		"lldp_neighbors",
 		// One row per SNMP walk; the device inventory tests seed it.
 		"device_inventory",
+		// The webhook dispatcher's endpoints, cursor and delivery
+		// ledger (000005, 000009); the dispatcher tests seed all three.
+		"webhook_endpoints",
+		"webhook_dispatcher_state",
+		"webhook_deliveries",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.
