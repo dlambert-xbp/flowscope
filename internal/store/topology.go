@@ -30,15 +30,27 @@ type NeighborRow struct {
 	RemoteManagementAddr string    `json:"remote_management_addr"`
 }
 
-// QueryNeighbors returns every current neighbor row for one exporter.
-// Uses FINAL on the ReplacingMergeTree so the freshest row per
-// (local_ifindex, discovery_proto, remote_chassis_id, remote_port_id)
-// wins — operators see the latest snapshot, not stale duplicates
-// awaiting merge. Bounded by the table's 30-day TTL, so missing
-// devices fall off the graph on their own.
+// QueryNeighbors returns the neighbors one exporter reported in its
+// newest neighbor walk: what is plugged into each port now. The snmp
+// scheduler writes every row of a walk with the same last_seen, so
+// those are the rows whose last_seen is the newest. The table keys a
+// row by (local_ifindex, discovery_proto, remote_chassis_id,
+// remote_port_id) and keeps it for 30 days, so a neighbor that has gone,
+// or one an older walk wrote differently, stays in it as a row of its
+// own; FINAL folds the copies of one key that it has not merged yet.
+//
+// Walks from before the walker stopped storing incomplete tables could
+// record a neighbor with its chassis ID and nothing else, not even the
+// port ID that LLDP and CDP always carry. The newest walk is therefore
+// taken among rows that have a port ID, so such a walk is passed over
+// rather than shown. When no row has one, the result is empty.
 func QueryNeighbors(ctx context.Context, conn driver.Conn, exporter netip.Addr) ([]NeighborRow, error) {
 	exp16 := toIPv6(exporter)
 	const q = `
+WITH (
+    SELECT max(last_seen) FROM lldp_neighbors
+    WHERE local_exporter = ? AND remote_port_id != ''
+) AS walk_at
 SELECT
     last_seen, first_seen,
     local_ifindex, local_port_name,
@@ -47,9 +59,9 @@ SELECT
     remote_port_id, remote_capabilities,
     remote_management_addr
 FROM lldp_neighbors FINAL
-WHERE local_exporter = ?
+WHERE local_exporter = ? AND last_seen = walk_at
 ORDER BY local_ifindex, discovery_proto, remote_chassis_id`
-	rows, err := conn.Query(ctx, q, exp16)
+	rows, err := conn.Query(ctx, q, exp16, exp16)
 	if err != nil {
 		return nil, fmt.Errorf("store: query neighbors: %w", err)
 	}
