@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { App } from './App'
 import { AppConfirmProvider } from './components/ui/appConfirm'
+import { AppCrashed, ErrorBoundary } from './components/ui/ErrorBoundary'
 import { hydrateConfig } from './config'
 import { TimeRangeProvider } from './timeRange'
 import './index.css'
@@ -33,13 +34,17 @@ export { queryClient }
 hydrateConfig().finally(() => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <TimeRangeProvider>
-          <AppConfirmProvider>
-            <App />
-          </AppConfirmProvider>
-        </TimeRangeProvider>
-      </QueryClientProvider>
+      {/* Last resort: each tab has its own boundary (App.tsx); this one
+          catches the shell itself so a crash never leaves a blank page. */}
+      <ErrorBoundary fallback={(error) => <AppCrashed error={error} />}>
+        <QueryClientProvider client={queryClient}>
+          <TimeRangeProvider>
+            <AppConfirmProvider>
+              <App />
+            </AppConfirmProvider>
+          </TimeRangeProvider>
+        </QueryClientProvider>
+      </ErrorBoundary>
     </StrictMode>,
   )
 })

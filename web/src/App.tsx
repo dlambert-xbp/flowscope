@@ -19,6 +19,7 @@ import { ThemeToggle } from './theme'
 import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
+import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
 const TAB_PARAM = 'tab'
@@ -103,6 +104,7 @@ export function App() {
   )
   const tr = useTimeRange()
   const showRange = TIME_TABS.has(tab)
+  const qc = useQueryClient()
   return (
     <div
       className="grid bg-ink text-text overflow-hidden h-screen"
@@ -112,21 +114,38 @@ export function App() {
       <Bar tab={tab} onTab={setTab} />
       <PageContext tab={tab} showRange={showRange} range={tr.range} onRangeChange={tr.set} />
       <main className="overflow-auto" data-testid={`tab-panel-${tab}`}>
-        {tab === 'overview' && (
-          <Overview range={tr.range} rangeKey={tr.queryKey} />
-        )}
-        {tab === 'flows' && (
-          <Flows range={tr.range} rangeKey={tr.queryKey} />
-        )}
-        {tab === 'devices' && (
-          <Devices
-            range={tr.range}
-            rangeKey={tr.queryKey}
-            onInvestigate={navigateToFlowsInvestigate}
-          />
-        )}
-        {tab === 'alerts' && <Alerts />}
-        {tab === 'settings' && <Settings />}
+        {/* A render crash stays inside the tab; switching tabs clears it. */}
+        <ErrorBoundary
+          resetKey={tab}
+          fallback={(error, retry) => (
+            <ViewCrashed
+              what={TAB_LABELS[tab]}
+              error={error}
+              onRetry={() => {
+                // Bad data still in the cache would crash the redraw
+                // too: drop every cached result so the view refetches.
+                qc.resetQueries()
+                retry()
+              }}
+            />
+          )}
+        >
+          {tab === 'overview' && (
+            <Overview range={tr.range} rangeKey={tr.queryKey} />
+          )}
+          {tab === 'flows' && (
+            <Flows range={tr.range} rangeKey={tr.queryKey} />
+          )}
+          {tab === 'devices' && (
+            <Devices
+              range={tr.range}
+              rangeKey={tr.queryKey}
+              onInvestigate={navigateToFlowsInvestigate}
+            />
+          )}
+          {tab === 'alerts' && <Alerts />}
+          {tab === 'settings' && <Settings />}
+        </ErrorBoundary>
       </main>
       <Cmd />
     </div>
