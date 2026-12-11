@@ -19,6 +19,7 @@ package rdns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -26,8 +27,9 @@ import (
 )
 
 // Result is the outcome of a single lookup. Hostname is empty when
-// no PTR record exists; Err is non-empty when the resolver returned
-// an error (timeout, NXDOMAIN, refused, etc.). Skipped is true for
+// no PTR record exists (NXDOMAIN / NODATA): that is an answer, not an
+// error. Err is non-empty only when the lookup itself failed (timeout,
+// SERVFAIL, refused, ...), which clients may retry. Skipped is true for
 // addresses we deliberately don't query (private space).
 type Result struct {
 	IP       string    `json:"ip"`
@@ -159,7 +161,14 @@ func (c *Cache) Lookup(ctx context.Context, ip string) Result {
 	names, lookupErr := c.opts.Resolver.LookupAddr(lookupCtx, ip)
 	r := Result{IP: ip, At: time.Now().UTC()}
 	var ttl time.Duration
-	if lookupErr != nil {
+	var dnsErr *net.DNSError
+	if errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound {
+		// No PTR record (the resolver reports NXDOMAIN and NODATA as
+		// "no such host"). It's the commonest outcome for public
+		// addresses and a real answer: cache it as a miss. Reported as
+		// an error it was retried every ErrTTL, and the UI re-polled it.
+		ttl = c.opts.MissTTL
+	} else if lookupErr != nil {
 		r.Err = lookupErr.Error()
 		ttl = c.opts.ErrTTL
 	} else if len(names) == 0 {
