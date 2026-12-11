@@ -33,12 +33,36 @@ const (
 
 // Defaults. Override via Dispatcher fields before calling Run.
 const (
-	defaultTick          = 5 * time.Second
-	defaultBatchLimit    = 200
-	defaultRescueWindow  = 5 * time.Minute
-	defaultMaxAttempts   = 3
-	defaultPostTimeout   = 8 * time.Second
+	defaultTick           = 5 * time.Second
+	defaultBatchLimit     = 200
+	defaultRescueWindow   = 5 * time.Minute
+	defaultMaxAttempts    = 3
+	defaultPostTimeout    = 8 * time.Second
 	defaultInitialBackoff = 1 * time.Second
+
+	// defaultLedgerChunk caps how many signatures one webhook_deliveries
+	// lookup names. clickhouse-go writes each one into the query text,
+	// about 70 bytes apiece, and ClickHouse refuses a query longer than
+	// max_query_size (256 KiB by default).
+	defaultLedgerChunk = 1000
+
+	// defaultMaxInFlight caps the deliveries one tick runs at once. A
+	// batch always ends on a whole second, so a second the engine filled
+	// with thousands of events comes as one batch, and its deliveries go
+	// out this many at a time. The cap is above an ordinary batch of 200
+	// events, so one slow endpoint holds a tick up no longer than before.
+	defaultMaxInFlight = 256
+
+	// defaultLedgerWriters caps the delivery-ledger and audit inserts
+	// running at once. The engine and the leader lease share the
+	// dispatcher's ClickHouse pool (16 connections), and a query that
+	// waits longer than DialTimeout (5 s) for a connection fails; this
+	// leaves them half the pool however many deliveries are in flight.
+	defaultLedgerWriters = 8
+
+	// ledgerWriteTimeout bounds one ledger or audit insert, the wait for
+	// a writer slot included.
+	ledgerWriteTimeout = 10 * time.Second
 )
 
 // HTTPClient is the subset of *http.Client the dispatcher uses. The
@@ -51,21 +75,36 @@ type HTTPClient interface {
 // Dispatcher is the long-lived webhook fan-out loop. One per
 // cmd/alert replica; constructed once and started via Run.
 type Dispatcher struct {
-	conn     driver.Conn
-	crypter  *snmpx.Crypter
-	audit    audit.Writer
-	http     HTTPClient
-	tick     time.Duration
-	limit    int
-	rescue   time.Duration
-	maxAttempts int
-	postTimeout time.Duration
+	conn           driver.Conn
+	crypter        *snmpx.Crypter
+	audit          audit.Writer
+	http           HTTPClient
+	tick           time.Duration
+	limit          int
+	rescue         time.Duration
+	maxAttempts    int
+	postTimeout    time.Duration
 	initialBackoff time.Duration
 
 	// nowFn lets tests inject a fixed clock. Production keeps it as
 	// time.Now and the field is package-private so callers can't
 	// override accidentally.
 	nowFn func() time.Time
+
+	// ledgerChunk overrides defaultLedgerChunk when above zero; tests
+	// lower it to cover a lookup split across several queries.
+	ledgerChunk int
+
+	// maxInFlight overrides defaultMaxInFlight when above zero; tests
+	// lower it.
+	maxInFlight int
+
+	// writers holds a slot for each ledger or audit insert running, so
+	// no more than its capacity run at once (see defaultLedgerWriters).
+	// It is set before the dispatcher runs and never replaced, so it
+	// needs no lock. nil, as in a Dispatcher built by hand, means no
+	// limit.
+	writers chan struct{}
 }
 
 // New returns a Dispatcher ready to Run. crypter is required (matches
@@ -73,17 +112,18 @@ type Dispatcher struct {
 // nothing useful). audit may be a no-op writer in degraded mode.
 func New(conn driver.Conn, crypter *snmpx.Crypter, auditW audit.Writer) *Dispatcher {
 	return &Dispatcher{
-		conn:        conn,
-		crypter:     crypter,
-		audit:       auditW,
-		http:        &http.Client{Timeout: defaultPostTimeout},
-		tick:        defaultTick,
-		limit:       defaultBatchLimit,
-		rescue:      defaultRescueWindow,
-		maxAttempts: defaultMaxAttempts,
-		postTimeout: defaultPostTimeout,
+		conn:           conn,
+		crypter:        crypter,
+		audit:          auditW,
+		http:           &http.Client{Timeout: defaultPostTimeout},
+		tick:           defaultTick,
+		limit:          defaultBatchLimit,
+		rescue:         defaultRescueWindow,
+		maxAttempts:    defaultMaxAttempts,
+		postTimeout:    defaultPostTimeout,
 		initialBackoff: defaultInitialBackoff,
-		nowFn:       func() time.Time { return time.Now().UTC() },
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		writers:        make(chan struct{}, defaultLedgerWriters),
 	}
 }
 
@@ -146,36 +186,49 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 // dispatchOnce reads the cursor, pulls the next batch of opened/closed
-// events, fans out to each enabled webhook endpoint, and advances the
-// cursor on success. Idempotency lives in webhook_deliveries — a
-// crash mid-batch means the next dispatchOnce sees the same events
-// but skips (signature, endpoint) tuples already marked 'sent'.
+// events, fans out to each enabled webhook endpoint (see deliverAll),
+// and advances the cursor once the batch has been handed out.
+// Idempotency lives in webhook_deliveries — a crash mid-batch means the
+// next dispatchOnce sees the same events but skips (signature, endpoint)
+// tuples already marked 'sent'.
+//
+// A ClickHouse error ends the tick early with the cursor where it was,
+// so the next tick reads the same events again. Each one is counted in
+// flowscope_webhook_dispatcher_errors_total by stage.
 func (d *Dispatcher) dispatchOnce(ctx context.Context) {
-	cur, err := d.loadCursor(ctx)
-	if err != nil {
-		slog.Warn("notifier: load cursor failed", "err", err)
+	// Shutdown or a lost lease leaves nothing to do. Run can still get
+	// here then: when a tick overruns the ticker, the next tick and the
+	// cancellation are both ready, and select picks either.
+	if ctx.Err() != nil {
 		return
 	}
 
-	events, err := d.fetchEvents(ctx, cur.LastTS, d.limit)
+	cur, err := d.loadCursor(ctx)
 	if err != nil {
-		slog.Warn("notifier: fetch events failed", "err", err)
+		stageFailed(ctx, "cursor_load", "notifier: load cursor failed", err)
 		return
 	}
+
+	b, err := d.fetchBatch(ctx, cur.LastTS, d.limit)
+	if err != nil {
+		stageFailed(ctx, "events", "notifier: fetch events failed", err)
+		return
+	}
+	events := b.events
 	if len(events) == 0 {
 		return
 	}
 
 	endpoints, err := d.fetchEndpoints(ctx)
 	if err != nil {
-		slog.Warn("notifier: fetch endpoints failed", "err", err)
+		stageFailed(ctx, "endpoints", "notifier: fetch endpoints failed", err)
 		return
 	}
 
 	// Without endpoints there's nothing to do — but still advance the
 	// cursor so we don't re-scan the same events forever.
 	if len(endpoints) == 0 {
-		d.advanceCursor(ctx, events)
+		d.advanceCursor(ctx, cur, b)
 		return
 	}
 
@@ -187,42 +240,81 @@ func (d *Dispatcher) dispatchOnce(ctx context.Context) {
 	}
 	alreadySent, err := d.alreadySent(ctx, sigs)
 	if err != nil {
-		slog.Warn("notifier: load delivery ledger failed", "err", err)
-		// Fall through — duplicate sends are preferable to silence.
-		alreadySent = map[string]bool{}
+		// Without the ledger there is no telling which of these events
+		// went out already, and every batch reads the cursor's second
+		// again, which can hold a whole burst of them. Posting them all
+		// again would flood every channel, so wait for the next tick:
+		// the cursor has not moved, so nothing is lost.
+		stageFailed(ctx, "ledger", "notifier: load delivery ledger failed; retrying next tick", err)
+		return
 	}
 
-	var (
-		wg      sync.WaitGroup
-		dispatched int
-	)
-	for _, ev := range events {
-		for _, ep := range endpoints {
-			if !ep.SeverityAllowed(ev.Severity) {
-				continue
-			}
-			if alreadySent[ev.Signature+"|"+ep.ID] {
-				continue
-			}
-			dispatched++
-			wg.Add(1)
-			go func(ep Endpoint, ev Event) {
-				defer wg.Done()
-				d.deliverWithRetry(ctx, ep, ev)
-			}(ep, ev)
-		}
-	}
-	wg.Wait()
-
+	dispatched := d.deliverAll(ctx, events, endpoints, alreadySent)
 	if dispatched > 0 {
 		slog.Info("notifier: tick complete", "events", len(events), "dispatched", dispatched)
 	}
-	d.advanceCursor(ctx, events)
+	d.advanceCursor(ctx, cur, b)
+}
+
+// stageFailed counts and logs a ClickHouse error that ended the tick at
+// stage. An error that comes of the tick being cancelled (shutdown, a
+// lost lease) says nothing about ClickHouse, so it is not counted.
+func stageFailed(ctx context.Context, stage, msg string, err error) {
+	if ctx.Err() != nil {
+		slog.Debug(msg, "err", err, "stage", stage)
+		return
+	}
+	obs.WebhookDispatcherErrorsTotal.WithLabelValues(stage).Inc()
+	slog.Warn(msg, "err", err)
+}
+
+// deliverAll posts each event to each endpoint that takes its severity
+// and has no 'sent' row for it in sent, running at most maxInFlight
+// (defaultMaxInFlight) deliveries at once, oldest event first. It
+// returns how many it started. Once ctx is cancelled it starts no more,
+// and it returns when those running have finished.
+func (d *Dispatcher) deliverAll(ctx context.Context, events []Event, endpoints []Endpoint, sent map[string]bool) int {
+	limit := d.maxInFlight
+	if limit <= 0 {
+		limit = defaultMaxInFlight
+	}
+	slots := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	started := 0
+	defer wg.Wait()
+	for _, ev := range events {
+		for _, ep := range endpoints {
+			if !ep.SeverityAllowed(ev.Severity) || sent[ev.Signature+"|"+ep.ID] {
+				continue
+			}
+			// Check first: with a slot free and ctx done, select would
+			// pick either.
+			if ctx.Err() != nil {
+				return started
+			}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return started
+			}
+			started++
+			wg.Add(1)
+			go func() {
+				defer func() {
+					<-slots
+					wg.Done()
+				}()
+				d.deliverWithRetry(ctx, ep, ev)
+			}()
+		}
+	}
+	return started
 }
 
 // deliverWithRetry sends one event to one endpoint with exponential
-// backoff. Each attempt writes a webhook_deliveries row. On permanent
-// failure (maxAttempts exhausted) an audit_events row is also written.
+// backoff. Each attempt writes a webhook_deliveries row, except one cut
+// short by the tick being cancelled. On permanent failure (maxAttempts
+// exhausted) an audit_events row is also written.
 func (d *Dispatcher) deliverWithRetry(ctx context.Context, ep Endpoint, ev Event) {
 	body, contentType, err := FormatBody(ep, ev)
 	if err != nil {
@@ -246,6 +338,13 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, ep Endpoint, ev Event
 		if postErr == nil && status >= 200 && status < 300 {
 			d.recordDelivery(ctx, ep, ev, uint8(attempt), statusSent, status, "", dur)
 			obs.WebhookDispatchTotal.WithLabelValues(ep.Kind, "ok").Inc()
+			return
+		}
+		// The tick was cancelled (shutdown, a lost lease) during the post.
+		// That is no verdict on the endpoint, so it is not recorded or
+		// counted as a failed attempt; the event stays unsent, and the
+		// next leader posts it.
+		if ctx.Err() != nil {
 			return
 		}
 
@@ -360,47 +459,79 @@ VALUES ('singleton', ?, ?, ?)`
 	return d.conn.Exec(ctx, ins, c.LastTS, c.LastEvent, d.nowFn())
 }
 
-// advanceCursor moves the high-water mark forward by the rescue window
-// behind the most-recent event. Keeping the cursor slightly behind
-// gives slow alert_events rows time to land before we move past them
-// — at-least-once delivery is fine because webhook_deliveries dedupes.
-func (d *Dispatcher) advanceCursor(ctx context.Context, events []Event) {
-	if len(events) == 0 {
+// advanceCursor moves the cursor to the newest second the batch read.
+// The next batch reads that second again (see fetchBatch), so rows of
+// it that land late are still sent; webhook_deliveries dedupes the
+// rest. A batch that found nothing past the cursor's own second leaves
+// the cursor alone, and so does a tick cut short by shutdown or a lost
+// lease: its unsent events must be read again.
+func (d *Dispatcher) advanceCursor(ctx context.Context, from cursor, b batch) {
+	if ctx.Err() != nil || !b.through.After(from.LastTS) {
 		return
 	}
-	var maxTS time.Time
-	var maxSig string
-	for _, ev := range events {
-		if ev.Timestamp.After(maxTS) {
-			maxTS = ev.Timestamp
-			maxSig = ev.Signature
-		}
+	next := cursor{LastTS: b.through}
+	if n := len(b.events); n > 0 {
+		next.LastEvent = b.events[n-1].Signature
 	}
-	// Move to maxTS - 1ms so any concurrent insert at exactly maxTS
-	// is still picked up next tick. webhook_deliveries dedupes.
-	newCursor := cursor{
-		LastTS:    maxTS.Add(-time.Millisecond),
-		LastEvent: maxSig,
-	}
-	if err := d.saveCursor(ctx, newCursor); err != nil {
-		slog.Warn("notifier: save cursor failed", "err", err)
+	if err := d.saveCursor(ctx, next); err != nil {
+		stageFailed(ctx, "cursor_save", "notifier: save cursor failed", err)
 	}
 }
 
-// fetchEvents returns opened/closed alert_events strictly newer than
-// since. The cursor includes a 1ms rewind on advance so this `>=`
-// behaviour catches concurrent inserts at the boundary, with
-// webhook_deliveries providing the idempotency guard.
-func (d *Dispatcher) fetchEvents(ctx context.Context, since time.Time, limit int) ([]Event, error) {
+// batch is one tick's work: every opened/closed event from the start of
+// the cursor's second to the end of the second through, oldest first.
+type batch struct {
+	events  []Event
+	through time.Time
+}
+
+// fetchBatch reads the events from the start of the cursor's second up
+// to the second of the limit-th event after that second (or of the
+// newest, when there are fewer), all of that second included.
+//
+// A batch ends on a whole second because events cannot be told apart
+// any closer than that: the engine stamps every row of one evaluation
+// with the same ts, and clickhouse-go binds a time.Time argument to
+// the second, so the cursor is stored to the second too. A batch that
+// ended partway through a second would have to start that second
+// again, and a second holding more than limit events would then return
+// the same events on every tick while all newer ones waited behind it.
+//
+// The cursor's own second is read again on purpose. The engine inserts
+// asynchronously, so some of its rows may not have landed when the last
+// batch was read.
+func (d *Dispatcher) fetchBatch(ctx context.Context, cur time.Time, limit int) (batch, error) {
+	from := cur.UTC().Truncate(time.Second)
+	after := from.Add(time.Second)
+
+	// The last of the next limit events after the cursor's second. An
+	// empty set gives 1970, which leaves through at from.
+	const lastQ = `
+SELECT max(ts)
+FROM (
+    SELECT ts
+    FROM alert_events
+    WHERE ts >= ? AND state IN ('opened', 'closed')
+    ORDER BY ts ASC
+    LIMIT ?
+)`
+	var last time.Time
+	if err := d.conn.QueryRow(ctx, lastQ, after, uint64(limit)).Scan(&last); err != nil {
+		return batch{}, err
+	}
+	through := from
+	if !last.Before(after) {
+		through = last.UTC().Truncate(time.Second)
+	}
+
 	const q = `
 SELECT ts, rule_id, severity, state, scope, group_key, title, body, runbook, labels
 FROM alert_events
-WHERE ts > ? AND state IN ('opened', 'closed')
-ORDER BY ts ASC
-LIMIT ?`
-	rows, err := d.conn.Query(ctx, q, since, uint64(limit))
+WHERE ts >= ? AND ts < ? AND state IN ('opened', 'closed')
+ORDER BY ts ASC`
+	rows, err := d.conn.Query(ctx, q, from, through.Add(time.Second))
 	if err != nil {
-		return nil, err
+		return batch{}, err
 	}
 	defer rows.Close()
 	out := make([]Event, 0, 16)
@@ -410,12 +541,15 @@ LIMIT ?`
 			&ev.Timestamp, &ev.RuleID, &ev.Severity, &ev.State,
 			&ev.Scope, &ev.GroupKey, &ev.Title, &ev.Body, &ev.Runbook, &ev.Labels,
 		); err != nil {
-			return nil, err
+			return batch{}, err
 		}
 		ev.Signature = SignatureFor(ev.Timestamp, ev.RuleID, ev.Scope, ev.GroupKey, ev.State)
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return batch{}, err
+	}
+	return batch{events: out, through: through}, nil
 }
 
 // fetchEndpoints returns the enabled webhook_endpoints rows with
@@ -470,29 +604,46 @@ WHERE enabled = 1`
 	return out, rows.Err()
 }
 
+// alreadySent returns the (signature, endpoint) pairs webhook_deliveries
+// holds a 'sent' row for, keyed signature+"|"+endpoint ID. It asks for
+// at most ledgerChunk signatures per query (see defaultLedgerChunk): a
+// batch that reads a busy second can hold thousands.
 func (d *Dispatcher) alreadySent(ctx context.Context, signatures []string) (map[string]bool, error) {
-	if len(signatures) == 0 {
-		return map[string]bool{}, nil
+	chunk := d.ledgerChunk
+	if chunk <= 0 {
+		chunk = defaultLedgerChunk
 	}
+	out := make(map[string]bool, len(signatures))
+	for len(signatures) > 0 {
+		n := min(chunk, len(signatures))
+		if err := d.readSent(ctx, signatures[:n], out); err != nil {
+			return nil, err
+		}
+		signatures = signatures[n:]
+	}
+	return out, nil
+}
+
+// readSent adds to into the 'sent' pairs of one chunk of signatures.
+func (d *Dispatcher) readSent(ctx context.Context, signatures []string, into map[string]bool) error {
 	const q = `
 SELECT signature, endpoint_id
 FROM webhook_deliveries
 WHERE signature IN (?) AND status = 'sent'`
 	rows, err := d.conn.Query(ctx, q, signatures)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	out := make(map[string]bool, len(signatures))
 	for rows.Next() {
 		var sig string
 		var endpointID uuid.UUID
 		if err := rows.Scan(&sig, &endpointID); err != nil {
-			return nil, err
+			return err
 		}
-		out[sig+"|"+endpointID.String()] = true
+		into[sig+"|"+endpointID.String()] = true
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 func (d *Dispatcher) recordDelivery(
@@ -513,13 +664,38 @@ func (d *Dispatcher) recordDelivery(
 INSERT INTO webhook_deliveries
    (ts, signature, endpoint_id, attempt, status, http_status, error, duration_ms, event_ts, rule_id, severity)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if err := d.conn.Exec(ctx, ins,
-		d.nowFn(), ev.Signature, endpointUUID, attempt, status,
-		uint16(httpStatus), truncate(errStr, 4096), durMS,
-		ev.Timestamp, ev.RuleID, ev.Severity,
-	); err != nil {
-		slog.Warn("notifier: record delivery failed", "err", err, "endpoint", ep.Name)
+	err := d.write(ctx, func(wctx context.Context) error {
+		return d.conn.Exec(wctx, ins,
+			d.nowFn(), ev.Signature, endpointUUID, attempt, status,
+			uint16(httpStatus), truncate(errStr, 4096), durMS,
+			ev.Timestamp, ev.RuleID, ev.Severity,
+		)
+	})
+	if err != nil {
+		// A 'sent' row lost here is an event a later tick that reads it
+		// again posts a second time.
+		obs.WebhookDispatcherErrorsTotal.WithLabelValues("ledger_write").Inc()
+		slog.Warn("notifier: record delivery failed", "err", err, "endpoint", ep.Name, "status", status)
 	}
+}
+
+// write runs one ledger or audit insert once a writer slot is free (see
+// defaultLedgerWriters). It runs on a context of its own, bounded by
+// ledgerWriteTimeout, rather than on ctx: what it records has already
+// happened, and a post that went out must be recorded even when the
+// tick is cancelled just after it, or the next leader posts it again.
+func (d *Dispatcher) write(ctx context.Context, insert func(context.Context) error) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ledgerWriteTimeout)
+	defer cancel()
+	if d.writers != nil {
+		select {
+		case d.writers <- struct{}{}:
+			defer func() { <-d.writers }()
+		case <-wctx.Done():
+			return wctx.Err()
+		}
+	}
+	return insert(wctx)
 }
 
 // recordAuditFailure writes an audit_events row when a webhook
@@ -530,21 +706,23 @@ func (d *Dispatcher) recordAuditFailure(ctx context.Context, ep Endpoint, ev Eve
 	if d.audit == nil {
 		return
 	}
-	_ = d.audit.Record(ctx, audit.Event{
-		Actor:    "notifier",
-		Action:   audit.ActionUpdate,
-		Resource: audit.ResourceWebhook,
-		Target:   ep.ID,
-		After: map[string]any{
-			"webhook_name": ep.Name,
-			"webhook_kind": ep.Kind,
-			"event_rule":   ev.RuleID,
-			"event_scope":  ev.Scope,
-			"event_state":  ev.State,
-			"event_severity": ev.Severity,
-			"signature":    ev.Signature,
-			"error":        cause.Error(),
-		},
+	_ = d.write(ctx, func(wctx context.Context) error {
+		return d.audit.Record(wctx, audit.Event{
+			Actor:    "notifier",
+			Action:   audit.ActionUpdate,
+			Resource: audit.ResourceWebhook,
+			Target:   ep.ID,
+			After: map[string]any{
+				"webhook_name":   ep.Name,
+				"webhook_kind":   ep.Kind,
+				"event_rule":     ev.RuleID,
+				"event_scope":    ev.Scope,
+				"event_state":    ev.State,
+				"event_severity": ev.Severity,
+				"signature":      ev.Signature,
+				"error":          cause.Error(),
+			},
+		})
 	})
 }
 
