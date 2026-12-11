@@ -59,8 +59,12 @@ export function useReverseDNS(ip: string): DNSLookupResult | undefined {
     enabled: !!ip && !isPriv,
     // PTR records don't change within a session; never poll. The
     // server caches successes for 1h, so match that client-side.
-    staleTime: 60 * 60_000,
-    refetchInterval: false,
+    // A result carrying `err` (e.g. a resolver timeout) is not an
+    // answer, though: keep it stale and retry every 30s rather than
+    // caching the failure for an hour. NXDOMAIN / empty hostname
+    // without `err` is a real answer and stays final.
+    staleTime: (q) => (q.state.data?.err ? 0 : 60 * 60_000),
+    refetchInterval: (q) => (q.state.data?.err ? 30_000 : false),
     refetchOnWindowFocus: false,
     retry: false,
   })

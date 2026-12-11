@@ -33,10 +33,13 @@ export function AlertDetail({
   // Fetch detail when the modal is open and we have an id. Disabled
   // when closed so query state doesn't accumulate, and gated on id so
   // an empty fetch doesn't fire during the close-then-reopen flicker.
+  // Polls while open so state changes (ack/close, new events) show up
+  // without reopening; `enabled` also stops the interval when closed.
   const detail = useQuery({
     queryKey: ['alerts', 'detail', id],
     queryFn: () => api.alertDetail(id),
     enabled: open && id !== '',
+    refetchInterval: 5000,
     refetchOnWindowFocus: false,
   })
 

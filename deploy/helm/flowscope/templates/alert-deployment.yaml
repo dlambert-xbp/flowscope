@@ -53,7 +53,7 @@ spec:
               value: "{{ .Values.alert.leaderLease.renewIntervalSeconds }}s"
             {{- range $k, $v := .Values.alert.env }}
             - name: {{ $k }}
-              value: {{ $v | quote }}
+              value: {{ include "flowscope.envValue" $v }}
             {{- end }}
           # No HTTP liveness — alert serves only /metrics. Use a TCP
           # probe so kubelet restarts on a wedged process rather than

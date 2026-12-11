@@ -211,17 +211,21 @@ func (j *scanJob) snapshot() map[string]any {
 		}
 	}
 	out := map[string]any{
-		"id":          j.ID,
-		"profile_id":  j.ProfileID,
-		"range":       j.Range,
-		"state":       j.State,
-		"total":       j.Total,
-		"probed":      j.Probed,
-		"matched":     matched,
-		"rejected":    rejected,
-		"silent":      silent,
-		"started_at":  j.StartedAt,
-		"results":     append([]snmpx.ScanResult(nil), j.Results...),
+		"id":         j.ID,
+		"profile_id": j.ProfileID,
+		"range":      j.Range,
+		"state":      j.State,
+		"total":      j.Total,
+		"probed":     j.Probed,
+		"matched":    matched,
+		"rejected":   rejected,
+		"silent":     silent,
+		"started_at": j.StartedAt,
+		// A copy taken under the lock, built on a non-nil slice: before
+		// the first probe finishes there are no results, and a nil slice
+		// would encode as null, which the Bulk discovery panel can't
+		// filter while it polls.
+		"results": append(make([]snmpx.ScanResult, 0, len(j.Results)), j.Results...),
 	}
 	if !j.FinishedAt.IsZero() {
 		out["finished_at"] = j.FinishedAt

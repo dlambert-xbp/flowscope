@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useState, type ReactNode } from 'react'
-import { api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
+import { HttpError, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
 import type {
   BGPPeerRow,
   Device,
@@ -16,6 +16,7 @@ import { FlowsTopN, FlowsInvestigate } from './Flows'
 import { NeighborsTable, TopologyGraph } from './TopologyGraph'
 import type { Filter } from '../filters'
 import {
+  freshnessRefMs,
   rangeLabel,
   rangeSeconds,
   toApi,
@@ -211,6 +212,8 @@ export function Devices({
         selected={selected}
         onSelect={setSelected}
         loading={list.isLoading}
+        error={list.error}
+        healthError={health.error}
         range={range}
         onResizeStart={rail.onMouseDown}
       />
@@ -258,15 +261,21 @@ function sourceKindFor(s: string): SourceKind | null {
 // SNMP is active when last_walked is non-epoch AND inside the
 // freshness window. Each flow source is active when at least one
 // ExporterHealthRow for that exporter+source has last_seen inside the
-// freshness window.
-function activeSourcesFor(d: Device, health: ExporterHealthRow[]): Set<SourceKind> {
+// freshness window. last_walked is the latest poll whatever the page
+// range, so it is measured from now; flow rows are windowed, so they
+// are measured from refMs (the range end when pinned).
+function activeSourcesFor(
+  d: Device,
+  health: ExporterHealthRow[],
+  refMs: number,
+): Set<SourceKind> {
   const out = new Set<SourceKind>()
   if (!isEpoch(d.last_walked) && secondsSince(d.last_walked) < FRESH_SECONDS) {
     out.add('snmp')
   }
   for (const r of health) {
     if (r.exporter !== d.exporter) continue
-    if (secondsSince(r.last_seen) >= FRESH_SECONDS) continue
+    if (secondsSince(r.last_seen, refMs) >= FRESH_SECONDS) continue
     const k = sourceKindFor(r.source)
     if (k) out.add(k)
   }
@@ -319,6 +328,8 @@ function Directory({
   selected,
   onSelect,
   loading,
+  error,
+  healthError,
   range,
   onResizeStart,
 }: {
@@ -327,9 +338,12 @@ function Directory({
   selected: string | null
   onSelect: (e: string) => void
   loading: boolean
+  error: Error | null
+  healthError: Error | null
   range: TimeRange
   onResizeStart: (e: React.MouseEvent) => void
 }) {
+  const refMs = freshnessRefMs(range)
   const [filter, setFilter] = useState('')
   // Free-text filter matches the exporter IP, the SNMP sys_name, and
   // the sys_location (case-insensitive) so an operator can find a
@@ -431,9 +445,24 @@ function Directory({
       <div className="overflow-auto">
         <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
           <span>exporters</span>
-          <span>{loading ? '…' : `${filtered.length}/${devices.length}`}</span>
+          <span>
+            {loading ? '…' : error && devices.length === 0 ? '—' : `${filtered.length}/${devices.length}`}
+          </span>
         </div>
-        {filtered.length === 0 && !loading && (
+        {/* A failed list fetch must never read as "no exporters". Rows
+            from the last good fetch (if any) stay below for navigation. */}
+        {error && (
+          <div className="px-3 py-2 text-[12px] font-mono text-crit break-words">
+            error · {error.message}
+            {devices.length > 0 && <span className="text-faint"> · showing last loaded list</span>}
+          </div>
+        )}
+        {healthError && (
+          <div className="px-3 py-2 text-[11px] font-mono text-crit break-words">
+            source badges unavailable · {healthError.message}
+          </div>
+        )}
+        {filtered.length === 0 && !loading && (devices.length > 0 || !error) && (
           <div data-testid="devices-empty" className="px-3 py-6 text-[12px] font-mono text-dim">
             {devices.length === 0
               ? 'no exporters seen in window'
@@ -457,6 +486,7 @@ function Directory({
               onSelect={onSelect}
               seconds={rangeSeconds(range)}
               health={health}
+              refMs={refMs}
             />
           )
         })}
@@ -487,6 +517,7 @@ function DirectoryGroup({
   onSelect,
   seconds,
   health,
+  refMs,
 }: {
   group: DeviceGroup
   collapsed: boolean
@@ -495,6 +526,7 @@ function DirectoryGroup({
   onSelect: (exporter: string) => void
   seconds: number
   health: ExporterHealthRow[]
+  refMs: number
 }) {
   return (
     <div data-testid={`devices-group-${group.slug}`}>
@@ -532,6 +564,7 @@ function DirectoryGroup({
             onSelect={() => onSelect(d.exporter)}
             seconds={seconds}
             health={health}
+            refMs={refMs}
           />
         ))}
     </div>
@@ -544,12 +577,14 @@ function DirectoryRow({
   onSelect,
   seconds,
   health,
+  refMs,
 }: {
   d: Device
   active: boolean
   onSelect: () => void
   seconds: number
   health: ExporterHealthRow[]
+  refMs: number
 }) {
   // sources is the set of fresh data-collection sources for this
   // device (SNMP and per-flow-source). The green dot lights up when
@@ -557,10 +592,10 @@ function DirectoryRow({
   // SNMP-only device that's actively polled looks just as "alive" as a
   // device pumping NetFlow. Badges below the hostname mirror the set
   // so the operator can tell at a glance what we're collecting.
-  const sources = activeSourcesFor(d, health)
+  const sources = activeSourcesFor(d, health, refMs)
   const anyActive = sources.size > 0
   const discovered = isEpoch(d.last_seen) && !sources.has('snmp')
-  const sinceFlow = isEpoch(d.last_seen) ? Infinity : secondsSince(d.last_seen)
+  const sinceFlow = isEpoch(d.last_seen) ? Infinity : secondsSince(d.last_seen, refMs)
   const dot = anyActive
     ? 'bg-ok'
     : discovered
@@ -624,10 +659,7 @@ function Feature({
   // exporter chip when the operator deep-links into Flows.
   const inv = useQuery({
     queryKey: ['device-inventory', exporter ?? ''],
-    queryFn: () =>
-      api
-        .deviceInventory(exporter as string)
-        .catch(() => undefined as DeviceInventory | undefined),
+    queryFn: () => api.deviceInventory(exporter as string),
     enabled: !!exporter,
     refetchInterval: useLiveInterval(30_000),
   })
@@ -704,42 +736,62 @@ function FeatureHeader({
   })
   const inv = useQuery({
     queryKey: ['device-inventory', exporter],
-    // 404 is expected before the snmp service has walked this exporter.
-    // catch and resolve to undefined so the UI shows the "no SNMP yet"
-    // banner instead of a hard error.
-    queryFn: () =>
-      api
-        .deviceInventory(exporter)
-        .catch(() => undefined as DeviceInventory | undefined),
+    // 404 is expected before the snmp service has walked this exporter;
+    // api.deviceInventory resolves it to null so the UI shows the "no SNMP
+    // yet" copy. Any other failure is an error and is shown as one.
+    queryFn: () => api.deviceInventory(exporter),
     refetchInterval: useLiveInterval(30_000),
   })
   const d = q.data
-  const i = inv.data
+  const i = inv.data ?? undefined
   // discovered = SNMP knows the device but there are no flow records
   // inside the active time window. Show it as "discovered" (neutral)
   // rather than misleading "offline" — see [[snmp-only-devices]].
   const discovered = d ? isEpoch(d.last_seen) : false
-  const since = d && !discovered ? secondsSince(d.last_seen) : Infinity
-  const status: 'online' | 'silent' | 'offline' | 'discovered' = discovered
-    ? 'discovered'
-    : since < 60
-      ? 'online'
-      : since < 300
-        ? 'silent'
-        : 'offline'
+  // last_seen is windowed: judge it against the range end when the
+  // range is pinned, so a past window doesn't read as "offline".
+  const since = d && !discovered ? secondsSince(d.last_seen, freshnessRefMs(range)) : Infinity
+  // A failed or in-flight fetch is never "offline". 404 = the api has
+  // neither flows in the window nor SNMP inventory for this address.
+  const notFound = q.error instanceof HttpError && q.error.status === 404
+  const status:
+    | 'online'
+    | 'silent'
+    | 'offline'
+    | 'discovered'
+    | 'loading'
+    | 'not found'
+    | 'fetch error' = q.error
+    ? notFound
+      ? 'not found'
+      : 'fetch error'
+    : !d
+      ? 'loading'
+      : discovered
+        ? 'discovered'
+        : since < 60
+          ? 'online'
+          : since < 300
+            ? 'silent'
+            : 'offline'
   const tone =
     status === 'online'
       ? 'text-ok'
       : status === 'silent'
         ? 'text-warn'
-        : status === 'discovered'
+        : status === 'discovered' || status === 'loading' || status === 'not found'
           ? 'text-faint'
           : 'text-crit'
   const headline = i?.sys_name || exporter
   return (
     <header className="px-6 pt-6 pb-4 border-b border-line bg-surface">
       <div className="flex items-center gap-3 text-[10.5px] uppercase tracking-[0.1em] font-semibold text-dim mb-1">
-        <span className={tone}>● {status}</span>
+        <span className={tone} title={q.error?.message}>● {status}</span>
+        {q.error && !notFound && (
+          <span className="font-mono text-[10.5px] text-crit normal-case tracking-[0.02em] truncate max-w-[60ch]">
+            {q.error.message}
+          </span>
+        )}
         <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
           last seen {d && !discovered ? fmt.time(d.last_seen).slice(11, 19) + 'Z' : '—'}
         </span>
@@ -762,7 +814,13 @@ function FeatureHeader({
         )}
       </h1>
       <p className="text-[13.5px] text-dim mt-1.5 max-w-[78ch] leading-[1.5]">
-        {i ? (
+        {inv.error ? (
+          <span className="text-crit font-mono text-[12px]">
+            SNMP inventory unavailable · {inv.error.message}
+          </span>
+        ) : inv.isLoading ? (
+          <span className="text-faint">loading SNMP inventory…</span>
+        ) : i ? (
           <>
             <span className="text-text">{shortDescr(i.sys_descr)}</span>
             {i.sys_location && (
@@ -1095,10 +1153,7 @@ function SummaryTab({
   // written before migration 000016 added the column.
   const inv = useQuery({
     queryKey: ['device-inventory', exporter],
-    queryFn: () =>
-      api
-        .deviceInventory(exporter)
-        .catch(() => undefined as DeviceInventory | undefined),
+    queryFn: () => api.deviceInventory(exporter),
     refetchInterval: useLiveInterval(30_000),
   })
   const v = inv.data?.snmp_version
@@ -1118,13 +1173,17 @@ function SummaryTab({
 function InventoryPanel({ exporter }: { exporter: string }) {
   const q = useQuery({
     queryKey: ['device-inventory', exporter],
-    queryFn: () =>
-      api
-        .deviceInventory(exporter)
-        .catch(() => undefined as DeviceInventory | undefined),
+    queryFn: () => api.deviceInventory(exporter),
     refetchInterval: useLiveInterval(30_000),
   })
   if (q.isLoading) return <p className="text-dim font-mono text-[12px]">loading…</p>
+  if (q.error) {
+    return (
+      <p className="text-crit font-mono text-[12px]">
+        SNMP inventory unavailable · {q.error.message}
+      </p>
+    )
+  }
   const i = q.data
   if (!i) {
     return (
@@ -1792,16 +1851,33 @@ function InterfacesTab({
           All interfaces
         </span>
         <span className="font-mono text-[11px] text-faint">
-          {q.isLoading ? 'loading…' : `${ifaces.length} active · ${winLabel}`}
+          {q.isLoading
+            ? 'loading…'
+            : q.error && ifaces.length === 0
+              ? winLabel
+              : `${ifaces.length} active · ${winLabel}`}
         </span>
         <span className="ml-auto font-mono text-[10px] tracking-[0.06em] text-accent">
           SOURCE · COUNTERS
         </span>
       </div>
-      {ifaces.length === 0 ? (
-        <div className="px-4 py-8 text-center text-[12px] font-mono text-dim">
-          no counter samples for this exporter · NetFlow-only sources do not produce them
+      {/* A failed fetch must never read as "no counter samples". Rows
+          from the last good fetch (if any) stay so open charts survive
+          a transient error. */}
+      {q.error && (
+        <div className="px-4 py-3 text-crit font-mono text-[12px] border-b border-line-soft">
+          error · {q.error.message}
+          {ifaces.length > 0 && <span className="text-faint"> · showing last loaded data</span>}
         </div>
+      )}
+      {q.isLoading ? (
+        <div className="px-4 py-6 text-faint font-mono text-[12px]">loading…</div>
+      ) : ifaces.length === 0 ? (
+        !q.error && (
+          <div className="px-4 py-8 text-center text-[12px] font-mono text-dim">
+            no counter samples for this exporter · NetFlow-only sources do not produce them
+          </div>
+        )
       ) : (
         <table className="w-full table-fixed">
           <colgroup>
@@ -1997,10 +2073,13 @@ function FlowsSubTabBtn({
 
 /* ----------------------------- Helpers ----------------------------- */
 
-function secondsSince(iso: string): number {
+// secondsSince measures from refMs — now by default; pass
+// freshnessRefMs(range) for flow-derived timestamps so a pinned range
+// is judged against its end, not against now.
+function secondsSince(iso: string, refMs: number = Date.now()): number {
   const t = new Date(iso).getTime()
   if (Number.isNaN(t)) return Infinity
-  return Math.max(0, (Date.now() - t) / 1000)
+  return Math.max(0, (refMs - t) / 1000)
 }
 
 // shortDescr trims sysDescr to its first line and a sane length so

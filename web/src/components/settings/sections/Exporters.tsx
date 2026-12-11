@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { api, type ExporterAllowlistEntry } from '../../../api'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import { Banner, Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
 
 // Exporters: opt-in allowlist. Empty (zero rows) = ingest accepts
 // every source. Adding any row flips the service to deny-by-default
@@ -17,8 +17,13 @@ export function Exporters() {
   })
   const [editing, setEditing] = useState<ExporterAllowlistEntry | 'new' | null>(null)
 
-  const isFirst = (list.data?.count ?? 0) === 0
-  const acceptAll = isFirst
+  // The ingest mode is only known once the list has loaded. While it
+  // loads, or after a failed fetch, claim neither mode: "Permissive
+  // mode" on a 403 would be a false alarm, "deny-by-default" a false
+  // reassurance.
+  const rows = list.error ? undefined : list.data?.rows
+  const acceptAll = rows !== undefined && rows.length === 0
+  const denyByDefault = rows !== undefined && rows.length > 0
 
   return (
     <div>
@@ -28,7 +33,9 @@ export function Exporters() {
         subtitle={
           acceptAll
             ? 'No allowlist configured. The ingest service accepts flows from every source. Adding the first entry switches to deny-by-default.'
-            : 'Only sources on this list are ingested. Disable a row to mute a device during maintenance without losing its label.'
+            : denyByDefault
+              ? 'Only sources on this list are ingested. Disable a row to mute a device during maintenance without losing its label.'
+              : 'Controls which sources the ingest service accepts. Empty list = accept all; any entry switches to deny-by-default.'
         }
         actions={
           <Btn tone="accent" size="md" onClick={() => setEditing('new')}>
@@ -50,7 +57,7 @@ export function Exporters() {
           </Banner>
         </div>
       )}
-      {!acceptAll && (
+      {denyByDefault && (
         <div className="px-6 pt-4">
           <Banner tone="accent">
             <strong className="text-accent">Deny-by-default active.</strong> Only
@@ -63,7 +70,10 @@ export function Exporters() {
         </div>
       )}
 
-      <Section eyebrow={`Allowlist · ${list.data?.count ?? 0}`} hint="enabled rows are ingested · disabled rows are dropped at the listener">
+      <Section
+        eyebrow={`Allowlist · ${rows ? (list.data?.count ?? rows.length) : '—'}`}
+        hint="enabled rows are ingested · disabled rows are dropped at the listener"
+      >
         {editing && (
           <AllowlistForm
             initial={editing === 'new' ? null : editing}
@@ -71,10 +81,11 @@ export function Exporters() {
           />
         )}
         {list.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
-        {list.data && list.data.rows.length === 0 && !editing && (
+        {list.error && <LoadError what="exporter allowlist" error={list.error} need="read" />}
+        {rows && rows.length === 0 && !editing && (
           <Empty>no entries · click "add exporter" to start</Empty>
         )}
-        {list.data && list.data.rows.length > 0 && (
+        {rows && rows.length > 0 && (
           <div className="border border-line">
             <table className="w-full">
               <thead>
@@ -88,7 +99,7 @@ export function Exporters() {
                 </tr>
               </thead>
               <tbody>
-                {list.data.rows.map((e) => (
+                {rows.map((e) => (
                   <Row key={e.exporter} e={e} onEdit={() => setEditing(e)} />
                 ))}
               </tbody>
@@ -116,39 +127,45 @@ function Row({ e, onEdit }: { e: ExporterAllowlistEntry; onEdit: () => void }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['allowlist'] }),
   })
   return (
-    <tr className="border-b border-line/60 hover:bg-surface">
-      <td className="px-3 py-1.5 text-[12.5px] font-mono text-text">{e.exporter}</td>
-      <td className="px-3 py-1.5 text-[12.5px] text-text">{e.label || <span className="text-faint">—</span>}</td>
-      <td className="px-3 py-1.5">
-        {e.enabled ? <Tag tone="ok">enabled</Tag> : <Tag tone="warn">disabled</Tag>}
-      </td>
-      <td className="px-3 py-1.5 text-[12px] text-faint truncate max-w-[40ch]" title={e.notes || undefined}>
-        {e.notes || '—'}
-      </td>
-      <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-        {e.updated_at ? e.updated_at.slice(0, 19).replace('T', ' ') : '—'}
-        {e.updated_by ? ` · ${e.updated_by}` : ''}
-      </td>
-      <td className="px-3 py-1.5">
-        <div className="flex justify-end gap-2">
-          <Btn onClick={onEdit}>edit</Btn>
-          <Btn
-            tone="crit"
-            onClick={async () => {
-              const ok = await confirm({
-                title: `Remove ${e.exporter}?`,
-                body: 'Future flows from this source will be dropped (or accepted, if this leaves the allowlist empty).',
-                confirmLabel: 'Remove',
-                tone: 'crit',
-              })
-              if (ok) del.mutate()
-            }}
-          >
-            remove
-          </Btn>
-        </div>
-      </td>
-    </tr>
+    <Fragment>
+      <tr className="border-b border-line/60 hover:bg-surface">
+        <td className="px-3 py-1.5 text-[12.5px] font-mono text-text">{e.exporter}</td>
+        <td className="px-3 py-1.5 text-[12.5px] text-text">{e.label || <span className="text-faint">—</span>}</td>
+        <td className="px-3 py-1.5">
+          {e.enabled ? <Tag tone="ok">enabled</Tag> : <Tag tone="warn">disabled</Tag>}
+        </td>
+        <td className="px-3 py-1.5 text-[12px] text-faint truncate max-w-[40ch]" title={e.notes || undefined}>
+          {e.notes || '—'}
+        </td>
+        <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
+          {e.updated_at ? e.updated_at.slice(0, 19).replace('T', ' ') : '—'}
+          {e.updated_by ? ` · ${e.updated_by}` : ''}
+        </td>
+        <td className="px-3 py-1.5">
+          <div className="flex justify-end gap-2">
+            <Btn onClick={onEdit}>edit</Btn>
+            <Btn
+              tone="crit"
+              disabled={del.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: `Remove ${e.exporter}?`,
+                  body: 'Future flows from this source will be dropped (or accepted, if this leaves the allowlist empty).',
+                  confirmLabel: 'Remove',
+                  tone: 'crit',
+                })
+                if (ok) del.mutate()
+              }}
+            >
+              {del.isPending ? 'removing…' : 'remove'}
+            </Btn>
+          </div>
+        </td>
+      </tr>
+      {del.error && (
+        <RowError colSpan={6} error={del.error} need="write" onDismiss={() => del.reset()} />
+      )}
+    </Fragment>
   )
 }
 

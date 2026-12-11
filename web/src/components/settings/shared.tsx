@@ -1,4 +1,87 @@
 import type { ReactNode } from 'react'
+import { HttpError } from '../../api'
+
+// errorText turns a failed settings request into operator copy. 403
+// and 401 get an explanation (which token tier is missing) instead of
+// a bare status line; everything else shows the request's message.
+// `need` names the scope the endpoint requires, when known.
+export function errorText(err: unknown, need?: 'read' | 'write' | 'admin'): string {
+  if (err instanceof HttpError) {
+    if (err.status === 403) {
+      return need
+        ? `403 · this needs an API token with ${need} scope — save one under Auth & tokens → Session token`
+        : '403 · this needs a higher-privileged API token — save one under Auth & tokens → Session token'
+    }
+    if (err.status === 401) {
+      return '401 · no valid API token — save one under Auth & tokens → Session token'
+    }
+  }
+  return err instanceof Error ? err.message : String(err)
+}
+
+// LoadError replaces a section's body when the query behind it failed,
+// so "no rows" always means no rows, never "the request failed".
+export function LoadError({
+  what,
+  error,
+  need,
+}: {
+  what: string
+  error: unknown
+  need?: 'read' | 'write' | 'admin'
+}) {
+  return (
+    <div className="text-crit font-mono text-[12px] leading-[1.5]">
+      {what} failed to load · {errorText(error, need)}
+    </div>
+  )
+}
+
+// SaveErrorBanner is the crit callout placed next to a form's save
+// button when the save was rejected. The form keeps the operator's
+// edits (they stay dirty), so the banner says so.
+export function SaveErrorBanner({
+  error,
+  need,
+}: {
+  error: unknown
+  need?: 'read' | 'write' | 'admin'
+}) {
+  return (
+    <Banner tone="crit">
+      <strong className="text-crit">Save failed.</strong>{' '}
+      <span className="font-mono text-[12px]">{errorText(error, need)}</span>
+      <span className="block mt-1">Your changes are kept and still unsaved.</span>
+    </Banner>
+  )
+}
+
+// RowError is the inline failure line for a per-row action (delete,
+// revoke): a full-width sub-row directly under the row it belongs to.
+export function RowError({
+  colSpan,
+  error,
+  need,
+  onDismiss,
+}: {
+  colSpan: number
+  error: unknown
+  need?: 'read' | 'write' | 'admin'
+  onDismiss?: () => void
+}) {
+  return (
+    <tr>
+      <td colSpan={colSpan} className="px-3 py-1.5 text-crit font-mono text-[12px]">
+        {errorText(error, need)}
+        {onDismiss && (
+          <button onClick={onDismiss} className="ml-3 text-faint hover:text-text">
+            dismiss
+          </button>
+        )}
+      </td>
+    </tr>
+  )
+}
 
 // Field is the standard form-row primitive used across every Settings
 // section: small uppercase mono label + child input. Keeps the visual

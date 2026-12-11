@@ -191,46 +191,59 @@ type StorageHealth struct {
 
 // QueryStorageHealth returns first-class write/lag indicators read
 // from ClickHouse system tables and the flows table directly.
-// Cheap — bounded scans on small system tables and an aggregate
-// over the trailing minute on flows.
+// Cheap — part metadata from system tables and an aggregate over the
+// trailing minute on flows, so its cost tracks one minute of ingest
+// however much history is retained.
 func QueryStorageHealth(ctx context.Context, conn driver.Conn) (StorageHealth, error) {
 	var h StorageHealth
-	// Lag / rate / newest come from a trailing 24h bound so the planner
-	// reads at most one day of partitions. The oldest timestamp is
-	// pulled separately from system.parts metadata — that's the true
-	// retention floor, and reading min(observed) over the bounded
-	// window would just return "24h ago" no matter how much history is
-	// actually retained.
-	row := conn.QueryRow(ctx, `
-SELECT
-    coalesce(toFloat64(toUnixTimestamp(now()) - toUnixTimestamp(max(observed))), 0) AS lag_seconds,
-    coalesce(countIf(observed >= now() - INTERVAL 60 SECOND) / 60.0, 0) AS rate_recent,
-    coalesce(countIf(observed >= now() - INTERVAL 60 SECOND), 0) AS rows_60s,
-    coalesce(max(observed), toDateTime(0)) AS newest
+	// The trailing minute gives the rate and, whenever it holds a row,
+	// the newest timestamp as well: a row newer than every row in the
+	// window would itself fall inside it. Reading only that minute is
+	// what keeps this endpoint cheap, since the sort key starts with
+	// toStartOfMinute(observed). The previous trailing-24h aggregate
+	// read ~100M rows (~800 MiB) per call at ~1.4k flows/s.
+	var serverNow, newestRecent time.Time
+	if err := conn.QueryRow(ctx, `
+SELECT now64(3) AS server_now, count() AS rows_60s, max(observed) AS newest
 FROM flows
-WHERE observed >= now() - INTERVAL 24 HOUR`)
-	if err := row.Scan(
-		&h.InsertLagSeconds,
-		&h.RowsPerSecRecent,
+WHERE observed >= now() - INTERVAL 60 SECOND`).Scan(
+		&serverNow,
 		&h.RowsLast60s,
-		&h.NewestObserved,
+		&newestRecent,
 	); err != nil {
 		return h, fmt.Errorf("store: query storage health flows: %w", err)
 	}
-	// Retention floor — cheap, metadata-only read from system.parts.
-	// Active parts only so detached / merged-away parts don't skew the
-	// answer. min_time is populated by ClickHouse when the partition
-	// expression is a date / datetime function (PARTITION BY toYYYYMMDD
-	// in our case) — same source the Overview panel uses for "oldest".
-	if err := conn.QueryRow(ctx, `
-SELECT coalesce(min(min_time), toDateTime(0))
+	h.RowsPerSecRecent = float64(h.RowsLast60s) / 60
+	// Part metadata: the retention floor, and the newest timestamp when
+	// nothing arrived in the last minute. Every active part records the
+	// min/max of the partition column (PARTITION BY toYYYYMMDD(observed)),
+	// so both are exact to the second, cost nothing to read, and cover
+	// all retained history: a feed that stopped three days ago reads as
+	// three days of lag, not as an empty table. Active parts only, so
+	// detached / merged-away parts don't skew the answer.
+	var partsNewest time.Time
+	partsErr := conn.QueryRow(ctx, `
+SELECT coalesce(min(min_time), toDateTime(0)), coalesce(max(max_time), toDateTime(0))
 FROM system.parts
 WHERE database = currentDatabase()
   AND table = 'flows'
-  AND active = 1`).Scan(&h.OldestObserved); err != nil {
-		// Non-fatal — the panel falls back to "—" when oldest is zero.
+  AND active = 1`).Scan(&h.OldestObserved, &partsNewest)
+	switch {
+	case h.RowsLast60s > 0:
+		h.NewestObserved = newestRecent
+	case partsErr != nil:
+		return h, fmt.Errorf("store: query storage health parts: %w", partsErr)
+	default:
+		// The epoch when the table is empty, which the panel reads as
+		// "no flows" rather than as a lag.
+		h.NewestObserved = partsNewest
+	}
+	if partsErr != nil {
+		// Only the retention floor is missing: the panel shows "—"
+		// for oldest when it is zero.
 		h.OldestObserved = time.Time{}
 	}
+	h.InsertLagSeconds = serverNow.Sub(h.NewestObserved).Seconds()
 	// Per-table row count estimates. system.tables.total_rows is an
 	// estimate (replicated/sharded clusters report partial values),
 	// fine for the Storage panel.

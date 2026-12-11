@@ -7,8 +7,8 @@
 #       `git archive` of the release). "web" builds the SPA image.
 #   flowscope-rollout.sh deploy   TAG SERVICE...
 #       Point each service's compose image at the TAG build and recreate
-#       only those containers. The image they ran before is kept as
-#       <repo>:rollback. If a container doesn't come up cleanly, the
+#       only those containers. The image each container ran before is
+#       kept as <repo>:rollback. If a container doesn't come up cleanly, the
 #       services the rollout changed are reverted automatically.
 #   flowscope-rollout.sh rollback SERVICE...
 #       Put the <repo>:rollback images back, recreate the services and
@@ -32,6 +32,8 @@
 # If a release adds schema migrations, deploy "init" first: it runs the
 # one-shot migration container and must exit 0 before the services that
 # depend on the new schema are rolled out.
+#
+# Tests (stub docker, no daemon needed): bash flowscope-rollout_test.sh
 set -euo pipefail
 
 DOCKER=${DOCKER:-docker}
@@ -73,6 +75,31 @@ split_ref() {
 
 image_id() { $DOCKER image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
 
+# running_image SERVICE prints the ID of the image the service's
+# container runs (or last ran, for an exited one-shot such as init), or
+# nothing when the service has no container.
+running_image() {
+	local cid
+	cid=$(dc ps -aq "$1" | head -1)
+	if [ -n "$cid" ]; then
+		$DOCKER inspect -f '{{.Image}}' "$cid"
+	fi
+}
+
+# baseline SERVICE prints "CONTAINER_ID RESTART_COUNT" for the service's
+# container ("- 0" when it has none). Taken before `compose up`, it lets
+# verify tell a container the rollout left alone, whose earlier restarts
+# are history, from one that restarted during the rollout.
+baseline() {
+	local cid
+	cid=$(dc ps -aq "$1" | head -1)
+	if [ -n "$cid" ]; then
+		echo "$cid $($DOCKER inspect -f '{{.RestartCount}}' "$cid")"
+	else
+		echo "- 0"
+	fi
+}
+
 build() {
 	[ $# -ge 3 ] || die "usage: build SRC_DIR TAG SERVICE..."
 	local src=$1 tag=$2 svc
@@ -88,19 +115,24 @@ build() {
 	done
 }
 
-# verify SERVICE=IMAGE_ID... waits SETTLE seconds, then requires every
-# container to be running the expected image without having restarted
-# (or, for one-shot services such as init, to have exited 0), and every
-# CHECK_URLS entry to answer 2xx.
+# verify SERVICE|IMAGE_ID|PREV_CONTAINER|PREV_RESTARTS... waits SETTLE
+# seconds, then requires every service's container to run IMAGE_ID
+# without having restarted during the rollout (a container the rollout
+# left in place keeps the restart count it had; a new one must have
+# none) or, for a one-shot service such as init, to have exited 0; and
+# every CHECK_URLS entry to answer 2xx.
 verify() {
-	local pair svc want id running restarts health status code img u policy waited
+	local entry svc want prev_cid prev_restarts allowed id running restarts health status code img u policy waited
 	log "waiting ${SETTLE}s for the containers to settle"
 	sleep "$SETTLE"
-	for pair in "$@"; do
-		svc=${pair%%=*}
-		want=${pair#*=}
+	for entry in "$@"; do
+		IFS='|' read -r svc want prev_cid prev_restarts <<<"$entry"
 		id=$(dc ps -aq "$svc" | head -1)
 		[ -n "$id" ] || { log "$svc: no container"; return 1; }
+		allowed=0
+		if [ "$id" = "$prev_cid" ]; then
+			allowed=$prev_restarts
+		fi
 		policy=$($DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id")
 		if [ -z "$policy" ] || [ "$policy" = no ]; then
 			# A one-shot container (init running migrations) is judged
@@ -121,12 +153,12 @@ verify() {
 			log "$svc: container runs ${img:7:12}, expected ${want:7:12}"
 			return 1
 		fi
-		if [ "$running" = true ] && [ "$restarts" = 0 ] && { [ "$health" = none ] || [ "$health" = healthy ]; }; then
-			log "$svc: up on ${img:7:12} (restarts=0, health=$health)"
-		elif [ "$status" = exited ] && [ "$code" = 0 ] && [ "$restarts" = 0 ]; then
+		if [ "$running" = true ] && [ "$restarts" -le "$allowed" ] && { [ "$health" = none ] || [ "$health" = healthy ]; }; then
+			log "$svc: up on ${img:7:12} (restarts=$restarts, health=$health)"
+		elif [ "$status" = exited ] && [ "$code" = 0 ] && [ "$restarts" -le "$allowed" ]; then
 			log "$svc: completed on ${img:7:12} (one-shot, exit 0)"
 		else
-			log "$svc: unhealthy — running=$running status=$status exit=$code restarts=$restarts health=$health"
+			log "$svc: unhealthy — running=$running status=$status exit=$code restarts=$restarts (had $allowed) health=$health"
 			$DOCKER logs --tail 30 "$id" >&2 || true
 			return 1
 		fi
@@ -143,11 +175,12 @@ verify() {
 
 deploy() {
 	[ $# -ge 2 ] || die "usage: deploy TAG SERVICE..."
-	local tag=$1 svc ref new_id cur_id
+	local tag=$1 svc ref new_id cur_id base
 	shift
-	# revert: the services whose image this rollout replaced, and so the
-	# ones a failed rollout puts back.
-	local -a pairs=() refs=() revert=()
+	# revert: the services whose image this rollout replaces, and so the
+	# ones a failed rollout puts back. checks: what verify judges each
+	# service by.
+	local -a refs=() news=() curs=() checks=() revert=()
 	# Resolve and check everything before changing anything.
 	for svc in "$@"; do
 		ref=$(image_ref "$svc")
@@ -155,30 +188,41 @@ deploy() {
 		split_ref "$ref"
 		new_id=$(image_id "$REPO:$tag")
 		[ -n "$new_id" ] || die "$REPO:$tag not found — build it first"
+		# Judge "already on the tag", and pick the rollback image, by what
+		# the container actually runs: the compose tag can name an image
+		# that never ran (an interrupted rollout, a `compose build` with
+		# no `up`).
+		cur_id=$(running_image "$svc")
+		[ -n "$cur_id" ] || cur_id=$(image_id "$REPO:$TAG_OF_REF")
+		base=$(baseline "$svc")
 		refs+=("$REPO $TAG_OF_REF")
-		pairs+=("$svc=$new_id")
+		news+=("$new_id")
+		curs+=("$cur_id")
+		checks+=("$svc|$new_id|${base% *}|${base#* }")
 	done
 	local i=0
 	for svc in "$@"; do
 		read -r REPO TAG_OF_REF <<<"${refs[$i]}"
-		new_id=${pairs[$i]#*=}
+		new_id=${news[$i]}
+		cur_id=${curs[$i]}
 		i=$((i + 1))
-		cur_id=$(image_id "$REPO:$TAG_OF_REF")
 		if [ "$cur_id" = "$new_id" ]; then
-			log "$svc: already on $tag (${new_id:7:12})"
-			continue
-		fi
-		if [ -n "$cur_id" ]; then
-			$DOCKER tag "$REPO:$TAG_OF_REF" "$REPO:$ROLLBACK_TAG"
+			log "$svc: already running $tag (${new_id:7:12})"
+		elif [ -n "$cur_id" ]; then
+			$DOCKER tag "$cur_id" "$REPO:$ROLLBACK_TAG"
 			revert+=("$svc")
-			log "$svc: kept the current image ${cur_id:7:12} as $REPO:$ROLLBACK_TAG"
+			log "$svc: kept the image it runs, ${cur_id:7:12}, as $REPO:$ROLLBACK_TAG"
 		else
-			log "$svc: no current $REPO:$TAG_OF_REF image, so nothing to roll back to"
+			log "$svc: no current image, so nothing to roll back to"
 		fi
+		# Point the compose tag at the release even when the container
+		# already runs it: compose runs whatever the tag names.
 		$DOCKER tag "$REPO:$tag" "$REPO:$TAG_OF_REF"
-		log "$svc: $REPO:$TAG_OF_REF -> $tag (${new_id:7:12})"
+		if [ "$cur_id" != "$new_id" ]; then
+			log "$svc: $REPO:$TAG_OF_REF -> $tag (${new_id:7:12})"
+		fi
 	done
-	if ! dc up -d --no-deps --no-build "$@" || ! verify "${pairs[@]}"; then
+	if ! dc up -d --no-deps --no-build "$@" || ! verify "${checks[@]}"; then
 		if [ ${#revert[@]} -eq 0 ]; then
 			log "rollout failed — no service it changed can be rolled back"
 		else
@@ -198,8 +242,8 @@ deploy() {
 # services and verifies them like a rollout.
 rollback() {
 	[ $# -ge 1 ] || die "usage: rollback SERVICE..."
-	local svc ref id
-	local -a refs=() pairs=()
+	local svc ref id base
+	local -a refs=() ids=() checks=()
 	# Check every service first so a missing image can't leave the
 	# stack half rolled back.
 	for svc in "$@"; do
@@ -208,18 +252,20 @@ rollback() {
 		split_ref "$ref"
 		id=$(image_id "$REPO:$ROLLBACK_TAG")
 		[ -n "$id" ] || die "$svc: no $REPO:$ROLLBACK_TAG image to roll back to"
+		base=$(baseline "$svc")
 		refs+=("$REPO $TAG_OF_REF")
-		pairs+=("$svc=$id")
+		ids+=("$id")
+		checks+=("$svc|$id|${base% *}|${base#* }")
 	done
 	local i=0
 	for svc in "$@"; do
 		read -r REPO TAG_OF_REF <<<"${refs[$i]}"
-		id=${pairs[$i]#*=}
+		id=${ids[$i]}
 		$DOCKER tag "$REPO:$ROLLBACK_TAG" "$REPO:$TAG_OF_REF"
 		log "$svc: $REPO:$TAG_OF_REF -> $ROLLBACK_TAG (${id:7:12})"
 		i=$((i + 1))
 	done
-	dc up -d --no-deps --no-build "$@" && verify "${pairs[@]}"
+	dc up -d --no-deps --no-build "$@" && verify "${checks[@]}"
 }
 
 cmd=${1:-}

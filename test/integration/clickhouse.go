@@ -115,6 +115,10 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// need a clean slate too. Added with the P2 rule integration
 		// tests; safe to truncate when missing because IF EXISTS guards.
 		"device_snmp_interfaces",
+		// Each interface's newest snapshot, fed from the table above by
+		// a materialized view (000021); cleared with it so a truncated
+		// interface can't live on here.
+		"device_snmp_interfaces_latest",
 		// Operator-tunable rule overrides. Some integration tests insert
 		// rows here to exercise the loader→rule plumbing end-to-end and
 		// rely on a clean slate between cases.

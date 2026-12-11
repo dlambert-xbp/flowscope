@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, type AdvancedField } from '../../../api'
 import { SectionHeader } from '../Shell'
-import { Banner, Section, StyleScope } from '../shared'
+import { Banner, LoadError, Section, StyleScope } from '../shared'
 
 // Advanced is a metadata-only view of every operationally relevant
 // tunable. v1 is honest: nothing reloads at runtime today, so the
@@ -43,8 +43,9 @@ export function Advanced() {
         </Banner>
       </div>
 
-      <Section eyebrow={`Fields · ${fields.length}`}>
+      <Section eyebrow={`Fields · ${data.error ? '—' : fields.length}`}>
         {data.isLoading && <div className="text-dim text-[12px] font-mono">loading…</div>}
+        {data.error && <LoadError what="field catalogue" error={data.error} need="read" />}
 
         {Array.from(groups.entries()).map(([svc, items]) => (
           <div key={svc} className="mb-5">

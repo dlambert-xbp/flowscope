@@ -2,7 +2,14 @@ import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt } from './api'
 import { getConfig } from './config'
-import { Overview } from './components/Overview'
+import {
+  Overview,
+  TONE_TEXT,
+  classifyStorage,
+  fmtLag,
+  useStorageHealth,
+  type StorageStatus,
+} from './components/Overview'
 import { Flows } from './components/Flows'
 import { Devices } from './components/Devices'
 import { Alerts } from './components/Alerts'
@@ -12,6 +19,7 @@ import { ThemeToggle } from './theme'
 import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
+import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
 const TAB_PARAM = 'tab'
@@ -96,6 +104,7 @@ export function App() {
   )
   const tr = useTimeRange()
   const showRange = TIME_TABS.has(tab)
+  const qc = useQueryClient()
   return (
     <div
       className="grid bg-ink text-text overflow-hidden h-screen"
@@ -105,21 +114,38 @@ export function App() {
       <Bar tab={tab} onTab={setTab} />
       <PageContext tab={tab} showRange={showRange} range={tr.range} onRangeChange={tr.set} />
       <main className="overflow-auto" data-testid={`tab-panel-${tab}`}>
-        {tab === 'overview' && (
-          <Overview range={tr.range} rangeKey={tr.queryKey} />
-        )}
-        {tab === 'flows' && (
-          <Flows range={tr.range} rangeKey={tr.queryKey} />
-        )}
-        {tab === 'devices' && (
-          <Devices
-            range={tr.range}
-            rangeKey={tr.queryKey}
-            onInvestigate={navigateToFlowsInvestigate}
-          />
-        )}
-        {tab === 'alerts' && <Alerts />}
-        {tab === 'settings' && <Settings />}
+        {/* A render crash stays inside the tab; switching tabs clears it. */}
+        <ErrorBoundary
+          resetKey={tab}
+          fallback={(error, retry) => (
+            <ViewCrashed
+              what={TAB_LABELS[tab]}
+              error={error}
+              onRetry={() => {
+                // Bad data still in the cache would crash the redraw
+                // too: drop every cached result so the view refetches.
+                qc.resetQueries()
+                retry()
+              }}
+            />
+          )}
+        >
+          {tab === 'overview' && (
+            <Overview range={tr.range} rangeKey={tr.queryKey} />
+          )}
+          {tab === 'flows' && (
+            <Flows range={tr.range} rangeKey={tr.queryKey} />
+          )}
+          {tab === 'devices' && (
+            <Devices
+              range={tr.range}
+              rangeKey={tr.queryKey}
+              onInvestigate={navigateToFlowsInvestigate}
+            />
+          )}
+          {tab === 'alerts' && <Alerts />}
+          {tab === 'settings' && <Settings />}
+        </ErrorBoundary>
       </main>
       <Cmd />
     </div>
@@ -224,9 +250,18 @@ function Strip() {
     return () => clearInterval(id)
   }, [])
 
-  const flows = summary.data?.flows ?? 0
-  const exporters = summary.data?.exporters ?? 0
-  const ifaceCount = ifaces.data?.count ?? 0
+  // Same query (key + fn) as the Overview storage panel, so the strip
+  // and the panel share one cache entry and can never disagree. The
+  // strip is on every tab, so it only asks for a refresh every 15s; on
+  // the Overview the panel's 5s interval keeps both current.
+  const storage = useStorageHealth(15000)
+  const chLag = chLagPair(classifyStorage(storage.data, storage.error))
+
+  // Unknown (loading / failed) renders "—", never a zero that reads
+  // as real data; on failure the status pill says "error".
+  const headline = summary.error ? undefined : summary.data
+  const flows = headline ? fmt.num(headline.flows) : '—'
+  const exporters = headline ? fmt.num(headline.exporters) : '—'
   // Status dot reflects live-vs-fixed mode plus connection health.
   // The mode part is what's actionable: in fixed mode the page is a
   // frozen snapshot and the operator should know nothing is moving
@@ -263,25 +298,65 @@ function Strip() {
         <span className={`w-1.5 h-1.5 rounded-full ${statusDot} ${status === 'live' ? 'animate-pulse' : ''}`} />
         <span className={`${statusText} text-[10.5px] uppercase tracking-[0.08em]`}>{status}</span>
       </span>
-      <Pair label="flows · 60s" value={fmt.num(flows)} />
-      <Pair label="exporters" value={fmt.num(exporters)} />
-      <Pair label="interfaces" value={fmt.num(ifaceCount)} />
-      <Pair label="ch lag" value={summary.data?.newest ? '<1s' : '—'} />
+      <Pair label="flows · 60s" value={flows} />
+      <Pair label="exporters" value={exporters} />
+      {ifaces.error ? (
+        <Pair
+          label="interfaces"
+          value="error"
+          tone="text-crit"
+          title={`interfaces: ${ifaces.error.message}`}
+        />
+      ) : (
+        <Pair label="interfaces" value={ifaces.data ? fmt.num(ifaces.data.count) : '—'} />
+      )}
+      <Pair label="ch lag" {...chLag} />
       <div className="ml-auto flex items-center gap-6">
-        <span className="text-faint text-[10px] uppercase tracking-[0.08em]">env</span>
-        <span className="text-text">prod-east-2</span>
-        <span className="text-faint">·</span>
         <span className="text-text">{now.replace('GMT', 'UTC').slice(5, 25)}</span>
       </div>
     </div>
   )
 }
 
-function Pair({ label, value }: { label: string; value: string }) {
+// chLagPair renders ClickHouse insert lag (now − newest flow row) for
+// the strip. "—" while the first fetch is in flight; a failed fetch
+// says "error" rather than a reassuring number.
+function chLagPair(s: StorageStatus): { value: string; tone?: string; title?: string } {
+  switch (s.kind) {
+    case 'error':
+      return { value: 'error', tone: 'text-crit', title: `storage health: ${s.error.message}` }
+    case 'unknown':
+      return { value: '—' }
+    case 'empty':
+      return {
+        value: '>24h',
+        tone: 'text-crit',
+        title: 'no flow rows written to ClickHouse in the last 24h',
+      }
+    case 'lag':
+      return {
+        value: fmtLag(s.seconds),
+        tone: s.tone === 'ok' ? undefined : TONE_TEXT[s.tone],
+        title: 'ClickHouse insert lag: now − newest flow row',
+      }
+  }
+}
+
+function Pair({
+  label,
+  value,
+  tone,
+  title,
+}: {
+  label: string
+  value: string
+  tone?: string
+  title?: string
+}) {
   return (
-    <span className="flex items-baseline gap-2">
+    <span className="flex items-baseline gap-2" title={title}>
       <span className="text-faint text-[10px] uppercase tracking-[0.08em]">{label}</span>
-      <span className="text-text">{value}</span>
+      <span className={tone ?? 'text-text'}>{value}</span>
     </span>
   )
 }

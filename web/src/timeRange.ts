@@ -54,6 +54,17 @@ export function rangeSeconds(r: TimeRange): number {
   return Math.max(1, Math.floor((r.to.getTime() - r.from.getTime()) / 1000))
 }
 
+// freshnessRefMs is the instant flow freshness (online / silent /
+// offline) is measured against: wall-clock now for a trailing preset,
+// the range end for an absolute range (capped at now — no flow can be
+// newer). Windowed last_seen values never pass the range end, so
+// measuring a pinned past window against Date.now() would read every
+// exporter in it as offline.
+export function freshnessRefMs(r: TimeRange): number {
+  const now = Date.now()
+  return r.kind === 'absolute' ? Math.min(r.to.getTime(), now) : now
+}
+
 // rangeLabel renders a TimeRange as a short human label (e.g. "5 min",
 // "1 hour", "May 7 14:00 → 15:00 UTC").
 export function rangeLabel(r: TimeRange): string {

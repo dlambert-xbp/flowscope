@@ -10,7 +10,18 @@ import {
   type AlertTemplate,
 } from '../../../api'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, EditForm, Empty, Field, Section, StyleScope, Tag } from '../shared'
+import {
+  Banner,
+  Btn,
+  EditForm,
+  Empty,
+  Field,
+  LoadError,
+  Section,
+  StyleScope,
+  Tag,
+  errorText,
+} from '../shared'
 
 // AlertRules — phase 1 per-device alerting UI. One section per
 // built-in template; each section lists the seed instance plus any
@@ -64,11 +75,27 @@ export function AlertRules() {
         <div className="px-6 pt-4 text-dim text-[12px] font-mono">loading templates…</div>
       )}
 
+      {/* A failed load used to render a blank page (templates) or
+          "no per-device instances yet" under every template
+          (instances). Cards from an earlier good load stay mounted so
+          open editors survive a failed refetch. */}
+      {templates.error && (
+        <div className="px-6 pt-4">
+          <LoadError what="alert templates" error={templates.error} need="read" />
+        </div>
+      )}
+      {instances.error && (
+        <div className="px-6 pt-4">
+          <LoadError what="rule instances" error={instances.error} need="read" />
+        </div>
+      )}
+
       {templates.data?.templates.map((tpl) => (
         <TemplateSection
           key={tpl.template_id}
           template={tpl}
           instances={byTemplate.get(tpl.template_id) ?? []}
+          instancesKnown={!instances.error && !!instances.data}
         />
       ))}
     </div>
@@ -78,9 +105,13 @@ export function AlertRules() {
 function TemplateSection({
   template,
   instances,
+  instancesKnown,
 }: {
   template: AlertTemplate
   instances: AlertRuleInstance[]
+  // false while the instance list is loading or failed: then "no
+  // instances yet" would be a guess, so it isn't shown.
+  instancesKnown: boolean
 }) {
   const [creating, setCreating] = useState(false)
   const seed = instances.find((i) => i.is_seed)
@@ -110,7 +141,7 @@ function TemplateSection({
       {seed && (
         <InstanceCard template={template} instance={seed} />
       )}
-      {custom.length === 0 && !creating && (
+      {custom.length === 0 && !creating && instancesKnown && (
         <Empty>no per-device instances yet — click "+ new instance" to scope this rule.</Empty>
       )}
       {custom.map((inst) => (
@@ -169,6 +200,11 @@ function InstanceCard({
         )}
         {instance.runbook && (
           <div className="text-[11px] font-mono text-faint mt-1 truncate">↳ {instance.runbook}</div>
+        )}
+        {del.error && (
+          <div className="mt-1 text-crit font-mono text-[12px]">
+            delete failed · {errorText(del.error, 'write')}
+          </div>
         )}
       </div>
       <div className="flex items-center gap-1">

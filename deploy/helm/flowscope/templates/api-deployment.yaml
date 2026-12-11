@@ -50,7 +50,7 @@ spec:
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
             {{- range $k, $v := .Values.api.env }}
             - name: {{ $k }}
-              value: {{ $v | quote }}
+              value: {{ include "flowscope.envValue" $v }}
             {{- end }}
           {{- with (include "flowscope.snmpKeyVolumeMount" . | trim) }}
           volumeMounts:

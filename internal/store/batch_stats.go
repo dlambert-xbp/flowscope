@@ -26,6 +26,13 @@ const (
 	// dropLogEvery rate-limits the "rows dropped" warning so an outage
 	// logs a summary every few seconds rather than a line per flush.
 	dropLogEvery = 10 * time.Second
+
+	// closeAbortGrace is how long Close waits, after its own deadline
+	// has passed and it has aborted the flush in progress, for the run
+	// loop to count the rows it could not write and log the summary.
+	// Aborting is immediate (the write's context is cancelled), so this
+	// is only a backstop.
+	closeAbortGrace = time.Second
 )
 
 // batchStats holds one batcher's metric handles and its drop-report
