@@ -2,11 +2,12 @@ package record
 
 import "context"
 
-// Sink consumes flows. Implementations MUST be safe for concurrent calls.
-// A slow Sink creates backpressure that propagates back to the parser
-// pool — this is intentional. If the ClickHouse batcher cannot keep up,
-// drop counters increment on the listener side rather than memory
-// growing unbounded.
+// Sink consumes flows. Implementations MUST be safe for concurrent calls
+// and should not block: Consume runs on the UDP listener goroutine, so a
+// stalled sink stalls reading and moves the loss into the kernel socket
+// buffer (and freezes the live ring). The ClickHouse batchers instead
+// buffer up to a cap, then drop and count
+// (flowscope_batch_rows_dropped_total).
 type Sink interface {
 	Consume(ctx context.Context, f Flow) error
 }

@@ -126,8 +126,7 @@ ingest:
     loadBalancerSourceRanges: []
     netflowPort: 2055
     sflowPort: 6343
-    # NOTE: cmd/ingest has no dedicated IPFIX listener; IPFIX is parsed
-    # on the netflow port. Point IPFIX exporters at netflowPort.
+    # IPFIX on its standard port. The netflow port accepts IPFIX too.
     ipfixPort: 4739
   resources:
     requests:
