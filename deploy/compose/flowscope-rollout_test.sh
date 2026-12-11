@@ -12,7 +12,9 @@ trap 'rm -rf "$T"' EXIT
 # ---- stub docker -------------------------------------------------------
 # State in $T/st: "tags" (one "REF IMAGE_ID" per line); per service the
 # current container id in cid-SVC; per container its image (img-CID),
-# restart count (rc-CID) and service (svc-CID).
+# restart count (rc-CID) and service (svc-CID); the global flags (-f,
+# --project-directory) of every compose call, one line each, in
+# compose-flags.
 # Knobs: STUB_BAD_IMG (containers of this image crash-loop),
 # STUB_RESTART_DURING (service whose container restarts once during the
 # rollout), STUB_INIT_RUNNING (init never exits), STUB_UP_FAIL,
@@ -27,7 +29,9 @@ img_of() { case $1 in sha256:*) echo "$1" ;; *) get "$1" ;; esac; }
 case $1 in
 compose)
 	shift
-	while [ $# -gt 0 ]; do case $1 in -f | --project-directory) shift 2 ;; *) break ;; esac; done
+	flags=
+	while [ $# -gt 0 ]; do case $1 in -f | --project-directory) flags="$flags $1 $2"; shift 2 ;; *) break ;; esac; done
+	echo "${flags# }" >>"$S/compose-flags"
 	sub=$1
 	shift
 	case $sub in
@@ -117,7 +121,7 @@ mkc() {
 run() {
 	local name=$1 want=$2
 	shift 2
-	out=$(SETTLE=0 COMPOSE_FILE=/x/docker-compose.yml DOCKER=$T/docker STUB_DIR=$T/st bash "$SCRIPT" "$@" 2>&1)
+	out=$(SETTLE=0 COMPOSE_FILE=${RUN_COMPOSE_FILE:-/x/docker-compose.yml} DOCKER=${RUN_DOCKER:-$T/docker} STUB_DIR=$T/st bash "$SCRIPT" "$@" 2>&1)
 	local rc=$?
 	if [ "$rc" != "$want" ]; then
 		echo "FAIL $name: exit $rc, want $want"
@@ -154,6 +158,15 @@ nochange() {
 	if [ -s "$T/st/log" ]; then
 		echo "FAIL   changed something:"
 		sed 's/^/    | /' "$T/st/log"
+		fail=1
+	fi
+}
+flagsare() { # flagsare FLAGS: every compose call got exactly these global flags
+	local got
+	got=$(sort -u "$T/st/compose-flags" 2>/dev/null)
+	if [ "$got" != "$1" ]; then
+		echo "FAIL   compose flags, want: $1"
+		echo "$got" | sed 's/^/    | /'
 		fail=1
 	fi
 }
@@ -258,6 +271,46 @@ outhas "service 'nosuch' has no image"
 reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
 run first-deploy-without-container 0 deploy v2 api
 tagis flowscope-api:latest "$A2"; tagis flowscope-api:rollback "$A0"; runs api "$A2"
+
+# One compose file: every call names it and runs in its directory.
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+run compose-single-file 0 deploy v2 api
+flagsare "-f /x/docker-compose.yml --project-directory /x"
+
+# A host's override file (e.g. extra published ports) reaches every
+# compose call, the rollback's included, so no recreate drops it. The
+# override's path sorts before the base's, so a parser that sorted the
+# list would fail here.
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+RUN_COMPOSE_FILE=/x/docker-compose.yml:/a/ports.yml STUB_BAD_IMG=$A2 run compose-override-file 1 deploy v2 api
+flagsare "-f /x/docker-compose.yml -f /a/ports.yml --project-directory /x"
+outhas "compose files: /x/docker-compose.yml /a/ports.yml"; outhas "rolled back: api"; runs api "$A0"
+
+# Files keep their order and any spaces in their paths; empty entries
+# (a stray ':') are skipped.
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+RUN_COMPOSE_FILE=":/x/docker-compose.yml::/a/ports.yml:/y/my extra.yml:" run compose-files-in-order 0 deploy v2 api
+flagsare "-f /x/docker-compose.yml -f /a/ports.yml -f /y/my extra.yml --project-directory /x"
+
+# A docker command of several words (DOCKER="sudo docker") still runs.
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+RUN_DOCKER="env $T/docker" run docker-command-words 0 deploy v2 api
+flagsare "-f /x/docker-compose.yml --project-directory /x"; runs api "$A2"
+
+# A list that names no file, or that holds a newline, changes nothing.
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+RUN_COMPOSE_FILE=: run compose-no-file 1 deploy v2 api
+nochange; outhas "COMPOSE_FILE names no compose file"
+
+reset "flowscope-api:latest $A0" "flowscope-api:v2 $A2"
+mkc api "$A0"
+RUN_COMPOSE_FILE=$'/x/docker-compose.yml\n/a/ports.yml' run compose-newline 1 deploy v2 api
+nochange; outhas "COMPOSE_FILE must not contain a newline"
 
 if [ "$fail" = 0 ]; then
 	echo "PASS"

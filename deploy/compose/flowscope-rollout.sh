@@ -9,13 +9,24 @@
 #       Point each service's compose image at the TAG build and recreate
 #       only those containers. The image each container ran before is
 #       kept as <repo>:rollback. If a container doesn't come up cleanly, the
-#       services the rollout changed are reverted automatically.
+#       services the rollout changed are reverted automatically. Only
+#       images are reverted: a failure caused by a compose-file change
+#       (such as a newly published port) comes back with the old image.
 #   flowscope-rollout.sh rollback SERVICE...
 #       Put the <repo>:rollback images back, recreate the services and
 #       check them as a rollout would.
 #
 # Environment:
-#   COMPOSE_FILE  compose file of the running stack (default ./docker-compose.yml)
+#   COMPOSE_FILE  compose file of the running stack (default ./docker-compose.yml).
+#                 Several files may be named, separated by ':', as for docker
+#                 compose itself: later files add to or override earlier ones
+#                 (e.g. a host's extra published ports; list entries such as
+#                 ports are added, not replaced), every compose call gets all
+#                 of them, and the project directory is the first file's.
+#                 Relative paths in every file, and .env, resolve against
+#                 that directory. Once a container has been created from an
+#                 override file, every later compose run for it must name
+#                 that file too, or compose recreates it without the file.
 #   DOCKER        docker command (default "docker"; e.g. DOCKER="sudo docker")
 #   SETTLE        seconds a recreated container must stay up (default 30)
 #   ONESHOT_TIMEOUT  seconds a one-shot container (restart: "no", e.g. init)
@@ -46,13 +57,28 @@ ROLLBACK_TAG=rollback
 log() { echo "rollout: $*"; }
 die() { echo "rollout: $*" >&2; exit 1; }
 
-dc() { $DOCKER compose -f "$COMPOSE_FILE" --project-directory "$(dirname "$COMPOSE_FILE")" "$@"; }
+# COMPOSE_FILES: the files COMPOSE_FILE names, in order. read stops at a
+# newline, so one would silently drop every file after it.
+case $COMPOSE_FILE in *$'\n'*) die "COMPOSE_FILE must not contain a newline" ;; esac
+COMPOSE_FILES=() COMPOSE_ARGS=()
+IFS=: read -r -a compose_entries <<<"$COMPOSE_FILE"
+for compose_entry in "${compose_entries[@]}"; do
+	if [ -n "$compose_entry" ]; then
+		COMPOSE_FILES+=("$compose_entry")
+		COMPOSE_ARGS+=(-f "$compose_entry")
+	fi
+done
+[ ${#COMPOSE_FILES[@]} -gt 0 ] || die "COMPOSE_FILE names no compose file"
+COMPOSE_DIR=$(dirname "${COMPOSE_FILES[0]}")
+
+dc() { $DOCKER compose "${COMPOSE_ARGS[@]}" --project-directory "$COMPOSE_DIR" "$@"; }
 
 # image_ref SERVICE prints the image reference the service runs, as the
 # resolved compose config states it (e.g. flowscope-api:latest).
 image_ref() {
-	local cfg
-	cfg=$(dc config 2>/dev/null) || die "cannot read the compose config (try: $DOCKER compose -f $COMPOSE_FILE config)"
+	local cfg shown
+	printf -v shown ' %q' "${COMPOSE_ARGS[@]}"
+	cfg=$(dc config 2>/dev/null) || die "cannot read the compose config (try: $DOCKER compose$shown config)"
 	awk -v want="  $1:" '
 		found { next }
 		$0 == want { inside = 1; next }
@@ -184,7 +210,7 @@ deploy() {
 	# Resolve and check everything before changing anything.
 	for svc in "$@"; do
 		ref=$(image_ref "$svc")
-		[ -n "$ref" ] || die "service '$svc' has no image in $COMPOSE_FILE"
+		[ -n "$ref" ] || die "service '$svc' has no image in ${COMPOSE_FILES[*]}"
 		split_ref "$ref"
 		new_id=$(image_id "$REPO:$tag")
 		[ -n "$new_id" ] || die "$REPO:$tag not found — build it first"
@@ -248,7 +274,7 @@ rollback() {
 	# stack half rolled back.
 	for svc in "$@"; do
 		ref=$(image_ref "$svc")
-		[ -n "$ref" ] || die "service '$svc' has no image in $COMPOSE_FILE"
+		[ -n "$ref" ] || die "service '$svc' has no image in ${COMPOSE_FILES[*]}"
 		split_ref "$ref"
 		id=$(image_id "$REPO:$ROLLBACK_TAG")
 		[ -n "$id" ] || die "$svc: no $REPO:$ROLLBACK_TAG image to roll back to"
@@ -273,7 +299,10 @@ cmd=${1:-}
 shift
 case $cmd in
 build) build "$@" ;;
-deploy) deploy "$@" ;;
-rollback) rollback "$@" ;;
+deploy | rollback)
+	# Name the files in the transcript, so a missing override shows.
+	log "compose files: ${COMPOSE_FILES[*]}"
+	"$cmd" "$@"
+	;;
 *) die "unknown command '$cmd' (build|deploy|rollback)" ;;
 esac
