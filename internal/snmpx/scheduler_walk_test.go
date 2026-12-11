@@ -199,3 +199,34 @@ func TestWalkOneKeepsBGPPeersFromAWalkThatFailedInPart(t *testing.T) {
 		t.Error("a complete BGP walk should wait out the BGP interval")
 	}
 }
+
+// TestWalkOneCountsResourceTablesItCouldNotRead: the samples of the
+// tables that were read are written, the failure is counted, and the
+// walk stays complete.
+func TestWalkOneCountsResourceTablesItCouldNotRead(t *testing.T) {
+	const target = "10.250.0.4"
+	failures := obs.SNMPWalkFailuresTotal.WithLabelValues(target, "resources")
+	before := testutil.ToFloat64(failures)
+	client := &stubClient{inv: Inventory{
+		Exporter: target, Status: "ok",
+		Interfaces:       []Interface{{IfIndex: 1, IfDescr: "Ethernet1"}},
+		Resources:        []ResourceSample{{Kind: ResourceKindCPU, Component: "CPU0", ValuePercent: 5}},
+		ResourcesProblem: "entity sensors: entPhySensorValue: agent answered genErr partway through",
+	}}
+	conn := &recordingConn{}
+	s := NewScheduler(conn, nil, client, time.Minute, 1)
+
+	s.walkOne(context.Background(), target)
+	if got := testutil.ToFloat64(failures) - before; got != 1 {
+		t.Errorf("resources failure counter rose by %v, want 1", got)
+	}
+	if n := conn.rowsSent("device_resource_samples"); n != 1 {
+		t.Errorf("%d resource rows written, want the 1 that was read", n)
+	}
+	if n := conn.rowsSent("device_snmp_interfaces"); n != 1 {
+		t.Errorf("%d interface rows written, want 1", n)
+	}
+	if client.neighborWalks != 1 {
+		t.Errorf("neighbors walked %d times, want 1: a resource failure leaves the walk complete", client.neighborWalks)
+	}
+}

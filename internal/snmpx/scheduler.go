@@ -301,6 +301,13 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 		slog.Warn("snmp: interface walk incomplete; interface rows not updated",
 			"exporter", target, "status", inv.Status, "problem", inv.Problem)
 	}
+	if inv.ResourcesProblem != "" {
+		// The tables named have no samples in this walk; the device's
+		// resource tiles and rules keep their last reading.
+		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "resources").Inc()
+		slog.Warn("snmp: resource walk incomplete; samples of the tables named not written",
+			"exporter", target, "problem", inv.ResourcesProblem)
+	}
 	if err := s.persist(ctx, inv); err != nil {
 		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "persist").Inc()
 		slog.Warn("snmp: persist failed", "exporter", target, "err", err)
