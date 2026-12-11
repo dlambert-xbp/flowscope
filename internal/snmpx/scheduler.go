@@ -730,26 +730,17 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	return out, nil
 }
 
-// persist writes one inventory row + one snmp-interfaces row per
-// interface. Both tables are append-only; latest snapshot wins via
-// argMax at query time.
+// persist writes one snmp-interfaces row per interface, then the
+// inventory row, then the resource samples. The tables are append-only;
+// latest snapshot wins via argMax at query time. The device inventory
+// endpoint takes a device's interfaces from its newest complete walk, so
+// the inventory row goes in after the interface rows: written first, it
+// would name a complete walk whose interfaces are not there yet, or never
+// will be if their insert fails, and hide the previous walk's.
 func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 	exp16, err := ipv6Bytes(inv.Exporter)
 	if err != nil {
 		return err
-	}
-
-	if err := s.conn.Exec(ctx,
-		`INSERT INTO device_inventory
-		   (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms,
-		    sys_name, sys_location, sys_contact, iface_count,
-		    poll_duration_ms, poll_status, snmp_version)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		inv.PolledAt, exp16, inv.SysDescr, inv.SysObjectID, inv.SysUpTimeMs,
-		inv.SysName, inv.SysLocation, inv.SysContact, uint32(len(inv.Interfaces)),
-		inv.PollDurationMs, inv.Status, inv.SNMPVersion,
-	); err != nil {
-		return fmt.Errorf("insert device_inventory: %w", err)
 	}
 
 	if len(inv.Interfaces) > 0 {
@@ -770,6 +761,19 @@ func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 		if err := batch.Send(); err != nil {
 			return fmt.Errorf("send iface batch: %w", err)
 		}
+	}
+
+	if err := s.conn.Exec(ctx,
+		`INSERT INTO device_inventory
+		   (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms,
+		    sys_name, sys_location, sys_contact, iface_count,
+		    poll_duration_ms, poll_status, snmp_version)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		inv.PolledAt, exp16, inv.SysDescr, inv.SysObjectID, inv.SysUpTimeMs,
+		inv.SysName, inv.SysLocation, inv.SysContact, uint32(len(inv.Interfaces)),
+		inv.PollDurationMs, inv.Status, inv.SNMPVersion,
+	); err != nil {
+		return fmt.Errorf("insert device_inventory: %w", err)
 	}
 
 	if len(inv.Resources) > 0 {

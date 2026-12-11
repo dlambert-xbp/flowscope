@@ -44,17 +44,32 @@ type recordingConn struct {
 	driver.Conn
 	execs   []string
 	batches []*recordingBatch
+	// events lists the inserts in the order they went in: "exec <table>"
+	// for a statement, "send <table>" for a batch.
+	events []string
+	// sendErr fails the batch insert into a table.
+	sendErr map[string]error
 }
 
 func (c *recordingConn) Exec(_ context.Context, query string, _ ...any) error {
 	c.execs = append(c.execs, query)
+	c.events = append(c.events, "exec "+insertTable(query))
 	return nil
 }
 
 func (c *recordingConn) PrepareBatch(_ context.Context, query string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
-	b := &recordingBatch{query: query}
+	b := &recordingBatch{conn: c, query: query}
 	c.batches = append(c.batches, b)
 	return b, nil
+}
+
+// insertTable returns the table an INSERT statement writes to.
+func insertTable(query string) string {
+	_, after, _ := strings.Cut(query, "INSERT INTO")
+	if f := strings.Fields(after); len(f) > 0 {
+		return f[0]
+	}
+	return query
 }
 
 // rowsSent counts the rows sent to table.
@@ -70,13 +85,51 @@ func (c *recordingConn) rowsSent(table string) int {
 
 type recordingBatch struct {
 	driver.Batch
+	conn  *recordingConn
 	query string
 	rows  int
 	sent  bool
 }
 
 func (b *recordingBatch) Append(...any) error { b.rows++; return nil }
-func (b *recordingBatch) Send() error         { b.sent = true; return nil }
+
+func (b *recordingBatch) Send() error {
+	table := insertTable(b.query)
+	if err := b.conn.sendErr[table]; err != nil {
+		return err
+	}
+	b.sent = true
+	b.conn.events = append(b.conn.events, "send "+table)
+	return nil
+}
+
+func TestPersistWritesInterfacesBeforeTheirInventoryRow(t *testing.T) {
+	inv := &Inventory{
+		Exporter: "10.250.0.3", Status: "ok", PolledAt: time.Now().UTC(),
+		Interfaces: []Interface{{IfIndex: 1, IfDescr: "Ethernet1"}},
+		Resources:  []ResourceSample{{Kind: ResourceKindCPU, Component: "Processor 1", ValuePercent: 5}},
+	}
+	conn := &recordingConn{}
+	s := NewScheduler(conn, nil, &stubClient{}, time.Minute, 1)
+	if err := s.persist(context.Background(), inv); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	want := "send device_snmp_interfaces, exec device_inventory, send device_resource_samples"
+	if got := strings.Join(conn.events, ", "); got != want {
+		t.Errorf("inserts: %s\nwant:    %s", got, want)
+	}
+
+	// When the interface rows cannot be written, neither is the inventory
+	// row that would make them the device's current ones.
+	conn = &recordingConn{sendErr: map[string]error{"device_snmp_interfaces": errors.New("insert failed")}}
+	s = NewScheduler(conn, nil, &stubClient{}, time.Minute, 1)
+	if err := s.persist(context.Background(), inv); err == nil {
+		t.Error("persist succeeded with the interface insert failing")
+	}
+	if len(conn.execs) != 0 {
+		t.Errorf("device_inventory written after the interface rows failed: %v", conn.execs)
+	}
+}
 
 func TestWalkOneHoldsNeighborsUntilAWalkHasTheInterfaces(t *testing.T) {
 	const target = "10.250.0.1"
