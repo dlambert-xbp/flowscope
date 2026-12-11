@@ -230,13 +230,17 @@ func (s *Scheduler) snapshotForceRequests(ctx context.Context) map[string]time.T
 }
 
 // isForced returns true if exporter has a pending walk request that
-// post-dates its last completed walk.
+// post-dates its last completed walk. Request times are stored to the
+// whole second (RequestWalk binds the time positionally, which sends it
+// to the second), while last is exact. So a request is compared with the
+// start of the second the walk ended in: a request made in that second
+// gets one more walk rather than none.
 func (s *Scheduler) isForced(exp string, last time.Time, forced map[string]time.Time) bool {
 	req, ok := forced[exp]
 	if !ok {
 		return false
 	}
-	return req.After(last)
+	return !req.Before(last.Truncate(time.Second))
 }
 
 // snapshotIntervals returns a map of exporter → configured walk
