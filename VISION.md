@@ -256,7 +256,7 @@ Built-in rule types:
 - **Interface up/down** — oper_status transitions, with debounce (`for: 30s`)
 - **Interface utilization** — > X% of ifSpeed for Y duration
 - **Errors / discards** — rate-of-change thresholds, not absolute (counters reset on reboot)
-- **Exporter silence** — no flow received from exporter for N seconds
+- **Exporter silence** — nothing received from an exporter (flow records, sFlow counter samples or NetFlow/IPFIX datagrams) for N seconds; an exporter gone longer than a week (configurable) is treated as decommissioned
 - **BGP neighbor state change** — Established → anything else
 - **Device unreachable** — gNMI subscription dropped *and* SNMP ping fails
 - **Flow anomaly** — top-talker delta vs. trailing 7-day baseline (evaluated on its own slower interval; reads rollups once they exist)

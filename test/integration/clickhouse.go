@@ -119,6 +119,15 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// a materialized view (000021); cleared with it so a truncated
 		// interface can't live on here.
 		"device_snmp_interfaces_latest",
+		// Per-exporter datagram counts (000006), and when each exporter
+		// was last heard from (000022), which materialized views fill
+		// from flows, iface_counter_samples and exporter_health; cleared
+		// with them so an exporter can't outlive its fixture rows.
+		"exporter_health",
+		"exporter_last_seen",
+		// Exporters muted or admitted on the Exporters page (000005);
+		// exporter_silent skips muted ones, so its tests seed rows here.
+		"exporter_allowlist",
 		// Operator-tunable rule overrides. Some integration tests insert
 		// rows here to exercise the loader→rule plumbing end-to-end and
 		// rely on a clean slate between cases.

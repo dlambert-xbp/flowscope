@@ -628,10 +628,12 @@ func availableRules() any {
 		{
 			"rule_id":     "exporter_silent",
 			"label":       "Exporter silent",
-			"description": "Fires when an exporter that recently produced flows stops producing them.",
+			"description": "Fires when an exporter heard from in the last active_seconds sends nothing (flows, sFlow counter samples or NetFlow/IPFIX datagrams) for silent_seconds. Exporters muted on the Exporters page, by the address the alert names, are skipped.",
 			"params": []map[string]any{
 				{"name": "silent_seconds", "kind": "int", "default": 60, "min": 10, "max": 3600},
-				{"name": "active_seconds", "kind": "int", "default": 600, "min": 60, "max": 86400},
+				// How long a silent exporter is remembered, and so how long
+				// its alert stays open. The max is exporter_last_seen's TTL.
+				{"name": "active_seconds", "kind": "int", "default": 604800, "min": 60, "max": 2592000},
 			},
 			"default_severity": "critical",
 		},

@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -10,6 +11,13 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
+
+// AllowlistRefreshInterval is how often ingest re-reads
+// exporter_allowlist, and so how long a change to it can take to apply
+// to arriving datagrams. The exporter_silent rule waits this long, plus
+// its silent window, after an exporter is added or turned back on
+// before judging it again.
+const AllowlistRefreshInterval = 30 * time.Second
 
 func newAllowlistStore(conn driver.Conn) AllowlistStore {
 	return &chAllowlistStore{conn: conn}
@@ -53,13 +61,13 @@ func (s *chAllowlistStore) Get(ctx context.Context, exporter string) (*ExporterE
 	}
 	expIP := toIPv6(addr)
 	const q = `
-SELECT label, enabled, notes, updated_at, updated_by
+SELECT label, enabled, notes, updated_at, updated_by, enabled_changed_at
 FROM exporter_allowlist FINAL WHERE exporter = ?`
 	var (
 		e       ExporterEntry
 		enabled uint8
 	)
-	if err := s.conn.QueryRow(ctx, q, expIP).Scan(&e.Label, &enabled, &e.Notes, &e.UpdatedAt, &e.UpdatedBy); err != nil {
+	if err := s.conn.QueryRow(ctx, q, expIP).Scan(&e.Label, &enabled, &e.Notes, &e.UpdatedAt, &e.UpdatedBy, &e.EnabledChangedAt); err != nil {
 		if err.Error() == "sql: no rows in result set" {
 			return nil, ErrNotFound
 		}
@@ -80,11 +88,27 @@ func (s *chAllowlistStore) Upsert(ctx context.Context, e ExporterEntry, actor st
 	if e.Enabled {
 		enabled = 1
 	}
+	// enabled_changed_at moves only when ingest's decision about the
+	// exporter changes: a new row, or enabled flipped. A label or notes
+	// edit carries it forward, so the exporter_silent rule's grace after
+	// an unmute does not also close a dead exporter's alert.
+	now := time.Now().UTC()
+	changedAt := now
+	cur, err := s.Get(ctx, e.Exporter)
+	switch {
+	case err == nil:
+		if cur.Enabled == e.Enabled {
+			changedAt = cur.EnabledChangedAt
+		}
+	case errors.Is(err, ErrNotFound):
+	default:
+		return fmt.Errorf("allowlist: upsert: read current row: %w", err)
+	}
 	const ins = `
-INSERT INTO exporter_allowlist (exporter, label, enabled, notes, updated_at, updated_by)
- VALUES (?, ?, ?, ?, ?, ?)`
+INSERT INTO exporter_allowlist (exporter, label, enabled, notes, updated_at, updated_by, enabled_changed_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?)`
 	if err := s.conn.Exec(ctx, ins, expIP, e.Label, enabled, e.Notes,
-		time.Now().UTC(), actorOr(actor)); err != nil {
+		now, actorOr(actor), changedAt); err != nil {
 		return fmt.Errorf("allowlist: upsert: %w", err)
 	}
 	return nil

@@ -118,34 +118,45 @@ func ScopeKindsFor(templateID string) []ScopeKind {
 // are no-ops in phase 1 — they accept the fields but do not yet
 // translate them into SQL. The api blocks instances that try to use
 // them so we don't silently match-everything.
+//
+// Exporter columns are IPv6, holding an IPv4 exporter as the mapped
+// address ::ffff:a.b.c.d, so the column is compared with each address
+// converted to IPv6 by ClickHouse. That matches whichever form the
+// operator typed, and lets tables keyed by exporter use their index.
+// Blank entries are ignored. An entry that is not an IP address can
+// match no exporter: when no entry is an address the fragment matches
+// nothing, rather than being dropped, which would widen the scope to
+// every exporter.
 func buildExporterWhere(col string, scope ScopeSelector) (string, []any) {
 	if len(scope.Exporters) == 0 {
 		return "", nil
 	}
-	cleaned := make([]any, 0, len(scope.Exporters))
+	addrs := make([]any, 0, len(scope.Exporters))
+	named := false
 	for _, raw := range scope.Exporters {
-		ip := strings.TrimSpace(raw)
-		if ip == "" {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
 			continue
 		}
-		// Normalize through netip so CH's IPv6NumToString decoder
-		// agrees on the v4-mapped form. Bind as the canonical text
-		// representation; CH's IPv4StringToNumOrNull / IPv6StringTo
-		// equivalents handle the conversion server-side via the
-		// implicit IPv6 column type.
-		if addr, err := netip.ParseAddr(ip); err == nil {
-			cleaned = append(cleaned, addr.String())
-		} else {
-			cleaned = append(cleaned, ip)
+		named = true
+		addr, err := netip.ParseAddr(entry)
+		if err != nil {
+			continue
 		}
+		// As16 maps IPv4 into IPv6 and drops any zone, giving the form
+		// the column holds.
+		addrs = append(addrs, netip.AddrFrom16(addr.As16()).String())
 	}
-	if len(cleaned) == 0 {
+	if len(addrs) == 0 {
+		if named {
+			return "0", nil
+		}
 		return "", nil
 	}
-	placeholders := strings.Repeat("?,", len(cleaned))
+	placeholders := strings.Repeat("toIPv6(?),", len(addrs))
 	placeholders = placeholders[:len(placeholders)-1]
-	frag := fmt.Sprintf("IPv6NumToString(%s) IN (%s)", col, placeholders)
-	return frag, cleaned
+	frag := fmt.Sprintf("%s IN (%s)", col, placeholders)
+	return frag, addrs
 }
 
 // buildIfindexWhere produces the SQL fragment + bind args for the
@@ -196,8 +207,8 @@ func composeScopeSQL(frags []scopedSQL) (string, []any) {
 //
 // Examples:
 //
-//	" AND (IPv6NumToString(exporter) IN (?,?))"
-//	" AND (IPv6NumToString(s.exporter) IN (?)) AND (s.ifindex IN (?,?))"
+//	" AND (exporter IN (toIPv6(?),toIPv6(?)))"
+//	" AND (s.exporter IN (toIPv6(?))) AND (s.ifindex IN (?,?))"
 //	"" (empty scope)
 func scopeWhere(exporterCol, ifindexCol string, scope ScopeSelector) (string, []any) {
 	if scope.IsEmpty() {
@@ -262,7 +273,7 @@ type TemplateRegistry map[string]Template
 // predictably.
 func BuiltinTemplates() []Template {
 	return []Template{
-		ExporterSilent{SilentSeconds: 60, ActiveSeconds: 600},
+		ExporterSilent{SilentSeconds: defaultExporterSilentSeconds, ActiveSeconds: defaultExporterActiveSeconds},
 		HeavyTalker{WindowSeconds: 300, BytesThreshold: 1 << 30},
 		InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24},
 		InterfaceUtilizationHigh{ThresholdPct: 80, CriticalBumpPct: 15, WindowSeconds: 300},
