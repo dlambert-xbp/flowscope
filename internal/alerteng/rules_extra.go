@@ -473,11 +473,10 @@ func (TopTalkerBaselineAnomaly) ID() string              { return "top_talker_ba
 func (TopTalkerBaselineAnomaly) Severity() string        { return SeverityWarning }
 func (TopTalkerBaselineAnomaly) DefaultSeverity() string { return SeverityWarning }
 
-// MinInterval: the query scans 7 days of raw flows (~36 s on the
-// production appliance) and its baseline has hour granularity, so
-// evaluating it every 10 s tick kept ClickHouse permanently busy for
-// no extra signal. 10 minutes bounds detection latency well inside
-// the hour it measures.
+// MinInterval: the query reads raw flows from 8 hours spread over the
+// last 7 days and its baseline has hour granularity, so evaluating it
+// every 10 s tick kept ClickHouse busy for no extra signal. 10 minutes
+// bounds detection latency well inside the hour it measures.
 func (TopTalkerBaselineAnomaly) MinInterval() time.Duration { return 10 * time.Minute }
 func (TopTalkerBaselineAnomaly) Runbook() string {
 	return "Fires when a (src,dst) pair's bytes in the last hour are more than the configured " +
@@ -515,6 +514,15 @@ func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn drive
 	// (one bucket — the current hour) and "baseline" (prior buckets at
 	// the same hour-of-day). avg() over baseline rows yields one number
 	// per (src,dst) pair regardless of how many days landed in window.
+	//
+	// Only 8 of the window's 168 hours can change the result: the
+	// current hour and the same hour on each of the previous 7 days.
+	// Rows from any other hour fall in buckets that neither sumIf nor
+	// avgIf counts, so the inner WHERE reads just those hours. It is
+	// written as ranges on observed itself so the primary key and the
+	// daily partitions skip the rest: on the test box this read 29M
+	// rows in 2.6 s instead of 650M rows in 41 s, with an identical
+	// result on the same data.
 	const q = `
 WITH
     toStartOfHour(now()) AS this_hour,
@@ -532,6 +540,14 @@ FROM (
         sum(bytes) AS bucket_bytes
     FROM flows
     WHERE observed >= now() - INTERVAL 7 DAY
+      AND (observed >= toStartOfHour(now())
+        OR (observed >= toStartOfHour(now()) - INTERVAL 1 DAY AND observed < toStartOfHour(now()) - INTERVAL 1 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 2 DAY AND observed < toStartOfHour(now()) - INTERVAL 2 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 3 DAY AND observed < toStartOfHour(now()) - INTERVAL 3 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 4 DAY AND observed < toStartOfHour(now()) - INTERVAL 4 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 5 DAY AND observed < toStartOfHour(now()) - INTERVAL 5 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 6 DAY AND observed < toStartOfHour(now()) - INTERVAL 6 DAY + INTERVAL 1 HOUR)
+        OR (observed >= toStartOfHour(now()) - INTERVAL 7 DAY AND observed < toStartOfHour(now()) - INTERVAL 7 DAY + INTERVAL 1 HOUR))
     GROUP BY src_addr, dst_addr, hour_bucket
 )
 GROUP BY src_addr, dst_addr

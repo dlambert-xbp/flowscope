@@ -696,6 +696,55 @@ func TestEvaluator_TopTalkerBaselineAnomaly_QuietBelowMultiplier(t *testing.T) {
 	}
 }
 
+// TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets pins
+// the edges of the hour ranges the query reads: a baseline row at the
+// first instant of its hour and one at the last millisecond of its hour
+// must both count. They carry different byte counts, so dropping
+// either changes the baseline the violation reports.
+func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	// The edge rows sit exactly on hour boundaries, so the test and
+	// ClickHouse must agree on the current hour: don't start in its
+	// last 20 seconds.
+	if left := time.Until(time.Now().Truncate(time.Hour).Add(time.Hour)); left < 20*time.Second {
+		time.Sleep(left + time.Second)
+	}
+	now, thisHour := baselineAnchorPair()
+
+	pair := func(at time.Time, bytes uint64) fixtureFlow {
+		return fixtureFlow{Observed: at, Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1", Bytes: bytes, Packets: 100}
+	}
+	insertFlows(ctx, t, h.Conn, []fixtureFlow{
+		// Current hour: 5× the 2 GB baseline.
+		pair(now, 10_000_000_000),
+		// The first instant of yesterday's bucket.
+		pair(thisHour.Add(-24*time.Hour), 1_000_000_000),
+		// The last millisecond of the bucket two days ago.
+		pair(thisHour.Add(-48*time.Hour).Add(time.Hour-time.Millisecond), 3_000_000_000),
+	})
+
+	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation, got %d: %+v", len(violations), violations)
+	}
+	if got := violations[0].Labels["baseline_bytes"]; got != "2000000000" {
+		t.Errorf("baseline_bytes = %s; want 2000000000 (the mean of both edge buckets)", got)
+	}
+	if got := violations[0].Labels["bytes_now"]; got != "10000000000" {
+		t.Errorf("bytes_now = %s; want 10000000000", got)
+	}
+}
+
 // TestEvaluator_TopTalkerBaselineAnomaly_MultiplierOverride drops the
 // multiplier to 1.5× via alert_rule_settings. The "Quiet" fixture above
 // (2× baseline) now trips it. Verifies both `multiplier` and
