@@ -47,8 +47,8 @@ hover any step in the timeline to see the DOM state at that moment.
 
 ## v1 scope
 
-Seven smoke scenarios covering the critical user paths an operator
-would notice immediately if broken:
+Smoke scenarios covering the critical user paths an operator would
+notice immediately if broken:
 
 1. Overview loads (brand bar + health panel).
 2. Top tab navigation (Overview / Flows / Devices / Alerts / Settings).
@@ -57,6 +57,11 @@ would notice immediately if broken:
 5. Devices → Neighbors sub-tab mounts (neighbors table or empty state).
 6. Settings → Auth & tokens form is interactive.
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
+8. A render crash stays inside its tab; Retry redraws it.
+9. Switching the theme repaints the page and redraws every chart.
+10. Flows → Investigate → export CSV downloads the filtered rows; a
+    file cut short at the export limit is named and noted as such, even
+    when it lands after the view has changed.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

@@ -51,6 +51,8 @@ type handlers struct {
 	// kick off a new scan). nil when h.creds is nil — discovery is
 	// useless without a profile library.
 	scans *scanRegistry
+	// flowExports limits how many CSV exports run at once.
+	flowExports flowExportGate
 }
 
 // health is a minimal liveness probe used by Kubernetes / Container

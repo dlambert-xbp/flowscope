@@ -1979,7 +1979,33 @@ func QueryFlowsList(
 	if err != nil {
 		return nil, err
 	}
-	q := `
+	q := flowsListSQL(whereSQL, sort, dir) + `
+LIMIT ? OFFSET ?`
+	args = append(args, uint64(limit), uint64(offset))
+	rows, err := conn.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query flows list: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]RecentFlow, 0, limit)
+	for rows.Next() {
+		rf, err := scanFlowsListRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rf)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// flowsListSQL is the Investigate query without its LIMIT: one row per
+// flow with its exporter's SNMP name, filtered by whereSQL (from
+// buildWhere) and ordered by sort and dir.
+func flowsListSQL(whereSQL string, sort FlowsListSort, dir FlowsListDir) string {
+	return `
 WITH inv AS (` + sqlLatestInventory + `)
 SELECT
     f.observed, f.exporter, ifNull(inv.sys_name, '') AS exporter_name,
@@ -1989,42 +2015,90 @@ SELECT
 FROM flows AS f
 LEFT JOIN inv ON f.exporter = inv.exporter
 WHERE ` + whereSQL + `
-ORDER BY f.` + string(sort) + ` ` + string(dir) + `
-LIMIT ? OFFSET ?`
-	args = append(args, uint64(limit), uint64(offset))
+ORDER BY f.` + string(sort) + ` ` + string(dir)
+}
+
+// scanFlowsListRow reads one row of flowsListSQL.
+func scanFlowsListRow(rows driver.Rows) (RecentFlow, error) {
+	var (
+		rf       RecentFlow
+		exporter netip.Addr
+		src      netip.Addr
+		dst      netip.Addr
+	)
+	if err := rows.Scan(
+		&rf.Observed, &exporter, &rf.ExporterName, &src, &dst,
+		&rf.SrcPort, &rf.DstPort, &rf.Proto,
+		&rf.Bytes, &rf.Packets,
+		&rf.InputIfIndex, &rf.OutputIfIndex,
+		&rf.SrcAS, &rf.DstAS,
+		&rf.TCPFlags,
+		&rf.Source,
+	); err != nil {
+		return RecentFlow{}, fmt.Errorf("store: scan flows list row: %w", err)
+	}
+	rf.Exporter = exporter.Unmap().String()
+	rf.SrcAddr = src.Unmap().String()
+	rf.DstAddr = dst.Unmap().String()
+	return rf, nil
+}
+
+// FlowsExportMaxRows caps one flow export. An export is built in memory
+// before it is sent, at roughly 150 bytes a row, and a spreadsheet
+// struggles well before a million rows; narrower filters or a shorter
+// window reach the rest.
+const FlowsExportMaxRows = 100_000
+
+// ExportFlows runs the Investigate query (same columns, filters and
+// order as QueryFlowsList) without paging, and hands each row to fn in
+// order, at most maxRows rows, clamped to [1, FlowsExportMaxRows].
+// truncated reports that more rows matched than were handed over. The
+// first error from fn stops the export and is returned.
+func ExportFlows(
+	ctx context.Context,
+	conn driver.Conn,
+	tr TimeRange,
+	sort FlowsListSort,
+	dir FlowsListDir,
+	f FlowFilter,
+	maxRows int,
+	fn func(RecentFlow) error,
+) (truncated bool, err error) {
+	if maxRows <= 0 || maxRows > FlowsExportMaxRows {
+		maxRows = FlowsExportMaxRows
+	}
+	whereSQL, args, err := buildWhere(tr, f)
+	if err != nil {
+		return false, err
+	}
+	// One row past the cap tells a truncated export from one that
+	// matched exactly maxRows rows.
+	q := flowsListSQL(whereSQL, sort, dir) + `
+LIMIT ?`
+	args = append(args, uint64(maxRows)+1)
 	rows, err := conn.Query(ctx, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: query flows list: %w", err)
+		return false, fmt.Errorf("store: query flows export: %w", err)
 	}
-	defer rows.Close()
-	out := make([]RecentFlow, 0, limit)
+	defer func() { _ = rows.Close() }()
+	n := 0
 	for rows.Next() {
-		var (
-			rf       RecentFlow
-			exporter netip.Addr
-			src      netip.Addr
-			dst      netip.Addr
-		)
-		if err := rows.Scan(
-			&rf.Observed, &exporter, &rf.ExporterName, &src, &dst,
-			&rf.SrcPort, &rf.DstPort, &rf.Proto,
-			&rf.Bytes, &rf.Packets,
-			&rf.InputIfIndex, &rf.OutputIfIndex,
-			&rf.SrcAS, &rf.DstAS,
-			&rf.TCPFlags,
-			&rf.Source,
-		); err != nil {
-			return nil, fmt.Errorf("store: scan flows list row: %w", err)
+		if n == maxRows {
+			return true, nil
 		}
-		rf.Exporter = exporter.Unmap().String()
-		rf.SrcAddr = src.Unmap().String()
-		rf.DstAddr = dst.Unmap().String()
-		out = append(out, rf)
+		rf, err := scanFlowsListRow(rows)
+		if err != nil {
+			return false, err
+		}
+		if err := fn(rf); err != nil {
+			return false, err
+		}
+		n++
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return false, fmt.Errorf("store: read flows export: %w", err)
 	}
-	return out, nil
+	return false, nil
 }
 
 // FlowTimeseriesPoint is one bucket on the per-filter flow chart

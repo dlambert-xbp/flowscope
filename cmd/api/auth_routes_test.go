@@ -50,6 +50,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		r.Get("/api/dns/lookup", mark("dns-lookup"))
 		r.Get("/api/flows/recent", mark("flows-recent"))
 		r.Get("/api/flows/list", mark("flows-list"))
+		r.Get("/api/flows/export.csv", mark("flows-export"))
 		r.Get("/api/flows/timeseries", mark("flows-timeseries"))
 		r.Get("/api/flows/flags-timeseries", mark("flows-flags-timeseries"))
 		r.Get("/api/devices", mark("devices"))
@@ -95,6 +96,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		{"GET", "/api/dns/lookup"},
 		{"GET", "/api/flows/recent"},
 		{"GET", "/api/flows/list"},
+		{"GET", "/api/flows/export.csv"},
 		{"GET", "/api/flows/timeseries"},
 		{"GET", "/api/devices"},
 		{"GET", "/api/devices/192.0.2.1"},

@@ -226,6 +226,7 @@ func run() error {
 		r.Get("/api/dns/lookup", h.dnsLookup)
 		r.Get("/api/flows/recent", h.recentFlows)
 		r.Get("/api/flows/list", h.flowsList)
+		r.Get("/api/flows/export.csv", h.flowsExport)
 		r.Get("/api/flows/timeseries", h.flowsTimeseries)
 		r.Get("/api/flows/flags-timeseries", h.flowsFlagsTimeseries)
 		r.Get("/api/devices", h.devices)
