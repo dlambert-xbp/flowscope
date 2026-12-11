@@ -274,3 +274,121 @@ func TestFlowBatcher_ConcurrentConsumeWithFailingFlushes(t *testing.T) {
 		t.Error("no drops recorded although every flush failed")
 	}
 }
+
+// stuckConn is hangConn that also reports each PrepareBatch call, so a
+// test can act once a flush is stuck inside ClickHouse.
+type stuckConn struct {
+	driver.Conn
+	entered chan struct{}
+}
+
+func (c stuckConn) PrepareBatch(ctx context.Context, _ string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func waitEntered(t *testing.T, c stuckConn) {
+	t.Helper()
+	select {
+	case <-c.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no flush reached ClickHouse")
+	}
+}
+
+// Shutdown with ClickHouse hung: Close's deadline must abort the stuck
+// write, count its rows and the rows still pending as dropped, and
+// return promptly, instead of waiting out FlushTimeout while the process
+// exits with those rows unaccounted for.
+func TestFlowBatcher_CloseAbortsHungFlushAndCountsRows(t *testing.T) {
+	conn := stuckConn{entered: make(chan struct{}, 1)}
+	b := NewFlowBatcher(conn, FlowBatcherOptions{
+		MaxSize:      2,
+		MaxInterval:  time.Hour,
+		MaxBuffered:  100,
+		FlushTimeout: time.Hour, // only Close can end the stuck write
+	})
+	// The constructor's stats use the shared "flows" label: measure the
+	// change.
+	before := counterValue(t, b.stats.droppedFlush)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ { // a full batch: the flusher takes it and hangs
+		_ = b.Consume(ctx, record.Flow{})
+	}
+	waitEntered(t, conn)
+	for i := 0; i < 3; i++ { // pending behind the stuck write
+		_ = b.Consume(ctx, record.Flow{})
+	}
+
+	closeCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := b.Close(closeCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close err = %v, want context.DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took >= time.Second {
+		t.Errorf("Close took %v; it must abort the stuck write, not wait out the grace period", took)
+	}
+	select {
+	case <-b.done:
+	default:
+		t.Fatal("run loop still running after Close returned")
+	}
+	if got := counterValue(t, b.stats.droppedFlush) - before; got != 5 {
+		t.Errorf("flush_error drops = %v, want 5 (2 in the stuck write + 3 pending)", got)
+	}
+}
+
+func TestCounterBatcher_CloseAbortsHungFlushAndCountsRows(t *testing.T) {
+	conn := stuckConn{entered: make(chan struct{}, 1)}
+	b := NewCounterBatcher(conn, CounterBatcherOptions{
+		MaxSize:      2,
+		MaxInterval:  time.Hour,
+		MaxBuffered:  100,
+		FlushTimeout: time.Hour,
+	})
+	before := counterValue(t, b.stats.droppedFlush)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		_ = b.Consume(ctx, record.CounterSample{})
+	}
+	waitEntered(t, conn)
+	for i := 0; i < 3; i++ {
+		_ = b.Consume(ctx, record.CounterSample{})
+	}
+
+	closeCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := b.Close(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close err = %v, want context.DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took >= time.Second {
+		t.Errorf("Close took %v; it must abort the stuck write", took)
+	}
+	select {
+	case <-b.done:
+	default:
+		t.Fatal("run loop still running after Close returned")
+	}
+	if got := counterValue(t, b.stats.droppedFlush) - before; got != 5 {
+		t.Errorf("flush_error drops = %v, want 5", got)
+	}
+}
+
+// A healthy Close (ClickHouse answering) still returns nil and does not
+// wait for any grace period.
+func TestFlowBatcher_CloseWithoutDeadlinePressureReturnsNil(t *testing.T) {
+	b := NewFlowBatcher(failConn{}, FlowBatcherOptions{MaxSize: 10, MaxInterval: time.Hour})
+	_ = b.Consume(context.Background(), record.Flow{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.Close(ctx); err != nil {
+		t.Fatalf("Close = %v, want nil (the final flush failed fast and was counted)", err)
+	}
+}

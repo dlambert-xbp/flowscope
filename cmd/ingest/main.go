@@ -58,6 +58,11 @@ const udpStatsInterval = 5 * time.Second
 // listenerOff disables an optional listener (FLOWSCOPE_IPFIX_ADDR=off).
 const listenerOff = "off"
 
+// batcherCloseTimeout bounds writing out the batchers' buffers at
+// shutdown (both close in parallel). Past it they abort, counting what
+// they could not write; see store.FlowBatcher.Close.
+const batcherCloseTimeout = 5 * time.Second
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("ingest exited with error", "err", err)
@@ -230,20 +235,33 @@ func run() error {
 	slog.Info("shutting down")
 
 	wg.Wait()
+	// Write what the batchers still hold. They close in parallel under
+	// one deadline, which keeps shutdown inside the 10s a container
+	// runtime gives a stopping process by default. Past the deadline a
+	// batcher aborts its write and counts the rows as dropped, rather
+	// than being killed mid-write with them unaccounted for.
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), batcherCloseTimeout)
+	defer cancelClose()
+	var closing sync.WaitGroup
 	if flowBatcher != nil {
-		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		if err := flowBatcher.Close(shutdownCtx); err != nil {
-			slog.Warn("flow batcher close", "err", err)
-		}
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			if err := flowBatcher.Close(closeCtx); err != nil {
+				slog.Warn("flow batcher close", "err", err)
+			}
+		}()
 	}
 	if counterBatcher != nil {
-		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		if err := counterBatcher.Close(shutdownCtx); err != nil {
-			slog.Warn("counter batcher close", "err", err)
-		}
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			if err := counterBatcher.Close(closeCtx); err != nil {
+				slog.Warn("counter batcher close", "err", err)
+			}
+		}()
 	}
+	closing.Wait()
 	fatalMu.Lock()
 	defer fatalMu.Unlock()
 	return fatalErr

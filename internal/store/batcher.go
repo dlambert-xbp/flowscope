@@ -37,6 +37,15 @@ type FlowBatcher struct {
 	buf     []record.Flow // guarded by mu
 	flushCh chan struct{}
 
+	// flushCtx parents every flush the run loop makes; abort cancels it.
+	// Close aborts once its own deadline has passed, so a write stuck on
+	// an unresponsive ClickHouse fails at once and its rows are counted
+	// as dropped, instead of the process exiting mid-write with them
+	// unaccounted for. nil in struct literals (tests): flushes then use
+	// context.Background().
+	flushCtx context.Context
+	abort    context.CancelFunc
+
 	stopOnce sync.Once
 	stop     chan struct{}
 	done     chan struct{}
@@ -89,6 +98,7 @@ func NewFlowBatcher(conn driver.Conn, opts FlowBatcherOptions) *FlowBatcher {
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
+	b.flushCtx, b.abort = context.WithCancel(context.Background())
 	go b.run()
 	return b
 }
@@ -124,32 +134,46 @@ func (b *FlowBatcher) Consume(ctx context.Context, f record.Flow) error {
 func (b *FlowBatcher) MaxBuffered() int { return b.maxBuffered }
 
 // Close stops the flush loop and writes any pending records before
-// returning. It is safe to call multiple times.
+// returning. If ctx expires first, Close aborts the write in progress
+// and the final flush: their rows are counted as dropped and the
+// shutdown summary is logged before Close returns ctx's error. It is
+// safe to call multiple times.
 func (b *FlowBatcher) Close(ctx context.Context) error {
 	b.stopOnce.Do(func() { close(b.stop) })
 	select {
 	case <-b.done:
+		return nil
 	case <-ctx.Done():
-		return ctx.Err()
 	}
-	return nil
+	if b.abort != nil {
+		b.abort()
+	}
+	select {
+	case <-b.done:
+	case <-time.After(closeAbortGrace):
+	}
+	return ctx.Err()
 }
 
 func (b *FlowBatcher) run() {
 	defer close(b.done)
+	ctx := b.flushCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ticker := time.NewTicker(b.maxInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-b.stop:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 			b.stats.report(time.Now(), true)
 			return
 		case <-ticker.C:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 		case <-b.flushCh:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 		}
 		b.stats.report(time.Now(), false)
 	}

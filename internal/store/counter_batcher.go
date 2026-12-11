@@ -36,6 +36,11 @@ type CounterBatcher struct {
 	buf     []record.CounterSample // guarded by mu
 	flushCh chan struct{}
 
+	// flushCtx / abort: see FlowBatcher. Close cancels flushCtx once its
+	// deadline has passed so a hung write's rows are counted, not lost.
+	flushCtx context.Context
+	abort    context.CancelFunc
+
 	stopOnce sync.Once
 	stop     chan struct{}
 	done     chan struct{}
@@ -86,6 +91,7 @@ func NewCounterBatcher(conn driver.Conn, opts CounterBatcherOptions) *CounterBat
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
 	}
+	b.flushCtx, b.abort = context.WithCancel(context.Background())
 	go b.run()
 	return b
 }
@@ -115,31 +121,44 @@ func (b *CounterBatcher) Consume(ctx context.Context, c record.CounterSample) er
 }
 
 // Close stops the flush loop and writes any pending samples before
-// returning. Safe to call multiple times.
+// returning. If ctx expires first, the write in progress and the final
+// flush are aborted and their rows counted as dropped (see
+// FlowBatcher.Close). Safe to call multiple times.
 func (b *CounterBatcher) Close(ctx context.Context) error {
 	b.stopOnce.Do(func() { close(b.stop) })
 	select {
 	case <-b.done:
+		return nil
 	case <-ctx.Done():
-		return ctx.Err()
 	}
-	return nil
+	if b.abort != nil {
+		b.abort()
+	}
+	select {
+	case <-b.done:
+	case <-time.After(closeAbortGrace):
+	}
+	return ctx.Err()
 }
 
 func (b *CounterBatcher) run() {
 	defer close(b.done)
+	ctx := b.flushCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ticker := time.NewTicker(b.maxInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-b.stop:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 			b.stats.report(time.Now(), true)
 			return
 		case <-ticker.C:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 		case <-b.flushCh:
-			_ = b.flush(context.Background())
+			_ = b.flush(ctx)
 		}
 		b.stats.report(time.Now(), false)
 	}
