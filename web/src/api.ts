@@ -192,43 +192,6 @@ export type NeighborsResponse = {
   neighbors: Neighbor[]
 }
 
-// TopologyNode + TopologyEdge are the react-flow-ready node/edge
-// shapes the API emits. They line up 1:1 with the props react-flow
-// expects (id / source / target), so the SPA can map them through
-// with minimal massaging.
-export type TopologyNode = {
-  id: string
-  label: string
-  address: string
-  sys_descr: string
-  // sys_location comes from device_inventory.sys_location, joined into
-  // /api/topology server-side. Empty for discovered-only nodes (no
-  // inventory row) and for walked devices that simply haven't had a
-  // location configured. TopologyGraph's "site" scope groups nodes by
-  // this value and falls back to device scope when the selected node
-  // has no sys_location.
-  sys_location: string
-  capabilities: string[]
-  discovered: boolean
-  reachable: boolean
-  last_seen: string
-}
-
-export type TopologyEdge = {
-  id: string
-  source: string
-  target: string
-  source_port: string
-  target_port: string
-  discovery_proto: 'lldp' | 'cdp'
-  last_seen: string
-}
-
-export type TopologyResponse = {
-  nodes: TopologyNode[]
-  edges: TopologyEdge[]
-}
-
 export type Alert = {
   id: string
   rule_id: string
@@ -480,6 +443,10 @@ export type SNMPScan = {
 export type SNMPTestResult = {
   ok: boolean
   error?: string
+  // 'partial' when the device answered but its interface table could
+  // not be walked to the end; problem says why and interfaces is 0.
+  status?: string
+  problem?: string
   sys_descr?: string
   sys_name?: string
   interfaces?: number
@@ -1072,7 +1039,6 @@ export const api = {
     getJSON<DeviceBGPResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/bgp`,
     ),
-  topology: () => getJSON<TopologyResponse>(`/api/topology`),
   alerts: (state?: 'open' | 'acknowledged' | 'closed') =>
     getJSON<{ count: number; alerts: Alert[]; state: string }>(
       state ? `/api/alerts?state=${state}` : `/api/alerts`,

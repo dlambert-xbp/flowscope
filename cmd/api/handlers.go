@@ -648,8 +648,12 @@ func (h *handlers) testCredential(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// status is "partial" when the interface table could not be walked
+	// to its end; interfaces is then 0 and problem says why.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
+		"status":           inv.Status,
+		"problem":          inv.Problem,
 		"sys_descr":        inv.SysDescr,
 		"sys_name":         inv.SysName,
 		"interfaces":       len(inv.Interfaces),

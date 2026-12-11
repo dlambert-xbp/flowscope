@@ -54,7 +54,7 @@ would notice immediately if broken:
 2. Top tab navigation (Overview / Flows / Devices / Alerts / Settings).
 3. Devices table renders rows or empty state.
 4. Walk-now click reaches the API (regression-canary for PR #49).
-5. Devices → Neighbors sub-tab mounts (topology canvas).
+5. Devices → Neighbors sub-tab mounts (neighbors table or empty state).
 6. Settings → Auth & tokens form is interactive.
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
 
