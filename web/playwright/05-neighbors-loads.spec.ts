@@ -3,11 +3,11 @@ import { recordConsoleErrors } from './helpers'
 
 // Scenario 5: Devices → Neighbors loads.
 //
-// Sanity-check the LLDP/CDP topology component (PR #48 surface).
-// The component renders a fully-functional react-flow canvas even
-// with zero data — it falls back to an empty-state panel. We just
-// want to confirm the sub-tab mounts without crashing and without
-// JS errors.
+// Sanity-check the per-device LLDP/CDP neighbors table (PR #48
+// surface). It renders the table when SNMP has walked neighbors for
+// the selected device and an empty-state panel when it hasn't. We
+// just want to confirm the sub-tab mounts, the neighbors request
+// succeeds, and no JS errors fire.
 //
 // Skips on an empty Devices directory (no selected exporter → no
 // Neighbors sub-tab to navigate to). Same caveat as scenario 4.
@@ -32,11 +32,13 @@ test('devices → neighbors sub-tab mounts', async ({ page }) => {
   // appears in the header.
   await page.getByTestId('devices-subtab-neighbors').click()
 
-  // The TopologyGraph canvas wrapper renders in three branches
-  // (loading / error / empty / data). All four paths carry the same
-  // data-testid so this test is stable regardless of how much data
-  // SNMP has walked.
-  await expect(page.getByTestId('topology-canvas')).toBeVisible({
+  // NeighborsTable settles on the table (neighbors walked) or its
+  // empty state (none yet), so this test is stable regardless of how
+  // much data SNMP has walked. The loading and error branches carry
+  // neither testid: a failed neighbors request fails the test.
+  const neighborsTable = page.getByTestId('neighbors-table')
+  const neighborsEmpty = page.getByTestId('neighbors-empty')
+  await expect(neighborsTable.or(neighborsEmpty)).toBeVisible({
     timeout: 10_000,
   })
 
