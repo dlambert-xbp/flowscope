@@ -9,18 +9,19 @@
   --color-surface: #131416;
   --color-raise: #181a1d;
   --color-hover: #1c2026;
-  --color-line: #23262b;
+  --color-line: #2a2d32;
   --color-line-soft: #1a1c20;
 
+  /* Every text tier clears 4.5:1 on every background, hover included. */
   --color-text: #e8e6e0;
-  --color-dim: #8b8a85;
-  --color-faint: #5a5b5e;
+  --color-dim: #9f9e99;
+  --color-faint: #87888b;
 
   --color-accent: #ff5b1f;
   --color-accent-dim: #b3431a;
   --color-accent-wash: rgba(255, 91, 31, 0.10);
 
-  --color-crit: #e04646;
+  --color-crit: #ed424f;
   --color-crit-wash: rgba(224, 70, 70, 0.12);
 
   --color-warn: #d4a017;
@@ -32,41 +33,56 @@
   --color-grid-line: #1c1e22;
   --color-selection: rgba(255, 91, 31, 0.22);
 
+  /* Categorical chart series after the accent: one line per sensor,
+     never a status. ok / warn / crit stay for state only. */
+  --color-series-2: #4a98fe;
+  --color-series-3: #0fb4ab;
+  --color-series-4: #a966dd;
+
   --font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
 }
 
 /* Light theme — same trading-terminal grammar (hairline grid, single
-   accent, semantic state colors) inverted onto a warm paper ground.
+   accent, semantic state colors) on a dimmed warm paper ground: the
+   page is a mid grey-beige (luminance 0.76, not 0.94), so nothing on
+   screen glares, and panels, headers and hovers step darker from it.
+   Every text tier clears 4.5:1 on every background. The state colours
+   clear it on ink, surface and raise; on hover, accent, warn and ok
+   drop to about 4.3:1.
    Activated by [data-theme="light"] on <html>; the bootstrap script in
    index.html sets the attribute synchronously to avoid a flash. */
 :root[data-theme="light"] {
-  --color-ink: #faf8f3;
-  --color-surface: #f1eee6;
-  --color-raise: #e8e4d9;
-  --color-hover: #ddd9cc;
-  --color-line: #cfcabb;
-  --color-line-soft: #e2ddcf;
+  --color-ink: #e4e2dd;
+  --color-surface: #dcd9d2;
+  --color-raise: #d6d2c9;
+  --color-hover: #cfcbc1;
+  --color-line: #b4afa2;
+  --color-line-soft: #ccc7bb;
 
   --color-text: #161618;
-  --color-dim: #5a5953;
-  --color-faint: #8a8983;
+  --color-dim: #3d3c36;
+  --color-faint: #565550;
 
-  --color-accent: #c8400d;
-  --color-accent-dim: #9a3209;
-  --color-accent-wash: rgba(200, 64, 13, 0.10);
+  --color-accent: #a33203;
+  --color-accent-dim: #832602;
+  --color-accent-wash: rgba(255, 91, 31, 0.10);
 
-  --color-crit: #b53028;
-  --color-crit-wash: rgba(181, 48, 40, 0.10);
+  --color-crit: #890517;
+  --color-crit-wash: rgba(224, 70, 70, 0.12);
 
-  --color-warn: #8a6300;
-  --color-warn-wash: rgba(138, 99, 0, 0.12);
+  --color-warn: #745407;
+  --color-warn-wash: rgba(212, 160, 23, 0.16);
 
-  --color-ok: #3c6f41;
-  --color-ok-wash: rgba(60, 111, 65, 0.10);
+  --color-ok: #096740;
+  --color-ok-wash: rgba(90, 156, 95, 0.11);
 
-  --color-grid-line: #d8d3c2;
+  --color-grid-line: #c4bfb3;
   --color-selection: rgba(200, 64, 13, 0.22);
+
+  --color-series-2: #035493;
+  --color-series-3: #088a79;
+  --color-series-4: #6f44bc;
 }
 
 html, body, #root { height: 100%; }

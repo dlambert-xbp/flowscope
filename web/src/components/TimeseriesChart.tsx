@@ -46,9 +46,9 @@ function readPlotColors(): PlotColors {
   const cs = getComputedStyle(document.documentElement)
   const v = (name: string) => cs.getPropertyValue(name).trim()
   return {
-    line: v('--color-line') || '#2a2a2a',
-    lineSoft: v('--color-line-soft') || '#222',
-    faint: v('--color-faint') || '#888',
+    line: v('--color-line') || '#2a2d32',
+    lineSoft: v('--color-line-soft') || '#1a1c20',
+    faint: v('--color-faint') || '#87888b',
   }
 }
 
@@ -89,6 +89,7 @@ export function TimeseriesChart({
         plotRef.current.destroy()
         plotRef.current = null
       }
+      delete wrap.dataset.plotTheme
       return
     }
 
@@ -121,6 +122,9 @@ export function TimeseriesChart({
         data,
         wrap,
       )
+      // The theme the plot was drawn in: tests read it to check that a
+      // theme switch redraws every chart.
+      wrap.dataset.plotTheme = resolved
     } else {
       plotRef.current.setSize({ width, height })
       // resetScales=true (the uPlot default) refits the chart to the
@@ -306,7 +310,9 @@ function buildOpts({
 // resolveColor reads a CSS var (--color-*) from the document and
 // falls back to the supplied default. uPlot wants concrete strings,
 // not CSS var references, so callers wrap their token names through
-// this helper before building series.
+// this helper before building series. A caller must also call
+// useTheme(): that re-renders it on a theme switch, so it reads the
+// new theme's colours and the chart redraws in them.
 export function resolveColor(varName: string, fallback: string): string {
   if (typeof document === 'undefined') return fallback
   const v = getComputedStyle(document.documentElement).getPropertyValue(varName).trim()

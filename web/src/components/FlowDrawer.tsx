@@ -283,6 +283,8 @@ type PlotColors = {
   faint: string
   accent: string
   ok: string
+  warn: string
+  crit: string
 }
 
 function readPlotColors(): PlotColors {
@@ -294,6 +296,8 @@ function readPlotColors(): PlotColors {
     faint: v('--color-faint'),
     accent: v('--color-accent'),
     ok: v('--color-ok'),
+    warn: v('--color-warn'),
+    crit: v('--color-crit'),
   }
 }
 
@@ -760,9 +764,9 @@ function buildSparkOpts(
       : tone === 'ok'
         ? c.ok
         : tone === 'warn'
-          ? '#d4a017'
+          ? c.warn
           : tone === 'crit'
-            ? '#e04646'
+            ? c.crit
             : c.faint
   return {
     width,
