@@ -65,6 +65,9 @@ type ExporterEntry struct {
 	Notes     string    `json:"notes,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
+	// EnabledChangedAt is when the row was added or Enabled last flipped
+	// (migration 000023). Upsert maintains it; the api does not expose it.
+	EnabledChangedAt time.Time `json:"-"`
 }
 
 /* ----------------------------- App settings (KV) ----------------------------- */

@@ -1,6 +1,7 @@
 package alerteng
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -20,14 +21,14 @@ func TestScopeWhere_EmptyScope_ReturnsEmpty(t *testing.T) {
 func TestScopeWhere_ExporterOnly(t *testing.T) {
 	scope := settings.ScopeSelector{Exporters: []string{"10.0.0.1", "10.0.0.2"}}
 	frag, args := scopeWhere("exporter", "ifindex", scope)
-	if !strings.Contains(frag, "IPv6NumToString(exporter) IN (?,?)") {
+	if !strings.Contains(frag, "exporter IN (toIPv6(?),toIPv6(?))") {
 		t.Errorf("frag = %q; want exporter IN clause", frag)
 	}
 	if !strings.HasPrefix(frag, " AND ") {
 		t.Errorf("frag = %q; want leading ' AND '", frag)
 	}
-	if len(args) != 2 {
-		t.Fatalf("args len = %d; want 2", len(args))
+	if len(args) != 2 || args[0] != "::ffff:10.0.0.1" || args[1] != "::ffff:10.0.0.2" {
+		t.Fatalf("args = %v; want the two IPv4-mapped addresses", args)
 	}
 }
 
@@ -52,7 +53,7 @@ func TestScopeWhere_ExporterAndIfindex(t *testing.T) {
 		IfIndex:   []uint32{1, 2},
 	}
 	frag, args := scopeWhere("c.exporter", "c.ifindex", scope)
-	if !strings.Contains(frag, "IPv6NumToString(c.exporter)") {
+	if !strings.Contains(frag, "c.exporter IN (toIPv6(?))") {
 		t.Errorf("frag = %q; want column substitution", frag)
 	}
 	if !strings.Contains(frag, "c.ifindex IN") {
@@ -71,6 +72,40 @@ func TestScopeWhere_SkipsEmptyColumnArgs(t *testing.T) {
 	}
 	if len(args) != 1 {
 		t.Fatalf("args len = %d; want 1", len(args))
+	}
+}
+
+// TestBuildExporterWhere_Addresses: exporter columns are IPv6 with
+// IPv4 held as ::ffff:a.b.c.d, so each entry is bound in that form and
+// converted by toIPv6 on the server. Entries that are not addresses
+// can match nothing, and a scope naming only such entries matches no
+// exporter instead of losing its filter.
+func TestBuildExporterWhere_Addresses(t *testing.T) {
+	cases := []struct {
+		name      string
+		exporters []string
+		wantFrag  string
+		wantArgs  []any
+	}{
+		{"IPv4 is bound mapped", []string{"10.0.0.1"}, "exporter IN (toIPv6(?))", []any{"::ffff:10.0.0.1"}},
+		{"mapped form unchanged", []string{"::ffff:10.0.0.1"}, "exporter IN (toIPv6(?))", []any{"::ffff:10.0.0.1"}},
+		{"IPv6 canonical", []string{"2001:DB8:0::7"}, "exporter IN (toIPv6(?))", []any{"2001:db8::7"}},
+		{"zone dropped", []string{"fe80::1%eth0"}, "exporter IN (toIPv6(?))", []any{"fe80::1"}},
+		{"padding trimmed", []string{" 10.0.0.1 ", "10.0.0.2"}, "exporter IN (toIPv6(?),toIPv6(?))", []any{"::ffff:10.0.0.1", "::ffff:10.0.0.2"}},
+		{"non-addresses skipped", []string{"edge-1", "10.0.0.0/24", "10.0.0.2"}, "exporter IN (toIPv6(?))", []any{"::ffff:10.0.0.2"}},
+		{"only non-addresses match nothing", []string{"edge-1", "10.0.0.0/24"}, "0", nil},
+		{"blank entries are no filter", []string{"", "  "}, "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frag, args := buildExporterWhere("exporter", settings.ScopeSelector{Exporters: tc.exporters})
+			if frag != tc.wantFrag {
+				t.Errorf("frag = %q; want %q", frag, tc.wantFrag)
+			}
+			if fmt.Sprint(args) != fmt.Sprint(tc.wantArgs) || len(args) != len(tc.wantArgs) {
+				t.Errorf("args = %v; want %v", args, tc.wantArgs)
+			}
+		})
 	}
 }
 

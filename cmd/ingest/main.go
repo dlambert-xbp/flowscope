@@ -39,8 +39,9 @@ import (
 
 // allowlistRefreshInterval is how often the gate re-reads the
 // exporter_allowlist table from ClickHouse. Operator-side mutations
-// land on ingest within one tick. Tuned per Session C in TASKS.md.
-const allowlistRefreshInterval = 30 * time.Second
+// land on ingest within one tick. Tuned per Session C in TASKS.md;
+// shared with the alert engine, whose exporter_silent rule allows for it.
+const allowlistRefreshInterval = settings.AllowlistRefreshInterval
 
 const ringCapacity = 5000 // VISION.md §3.3
 
@@ -471,10 +472,21 @@ func runExporterHealthFlusher(ctx context.Context, conn driver.Conn, tracker *se
 			if len(snapshots) == 0 {
 				continue
 			}
-			if err := flushExporterHealth(ctx, conn, snapshots); err != nil {
-				slog.Warn("exporter health flush failed", "err", err, "rows", len(snapshots))
-			}
+			writeExporterHealth(ctx, conn, snapshots)
 		}
+	}
+}
+
+// writeExporterHealth writes one drained set of snapshots. The tracker
+// has already been drained, so a failed write loses those rows: they
+// are counted with the other rows dropped on the way to ClickHouse and
+// show on Overview. exporter_silent reads NetFlow/IPFIX liveness from
+// this table (through exporter_last_seen), so lost rows can make a
+// quiet exporter look silent.
+func writeExporterHealth(ctx context.Context, conn driver.Conn, snapshots []seqtrack.Snapshot) {
+	if err := flushExporterHealth(ctx, conn, snapshots); err != nil {
+		obs.BatchRowsDropped.WithLabelValues("exporter_health", "flush_error").Add(float64(len(snapshots)))
+		slog.Warn("exporter health flush failed", "err", err, "rows", len(snapshots))
 	}
 }
 

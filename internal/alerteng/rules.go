@@ -3,8 +3,11 @@ package alerteng
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
 
 // DefaultRules returns the v0 built-in rule set. The four extra rules
@@ -17,8 +20,8 @@ import (
 func DefaultRules() []Rule {
 	return []Rule{
 		ExporterSilent{
-			SilentSeconds: 60,
-			ActiveSeconds: 600,
+			SilentSeconds: defaultExporterSilentSeconds,
+			ActiveSeconds: defaultExporterActiveSeconds,
 		},
 		HeavyTalker{
 			WindowSeconds:  300,
@@ -69,9 +72,35 @@ func DefaultRules() []Rule {
 
 /* ----------------------------- ExporterSilent ----------------------------- */
 
-// ExporterSilent fires when an exporter that produced flows in the
-// last ActiveSeconds is currently silent for SilentSeconds. Auto-
-// clears when the exporter resumes.
+// Defaults for ExporterSilent, for new installs and new instances.
+// Stored instances keep the params they were saved with, so an install
+// upgraded from before exporter_last_seen keeps active_seconds 600 until
+// an operator or a later migration raises it. That migration must wait
+// until no older engine can run against the same settings: the older
+// rule reads active_seconds over the flows table, where a 7-day window
+// rescans a week of flows on every tick.
+const (
+	defaultExporterSilentSeconds = 60
+	defaultExporterActiveSeconds = 7 * 24 * 60 * 60
+)
+
+// ExporterSilent fires when an exporter heard from in the last
+// ActiveSeconds has sent nothing for SilentSeconds. "Heard from" means
+// anything ingest stores for it: flow records, sFlow counter samples,
+// or NetFlow v9 and IPFIX datagrams such as templates, as recorded in
+// exporter_last_seen (migration 000022). Flow records alone are not
+// enough: an sFlow agent on a quiet link can go minutes between flow
+// samples while it sends counter samples every few seconds.
+//
+// ActiveSeconds is how long a silent exporter is remembered, and so how
+// long its alert stays open: at the default of 7 days, an exporter that
+// dies keeps alerting until it is heard from again or a week passes.
+//
+// Exporters muted on the Exporters page (an allowlist row with enabled
+// off) are skipped, because ingest drops what they send on purpose. A
+// row matches the address the alert names; for an sFlow agent that is
+// its agent address, which can differ from the UDP source ingest's
+// allowlist gate checks.
 type ExporterSilent struct {
 	SilentSeconds int
 	ActiveSeconds int
@@ -80,7 +109,19 @@ type ExporterSilent struct {
 func (ExporterSilent) ID() string              { return "exporter_silent" }
 func (ExporterSilent) Severity() string        { return SeverityCritical }
 func (ExporterSilent) DefaultSeverity() string { return SeverityCritical }
-func (ExporterSilent) Runbook() string         { return "exporter-silent.md" }
+func (ExporterSilent) Runbook() string {
+	return "Fires when an exporter heard from in the last active_seconds (default 7 days) " +
+		"has sent nothing for silent_seconds: no flow records, sFlow counter samples or " +
+		"NetFlow v9/IPFIX datagrams. Common causes: device down or rebooting, flow export " +
+		"removed or pointed at another collector, or an ACL, firewall or routing change " +
+		"dropping UDP to the collector. If the exporter allowlist is in use, an exporter " +
+		"missing from it is dropped at ingest and alerts here. The alert closes when the " +
+		"exporter is heard from again. A retired exporter alerts until active_seconds " +
+		"passes; lower active_seconds to stop it sooner or, if the allowlist is already " +
+		"in use, turn the exporter's row off on the Exporters page (rows match the address " +
+		"this alert names). Never add a muted row to an empty allowlist: the first row " +
+		"turns the allowlist on, and ingest then drops every exporter not listed as enabled."
+}
 func (r ExporterSilent) DefaultParams() map[string]any {
 	return map[string]any{"silent_seconds": r.SilentSeconds, "active_seconds": r.ActiveSeconds}
 }
@@ -89,37 +130,63 @@ func (r ExporterSilent) Evaluate(ctx context.Context, conn driver.Conn) ([]Viola
 	return r.EvaluateScoped(ctx, conn, ScopeSelector{}, r.DefaultParams())
 }
 
-// EvaluateScoped honors scope.Exporters by intersecting the active
+// EvaluateScoped honors scope.Exporters by intersecting the known
 // exporter set with it before checking silence — useful when an
 // instance only cares about a subset of devices (e.g. "alert if any
 // of these critical edge routers stop reporting").
 func (r ExporterSilent) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
 	silent := paramInt(params, "silent_seconds", r.SilentSeconds)
 	if silent <= 0 {
-		silent = 60
+		silent = defaultExporterSilentSeconds
 	}
 	active := paramInt(params, "active_seconds", r.ActiveSeconds)
 	if active <= 0 {
-		active = 600
+		active = defaultExporterActiveSeconds
 	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "", scope)
+	// exporter_last_seen holds a row per (exporter, source) per insert
+	// until parts merge, so take the newest per exporter. Rows older
+	// than the active window are skipped, which forgets exporters
+	// silent for longer than it.
+	//
+	// Muted exporters (an allowlist row with enabled = 0) are skipped:
+	// ingest drops what they send on purpose. So is an exporter added to
+	// the allowlist, or turned back on, within the last silent_seconds
+	// plus settings.AllowlistRefreshInterval (enabled_changed_at,
+	// migration 000023): ingest takes up to that interval to start
+	// accepting it, and it then gets the usual silent_seconds to be heard
+	// from, instead of alerting at once on the stale last_seen it had
+	// while dropped. A label or notes edit leaves enabled_changed_at
+	// alone, so it does not close a dead exporter's alert. Adding a row
+	// for an exporter that is already silent does: its alert closes,
+	// and opens again once the grace has passed. FINAL reads each row's
+	// newest version; without it a superseded enabled = 0 row would keep
+	// an unmuted exporter skipped until the table merged.
+	//
+	// Rows match exporter_last_seen's key. For an sFlow agent that is
+	// the agent address, while ingest's allowlist gate checks the UDP
+	// source; where the two differ, muting the source drops the agent's
+	// data but leaves its alert, until a muted row for the agent address
+	// is added too.
+	//
+	// Only explicit mutes are skipped. In deny-by-default mode an
+	// exporter with no row is dropped at ingest too, but skipping those
+	// would also skip any sFlow agent whose agent address differs from
+	// the UDP source the allowlist matches, and that agent could then
+	// die without an alert.
 	q := `
-SELECT IPv6NumToString(exporter)
-FROM (
-    SELECT exporter
-    FROM flows
-    WHERE observed >= now() - INTERVAL ? SECOND` + scopeFrag + `
-    GROUP BY exporter
-) AS active
-WHERE exporter NOT IN (
-    SELECT exporter FROM flows
-    WHERE observed >= now() - INTERVAL ? SECOND` + scopeFrag + `
-    GROUP BY exporter
-)`
+SELECT IPv6NumToString(exporter), max(last_seen)
+FROM exporter_last_seen
+WHERE last_seen >= now64(3, 'UTC') - INTERVAL ? SECOND` + scopeFrag + `
+  AND exporter NOT IN (
+      SELECT exporter FROM exporter_allowlist FINAL
+      WHERE enabled = 0 OR enabled_changed_at >= now64(3, 'UTC') - INTERVAL ? SECOND)
+GROUP BY exporter
+HAVING max(last_seen) < now64(3, 'UTC') - INTERVAL ? SECOND`
 	args := []any{uint64(active)}
 	args = append(args, scopeArgs...)
+	args = append(args, uint64(silent)+uint64(settings.AllowlistRefreshInterval/time.Second))
 	args = append(args, uint64(silent))
-	args = append(args, scopeArgs...)
 	rows, err := conn.Query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("exporter_silent: %w", err)
@@ -127,8 +194,11 @@ WHERE exporter NOT IN (
 	defer rows.Close()
 	var out []Violation
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var (
+			raw  string
+			seen time.Time
+		)
+		if err := rows.Scan(&raw, &seen); err != nil {
 			return nil, err
 		}
 		ip := unmap4in6(raw)
@@ -137,9 +207,10 @@ WHERE exporter NOT IN (
 			GroupKey: "silent_" + ip,
 			Title:    fmt.Sprintf("Exporter %s has been silent for >%ds", ip, silent),
 			Body: fmt.Sprintf(
-				"This exporter produced flows in the last %ds but no flows in the last %ds. "+
-					"Likely device/path failure or upstream networking issue.",
-				active, silent,
+				"Nothing has been received from this exporter since %s: no flow records, "+
+					"sFlow counter samples or NetFlow/IPFIX datagrams. Likely device or path "+
+					"failure, or an upstream networking issue.",
+				seen.UTC().Format(time.RFC3339),
 			),
 			Severity: SeverityCritical,
 			Labels:   map[string]string{"exporter": ip},
