@@ -230,13 +230,17 @@ func (s *Scheduler) snapshotForceRequests(ctx context.Context) map[string]time.T
 }
 
 // isForced returns true if exporter has a pending walk request that
-// post-dates its last completed walk.
+// post-dates its last completed walk. Request times are stored to the
+// whole second (RequestWalk binds the time positionally, which sends it
+// to the second), while last is exact. So a request is compared with the
+// start of the second the walk ended in: a request made in that second
+// gets one more walk rather than none.
 func (s *Scheduler) isForced(exp string, last time.Time, forced map[string]time.Time) bool {
 	req, ok := forced[exp]
 	if !ok {
 		return false
 	}
-	return req.After(last)
+	return !req.Before(last.Truncate(time.Second))
 }
 
 // snapshotIntervals returns a map of exporter → configured walk
@@ -300,6 +304,13 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "interfaces").Inc()
 		slog.Warn("snmp: interface walk incomplete; interface rows not updated",
 			"exporter", target, "status", inv.Status, "problem", inv.Problem)
+	}
+	if inv.ResourcesProblem != "" {
+		// The tables named have no samples in this walk; the device's
+		// resource tiles and rules keep their last reading.
+		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "resources").Inc()
+		slog.Warn("snmp: resource walk incomplete; samples of the tables named not written",
+			"exporter", target, "problem", inv.ResourcesProblem)
 	}
 	if err := s.persist(ctx, inv); err != nil {
 		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "persist").Inc()
@@ -730,26 +741,17 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	return out, nil
 }
 
-// persist writes one inventory row + one snmp-interfaces row per
-// interface. Both tables are append-only; latest snapshot wins via
-// argMax at query time.
+// persist writes one snmp-interfaces row per interface, then the
+// inventory row, then the resource samples. The tables are append-only;
+// latest snapshot wins via argMax at query time. The device inventory
+// endpoint takes a device's interfaces from its newest complete walk, so
+// the inventory row goes in after the interface rows: written first, it
+// would name a complete walk whose interfaces are not there yet, or never
+// will be if their insert fails, and hide the previous walk's.
 func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 	exp16, err := ipv6Bytes(inv.Exporter)
 	if err != nil {
 		return err
-	}
-
-	if err := s.conn.Exec(ctx,
-		`INSERT INTO device_inventory
-		   (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms,
-		    sys_name, sys_location, sys_contact, iface_count,
-		    poll_duration_ms, poll_status, snmp_version)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		inv.PolledAt, exp16, inv.SysDescr, inv.SysObjectID, inv.SysUpTimeMs,
-		inv.SysName, inv.SysLocation, inv.SysContact, uint32(len(inv.Interfaces)),
-		inv.PollDurationMs, inv.Status, inv.SNMPVersion,
-	); err != nil {
-		return fmt.Errorf("insert device_inventory: %w", err)
 	}
 
 	if len(inv.Interfaces) > 0 {
@@ -770,6 +772,19 @@ func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 		if err := batch.Send(); err != nil {
 			return fmt.Errorf("send iface batch: %w", err)
 		}
+	}
+
+	if err := s.conn.Exec(ctx,
+		`INSERT INTO device_inventory
+		   (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms,
+		    sys_name, sys_location, sys_contact, iface_count,
+		    poll_duration_ms, poll_status, snmp_version)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		inv.PolledAt, exp16, inv.SysDescr, inv.SysObjectID, inv.SysUpTimeMs,
+		inv.SysName, inv.SysLocation, inv.SysContact, uint32(len(inv.Interfaces)),
+		inv.PollDurationMs, inv.Status, inv.SNMPVersion,
+	); err != nil {
+		return fmt.Errorf("insert device_inventory: %w", err)
 	}
 
 	if len(inv.Resources) > 0 {

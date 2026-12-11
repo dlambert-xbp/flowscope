@@ -256,8 +256,9 @@ var (
 	// SNMPWalkFailuresTotal counts inventory walk failures by exporter
 	// and stage: "inventory" = the device did not answer the sys* GET,
 	// "interfaces" = the interface table walk stopped part-way (the
-	// walk's interface rows are not written), "persist" = ClickHouse
-	// insert.
+	// walk's interface rows are not written), "resources" = a CPU,
+	// memory, storage, sensor or power-supply table stopped part-way (its
+	// samples are not written), "persist" = ClickHouse insert.
 	SNMPWalkFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_walk_failures_total",

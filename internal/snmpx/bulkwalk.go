@@ -221,13 +221,16 @@ func (s *session) get(oids []string) (*gosnmp.SnmpPacket, error) {
 //     decides which.
 //   - endOfMibView, noSuchObject or noSuchInstance ends the walk, as
 //     does the first varbind outside root.
-//   - A reply whose error-status is set ends the walk without an error,
-//     except tooBig, which makes walk ask again for fewer rows.
+//   - An error-status in the reply to the first request ends the walk
+//     without an error, as does noSuchName at any point. tooBig makes
+//     walk ask again for fewer rows.
 //   - A varbind that does not sort after the OID requested is an error:
 //     a walk must move forward or it never ends.
 //
-// What differs is the page size, and that a lost reply is resent
-// smaller rather than ending the walk; see replyBudgetBytes.
+// What differs is the page size; that a lost reply is resent smaller
+// rather than ending the walk (see replyBudgetBytes); and that any other
+// error-status after rows have come back is an error, because the table
+// stopped partway and a caller must not take it as whole.
 func (s *session) walk(root string, fn gosnmp.WalkFunc) error {
 	if !strings.HasPrefix(root, ".") {
 		root = "." + root
@@ -273,8 +276,19 @@ func (s *session) walk(root string, fn gosnmp.WalkFunc) error {
 			}
 			col.penalty = min(col.penalty*4, 1<<10)
 			continue
-		default:
+		case gosnmp.NoSuchName:
+			// How an SNMPv1-style agent says the walk has left its view.
 			return nil
+		default:
+			// Before any row, an error is how some agents answer for a
+			// subtree they cannot serve, and the walk ends with no rows, as
+			// gosnmp's BulkWalk ends it. After rows, it means the agent
+			// failed partway, for example an AgentX subagent that stopped
+			// answering, and the table is not whole.
+			if first {
+				return nil
+			}
+			return fmt.Errorf("snmp %s: walk %s: agent answered %v partway through", s.target, root, resp.Error)
 		}
 		if len(resp.Variables) == 0 {
 			return nil

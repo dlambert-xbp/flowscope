@@ -2,6 +2,7 @@ package snmpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -34,6 +35,12 @@ type Inventory struct {
 	// Problem says why Status is not "ok", e.g. which interface column
 	// the walk stopped at and why. Empty when Status is "ok".
 	Problem string
+	// ResourcesProblem says which resource tables (CPU, memory, storage,
+	// sensors, power supplies) could not be read whole, and why. Their
+	// samples are left out of Resources; the samples of the tables that
+	// were read are kept. It does not change Status. Empty when every
+	// table was read or the device does not serve it.
+	ResourcesProblem string
 	// SNMPVersion is the wire version the walk actually used. Tracked so
 	// the device inventory row can surface "snmp · v3" vs "snmp · v2c"
 	// without the UI having to re-resolve the credential. Set by
@@ -209,6 +216,18 @@ func NewClient(c Config) *RealClient {
 
 // Walk fetches the standard inventory snapshot for target.
 func (rc *RealClient) Walk(ctx context.Context, target string) (*Inventory, error) {
+	return rc.walk(ctx, target, true)
+}
+
+// Probe is Walk without the resource tables: the system group and the
+// interface table. That is enough to show that a credential works and
+// that the interface table can be read whole, in less time than a full
+// walk takes on a big device. The credential test uses it.
+func (rc *RealClient) Probe(ctx context.Context, target string) (*Inventory, error) {
+	return rc.walk(ctx, target, false)
+}
+
+func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (*Inventory, error) {
 	start := time.Now()
 
 	s, err := openSession(ctx, target, rc.cfg)
@@ -271,42 +290,93 @@ func (rc *RealClient) Walk(ctx context.Context, target string) (*Inventory, erro
 	}
 	inv.Interfaces = ifaces // nil when err != nil
 
-	// Resource walks (CPU / memory / storage). All MIBs are optional —
-	// HRMIB on a switch that doesn't implement it just returns nothing,
-	// and CISCO-PROCESS-MIB on a non-Cisco device 404s. Each helper
-	// returns an empty slice on error so a missing MIB never demotes
-	// the walk to "partial".
-	inv.Resources = walkResources(s)
+	// Resource walks (CPU / memory / storage / sensors / PSUs). All MIBs
+	// are optional: one the device does not implement yields no samples
+	// and leaves Status alone. A table that cannot be read whole yields
+	// none either, and ResourcesProblem says which and why.
+	if resources {
+		var rerr error
+		inv.Resources, rerr = walkResources(s)
+		if rerr != nil {
+			inv.ResourcesProblem = rerr.Error()
+		}
+	}
 
 	inv.PollDurationMs = uint32(time.Since(start).Milliseconds())
 	return inv, nil
 }
 
-// walkResources fans out across HOST-RESOURCES-MIB and a small set of
-// vendor MIBs (Cisco classic today; Juniper / Arista are stubs). Each
-// branch is independent — any one MIB missing on the target is fine,
-// the operator just sees fewer rows on the resources tile. Errors are
-// swallowed and logged via the gosnmp client's own logging since this
-// is enrichment, not a hard requirement.
-func walkResources(s *session) []ResourceSample {
+// walkResources fans out across HOST-RESOURCES-MIB, ENTITY-SENSOR-MIB
+// and a small set of Cisco MIBs. Each family is independent: any one
+// missing on the target is fine, the operator just sees fewer rows on
+// the resources tile.
+//
+// A family whose tables cannot be read whole returns no samples, so a
+// column that stopped partway cannot write a zero for a value it never
+// got: a disk at 0% used, a sensor at 0°C. The samples of the other
+// families are returned with an error naming what failed. Once the
+// session has given up on the device, or the walk has run out of time,
+// the families after it are not walked.
+func walkResources(s *session) ([]ResourceSample, error) {
+	phys := &entityNames{s: s}
+	families := []struct {
+		name string
+		walk func() ([]ResourceSample, error)
+	}{
+		{"host processors", func() ([]ResourceSample, error) { return walkHRProcessors(s) }},
+		{"host storage", func() ([]ResourceSample, error) { return walkHRStorage(s) }},
+		{"cisco cpu", func() ([]ResourceSample, error) { return walkCiscoCPU(s) }},
+		{"cisco memory", func() ([]ResourceSample, error) { return walkCiscoMemory(s) }},
+		{"entity sensors", func() ([]ResourceSample, error) { return walkEntitySensors(s, phys) }},
+		{"cisco power supplies", func() ([]ResourceSample, error) { return walkCiscoPSU(s, phys) }},
+	}
 	out := make([]ResourceSample, 0, 16)
-	out = append(out, walkHRMIB(s)...)
-	out = append(out, walkCiscoCPU(s)...)
-	out = append(out, walkCiscoMemory(s)...)
-	// entPhysicalName is needed by both walkEntitySensors and
-	// walkCiscoPSU, so we resolve once and pass the map in.
-	physName := walkEntPhysicalNames(s)
-	out = append(out, walkEntitySensors(s, physName)...)
-	out = append(out, walkCiscoPSU(s, physName)...)
-	return out
+	var problems []string
+	for _, f := range families {
+		samples, err := f.walk()
+		if err == nil {
+			out = append(out, samples...)
+			continue
+		}
+		problems = append(problems, f.name+": "+err.Error())
+		if s.err != nil || s.g.Context.Err() != nil {
+			// Every walk after this one would fail the same way.
+			break
+		}
+	}
+	if problems != nil {
+		return out, errors.New(strings.Join(problems, "; "))
+	}
+	return out, nil
+}
+
+// entityNames walks the entPhysicalTable labels the first time a family
+// needs them and keeps them, so sensors and power supplies share one
+// walk and a device with neither does not walk them at all.
+type entityNames struct {
+	s      *session
+	walked bool
+	names  map[uint32]string
+	err    error
+}
+
+func (e *entityNames) get() (map[uint32]string, error) {
+	if !e.walked {
+		e.names, e.err = walkEntPhysicalNames(e.s)
+		e.walked = true
+	}
+	return e.names, e.err
 }
 
 // walkEntPhysicalNames builds a physIndex → human label map from
 // entPhysicalName, falling back to entPhysicalDescr when name is
-// empty. Used to label sensors and PSUs.
-func walkEntPhysicalNames(s *session) map[uint32]string {
+// empty. Used to label sensors and PSUs. A device without
+// ENTITY-MIB yields an empty map; a table that stops partway is an
+// error, since labels missing from part of it would file samples
+// under made-up component names.
+func walkEntPhysicalNames(s *session) (map[uint32]string, error) {
 	out := map[uint32]string{}
-	_ = s.walk(OIDEntPhysicalName, func(pdu gosnmp.SnmpPDU) error {
+	err := s.walk(OIDEntPhysicalName, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDEntPhysicalName); ok {
 			if s := octetString(pdu); s != "" {
 				out[idx] = s
@@ -314,7 +384,10 @@ func walkEntPhysicalNames(s *session) map[uint32]string {
 		}
 		return nil
 	})
-	_ = s.walk(OIDEntPhysicalDescr, func(pdu gosnmp.SnmpPDU) error {
+	if err != nil {
+		return nil, fmt.Errorf("entPhysicalName: %w", err)
+	}
+	err = s.walk(OIDEntPhysicalDescr, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDEntPhysicalDescr); ok {
 			if _, has := out[idx]; !has {
 				if s := octetString(pdu); s != "" {
@@ -324,117 +397,136 @@ func walkEntPhysicalNames(s *session) map[uint32]string {
 		}
 		return nil
 	})
-	return out
+	if err != nil {
+		return nil, fmt.Errorf("entPhysicalDescr: %w", err)
+	}
+	return out, nil
 }
 
-// walkHRMIB pulls CPU load per processor (hrProcessorLoad) and the
-// hrStorage table for memory + storage breakdown. Device labels come
-// from hrDeviceDescr for CPUs and hrStorageDescr for storage entries.
-// hrStorageType discriminates RAM (.2 / .3) vs disk (.4 / .5 / .7) —
-// RAM rows land under "memory", disks under "storage".
-func walkHRMIB(s *session) []ResourceSample {
-	out := make([]ResourceSample, 0, 4)
-
-	// CPU: hrProcessorLoad indexed by hrDeviceIndex. Resolve the label
-	// from hrDeviceDescr for the same index.
-	descrByIdx := map[uint32]string{}
-	_ = s.walk(OIDHrDeviceDescr, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDHrDeviceDescr); ok {
-			descrByIdx[idx] = octetString(pdu)
+// walkHRProcessors pulls CPU load per processor (hrProcessorLoad),
+// labelled from hrDeviceDescr for the same index.
+func walkHRProcessors(s *session) ([]ResourceSample, error) {
+	type cpu struct {
+		idx  uint32
+		load int
+	}
+	var cpus []cpu
+	err := s.walk(OIDHrProcessorLoad, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDHrProcessorLoad); ok {
+			cpus = append(cpus, cpu{idx, integerValue(pdu)})
 		}
 		return nil
 	})
-	_ = s.walk(OIDHrProcessorLoad, func(pdu gosnmp.SnmpPDU) error {
-		idx, ok := indexFromOID(pdu.Name, OIDHrProcessorLoad)
-		if !ok {
-			return nil
+	if err != nil {
+		return nil, fmt.Errorf("hrProcessorLoad: %w", err)
+	}
+	if len(cpus) == 0 {
+		return nil, nil
+	}
+	// hrDeviceTable is a table of its own: a device without it still
+	// has its processors, labelled by index.
+	descr := map[uint32]string{}
+	err = s.walk(OIDHrDeviceDescr, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDHrDeviceDescr); ok {
+			descr[idx] = octetString(pdu)
 		}
-		load := float32(integerValue(pdu))
-		comp := descrByIdx[idx]
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hrDeviceDescr: %w", err)
+	}
+	out := make([]ResourceSample, 0, len(cpus))
+	for _, c := range cpus {
+		comp := descr[c.idx]
 		if comp == "" {
-			comp = fmt.Sprintf("CPU %d", idx)
+			comp = fmt.Sprintf("CPU %d", c.idx)
 		}
 		out = append(out, ResourceSample{
 			Kind:         ResourceKindCPU,
 			Component:    comp,
-			ValuePercent: load,
+			ValuePercent: float32(c.load),
 			Source:       ResourceSourceHRMIB,
 		})
-		return nil
-	})
+	}
+	return out, nil
+}
 
-	// Storage: collect type / descr / alloc / size / used per index,
-	// classify, emit.
+// walkHRStorage reads the hrStorage table for the memory and storage
+// breakdown, labelled by hrStorageDescr. hrStorageType discriminates
+// RAM from fixed disks: RAM rows land under "memory", disks under
+// "storage", other types are skipped.
+func walkHRStorage(s *session) ([]ResourceSample, error) {
 	type stor struct {
+		idx   uint32
 		descr string
 		typ   string
 		alloc uint64
 		size  uint64
 		used  uint64
 	}
-	st := map[uint32]*stor{}
-	ensureSt := func(i uint32) *stor {
-		if s, ok := st[i]; ok {
-			return s
-		}
-		s := &stor{}
-		st[i] = s
-		return s
-	}
-	_ = s.walk(OIDHrStorageType, func(pdu gosnmp.SnmpPDU) error {
+	// The type column comes first: a row is kept only by its type, so
+	// without types there is nothing to walk the other columns for.
+	var rows []*stor
+	byIdx := map[uint32]*stor{}
+	err := s.walk(OIDHrStorageType, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDHrStorageType); ok {
-			ensureSt(idx).typ = oidString(pdu)
+			r := &stor{idx: idx, typ: oidString(pdu)}
+			rows = append(rows, r)
+			byIdx[idx] = r
 		}
 		return nil
 	})
-	_ = s.walk(OIDHrStorageDescr, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDHrStorageDescr); ok {
-			ensureSt(idx).descr = octetString(pdu)
+	if err != nil {
+		return nil, fmt.Errorf("hrStorageType: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	cols := []struct {
+		name string
+		oid  string
+		fn   func(r *stor, pdu gosnmp.SnmpPDU)
+	}{
+		{"hrStorageDescr", OIDHrStorageDescr, func(r *stor, pdu gosnmp.SnmpPDU) { r.descr = octetString(pdu) }},
+		{"hrStorageAllocationUnits", OIDHrStorageAllocationUnits, func(r *stor, pdu gosnmp.SnmpPDU) { r.alloc = uint64(integerValue(pdu)) }},
+		{"hrStorageSize", OIDHrStorageSize, func(r *stor, pdu gosnmp.SnmpPDU) { r.size = uint64(integerValue(pdu)) }},
+		{"hrStorageUsed", OIDHrStorageUsed, func(r *stor, pdu gosnmp.SnmpPDU) { r.used = uint64(integerValue(pdu)) }},
+	}
+	for _, c := range cols {
+		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
+			if idx, ok := indexFromOID(pdu.Name, c.oid); ok {
+				if r := byIdx[idx]; r != nil {
+					c.fn(r, pdu)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
-		return nil
-	})
-	_ = s.walk(OIDHrStorageAllocationUnits, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDHrStorageAllocationUnits); ok {
-			ensureSt(idx).alloc = uint64(integerValue(pdu))
-		}
-		return nil
-	})
-	_ = s.walk(OIDHrStorageSize, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDHrStorageSize); ok {
-			ensureSt(idx).size = uint64(integerValue(pdu))
-		}
-		return nil
-	})
-	_ = s.walk(OIDHrStorageUsed, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDHrStorageUsed); ok {
-			ensureSt(idx).used = uint64(integerValue(pdu))
-		}
-		return nil
-	})
-	for _, s := range st {
-		if s.alloc == 0 || s.size == 0 {
+	}
+
+	out := make([]ResourceSample, 0, len(rows))
+	for _, r := range rows {
+		if r.alloc == 0 || r.size == 0 {
 			continue
 		}
-		totalBytes := s.alloc * s.size
-		usedBytes := s.alloc * s.used
-		var pct float32
-		if totalBytes > 0 {
-			pct = float32(float64(usedBytes) / float64(totalBytes) * 100)
-		}
-		kind := classifyHRStorage(s.typ)
+		kind := classifyHRStorage(r.typ)
 		if kind == "" {
 			continue
 		}
+		totalBytes := r.alloc * r.size
+		usedBytes := r.alloc * r.used
 		out = append(out, ResourceSample{
 			Kind:         kind,
-			Component:    s.descr,
-			ValuePercent: pct,
+			Component:    r.descr,
+			ValuePercent: float32(float64(usedBytes) / float64(totalBytes) * 100),
 			ValueBytes:   usedBytes,
 			MaxBytes:     totalBytes,
 			Source:       ResourceSourceHRMIB,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // classifyHRStorage maps an hrStorageType OID to a ResourceKind, or
@@ -457,10 +549,11 @@ func classifyHRStorage(typeOID string) ResourceKind {
 // sensor whose entPhySensorType maps to one of our resource kinds.
 // Reading = raw * 10^(scale - 9) / 10^precision, per RFC 3433. Sensors
 // in nonoperational state are skipped — the value is meaningless there.
-// physName labels rows by their entPhysicalIndex (sensors share that
-// index space with PSUs, CPUs, etc.).
-func walkEntitySensors(s *session, physName map[uint32]string) []ResourceSample {
+// Rows are labelled from entPhysicalTable by their entPhysicalIndex
+// (sensors share that index space with PSUs, CPUs, etc.).
+func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) {
 	type sensor struct {
+		idx        uint32
 		typ        int
 		scale      int
 		precision  int
@@ -468,64 +561,65 @@ func walkEntitySensors(s *session, physName map[uint32]string) []ResourceSample 
 		operStatus int
 		unitsDispl string
 	}
-	by := map[uint32]*sensor{}
-	ensure := func(i uint32) *sensor {
-		if s, ok := by[i]; ok {
-			return s
-		}
-		s := &sensor{scale: 9, operStatus: 1} // sensible defaults
-		by[i] = s
-		return s
-	}
-	_ = s.walk(OIDEntPhySensorType, func(pdu gosnmp.SnmpPDU) error {
+	// The type column comes first: a sensor is kept only by its type, so
+	// without types there is nothing to walk the other columns for.
+	var rows []*sensor
+	byIdx := map[uint32]*sensor{}
+	err := s.walk(OIDEntPhySensorType, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorType); ok {
-			ensure(idx).typ = integerValue(pdu)
+			r := &sensor{idx: idx, typ: integerValue(pdu), scale: 9, operStatus: 1} // sensible defaults
+			rows = append(rows, r)
+			byIdx[idx] = r
 		}
 		return nil
 	})
-	_ = s.walk(OIDEntPhySensorScale, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorScale); ok {
-			ensure(idx).scale = integerValue(pdu)
+	if err != nil {
+		return nil, fmt.Errorf("entPhySensorType: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	cols := []struct {
+		name string
+		oid  string
+		fn   func(r *sensor, pdu gosnmp.SnmpPDU)
+	}{
+		{"entPhySensorScale", OIDEntPhySensorScale, func(r *sensor, pdu gosnmp.SnmpPDU) { r.scale = integerValue(pdu) }},
+		{"entPhySensorPrecision", OIDEntPhySensorPrecision, func(r *sensor, pdu gosnmp.SnmpPDU) { r.precision = integerValue(pdu) }},
+		{"entPhySensorValue", OIDEntPhySensorValue, func(r *sensor, pdu gosnmp.SnmpPDU) { r.value = int64(integerValue(pdu)) }},
+		{"entPhySensorOperStatus", OIDEntPhySensorOperStatus, func(r *sensor, pdu gosnmp.SnmpPDU) { r.operStatus = integerValue(pdu) }},
+		{"entPhySensorUnitsDisplay", OIDEntPhySensorUnitsDisplay, func(r *sensor, pdu gosnmp.SnmpPDU) { r.unitsDispl = octetString(pdu) }},
+	}
+	for _, c := range cols {
+		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
+			if idx, ok := indexFromOID(pdu.Name, c.oid); ok {
+				if r := byIdx[idx]; r != nil {
+					c.fn(r, pdu)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
-		return nil
-	})
-	_ = s.walk(OIDEntPhySensorPrecision, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorPrecision); ok {
-			ensure(idx).precision = integerValue(pdu)
-		}
-		return nil
-	})
-	_ = s.walk(OIDEntPhySensorValue, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorValue); ok {
-			ensure(idx).value = int64(integerValue(pdu))
-		}
-		return nil
-	})
-	_ = s.walk(OIDEntPhySensorOperStatus, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorOperStatus); ok {
-			ensure(idx).operStatus = integerValue(pdu)
-		}
-		return nil
-	})
-	_ = s.walk(OIDEntPhySensorUnitsDisplay, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDEntPhySensorUnitsDisplay); ok {
-			ensure(idx).unitsDispl = octetString(pdu)
-		}
-		return nil
-	})
+	}
+	physName, err := phys.get()
+	if err != nil {
+		return nil, err
+	}
 
-	out := make([]ResourceSample, 0, len(by))
-	for idx, s := range by {
-		if s.operStatus != 1 { // 1 = ok
+	out := make([]ResourceSample, 0, len(rows))
+	for _, r := range rows {
+		if r.operStatus != 1 { // 1 = ok
 			continue
 		}
-		kind, unit := sensorKindAndUnit(s.typ)
+		kind, unit := sensorKindAndUnit(r.typ)
 		if kind == "" {
 			continue
 		}
 		// RFC 3433: actual = raw * 10^(scale - 9) / 10^precision
-		actual := float64(s.value)
-		exp := s.scale - 9 - s.precision
+		actual := float64(r.value)
+		exp := r.scale - 9 - r.precision
 		switch {
 		case exp > 0:
 			for i := 0; i < exp; i++ {
@@ -538,12 +632,12 @@ func walkEntitySensors(s *session, physName map[uint32]string) []ResourceSample 
 		}
 		// Prefer the device-supplied unit string when present, fall
 		// back to the canonical one from the type table.
-		if s.unitsDispl != "" {
-			unit = s.unitsDispl
+		if r.unitsDispl != "" {
+			unit = r.unitsDispl
 		}
-		comp := physName[idx]
+		comp := physName[r.idx]
 		if comp == "" {
-			comp = fmt.Sprintf("Sensor %d", idx)
+			comp = fmt.Sprintf("Sensor %d", r.idx)
 		}
 		out = append(out, ResourceSample{
 			Kind:         kind,
@@ -553,7 +647,7 @@ func walkEntitySensors(s *session, physName map[uint32]string) []ResourceSample 
 			Source:       ResourceSourceEntitySensor,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // sensorKindAndUnit maps an entPhySensorType enum to one of our
@@ -583,116 +677,162 @@ func sensorKindAndUnit(typ int) (ResourceKind, string) {
 // the standard tile colouring (warn/crit on high values) shows a
 // failed PSU as crit-red, and keep the numeric status code in
 // ValueNumeric for ops-eyes that want the raw enum.
-func walkCiscoPSU(s *session, physName map[uint32]string) []ResourceSample {
-	out := make([]ResourceSample, 0, 4)
-	_ = s.walk(OIDCefcFRUPowerOperStatus, func(pdu gosnmp.SnmpPDU) error {
-		idx, ok := indexFromOID(pdu.Name, OIDCefcFRUPowerOperStatus)
-		if !ok {
-			return nil
+func walkCiscoPSU(s *session, phys *entityNames) ([]ResourceSample, error) {
+	type psu struct {
+		idx    uint32
+		status int
+	}
+	var psus []psu
+	err := s.walk(OIDCefcFRUPowerOperStatus, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDCefcFRUPowerOperStatus); ok {
+			psus = append(psus, psu{idx, integerValue(pdu)})
 		}
-		status := integerValue(pdu)
-		comp := physName[idx]
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cefcFRUPowerOperStatus: %w", err)
+	}
+	if len(psus) == 0 {
+		return nil, nil
+	}
+	physName, err := phys.get()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ResourceSample, 0, len(psus))
+	for _, p := range psus {
+		comp := physName[p.idx]
 		if comp == "" {
-			comp = fmt.Sprintf("PSU %d", idx)
+			comp = fmt.Sprintf("PSU %d", p.idx)
 		}
 		// Health score: 0 (ok) so the tile reads cool, 100 (fault) so
 		// the warn/crit thresholding lights up bright. Operators see
 		// the raw status enum in the tooltip via ValueNumeric.
 		var pct float32
-		if status != 2 {
+		if p.status != 2 {
 			pct = 100
 		}
 		out = append(out, ResourceSample{
 			Kind:         ResourceKindPower,
 			Component:    comp,
 			ValuePercent: pct,
-			ValueNumeric: float64(status),
+			ValueNumeric: float64(p.status),
 			Unit:         "state",
 			Source:       ResourceSourceCiscoFRU,
 		})
-		return nil
-	})
-	return out
+	}
+	return out, nil
 }
 
 // walkCiscoCPU pulls cpmCPUTotal5minRev (5-min CPU utilization, the
 // most stable read) and resolves a human component name via the
 // cpmCPUTotalPhysicalIndex pointer back into entPhysicalName.
-func walkCiscoCPU(s *session) []ResourceSample {
+func walkCiscoCPU(s *session) ([]ResourceSample, error) {
+	type cpu struct {
+		idx  uint32
+		load int
+	}
+	var cpus []cpu
+	err := s.walk(OIDCpmCPUTotal5minRev, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDCpmCPUTotal5minRev); ok {
+			cpus = append(cpus, cpu{idx, integerValue(pdu)})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cpmCPUTotal5minRev: %w", err)
+	}
+	if len(cpus) == 0 {
+		return nil, nil
+	}
 	// Index → physical index ptr.
 	physIdx := map[uint32]uint32{}
-	_ = s.walk(OIDCpmCPUTotalPhysicalIndex, func(pdu gosnmp.SnmpPDU) error {
+	err = s.walk(OIDCpmCPUTotalPhysicalIndex, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDCpmCPUTotalPhysicalIndex); ok {
 			physIdx[idx] = uint32(integerValue(pdu))
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("cpmCPUTotalPhysicalIndex: %w", err)
+	}
 	// physIndex → human name.
 	physName := map[uint32]string{}
 	if len(physIdx) > 0 {
-		_ = s.walk(OIDEntPhysicalName, func(pdu gosnmp.SnmpPDU) error {
+		err = s.walk(OIDEntPhysicalName, func(pdu gosnmp.SnmpPDU) error {
 			if idx, ok := indexFromOID(pdu.Name, OIDEntPhysicalName); ok {
 				physName[idx] = octetString(pdu)
 			}
 			return nil
 		})
-	}
-	out := make([]ResourceSample, 0, 2)
-	_ = s.walk(OIDCpmCPUTotal5minRev, func(pdu gosnmp.SnmpPDU) error {
-		idx, ok := indexFromOID(pdu.Name, OIDCpmCPUTotal5minRev)
-		if !ok {
-			return nil
+		if err != nil {
+			return nil, fmt.Errorf("entPhysicalName: %w", err)
 		}
-		comp := physName[physIdx[idx]]
+	}
+	out := make([]ResourceSample, 0, len(cpus))
+	for _, c := range cpus {
+		comp := physName[physIdx[c.idx]]
 		if comp == "" {
-			comp = fmt.Sprintf("CPU %d", idx)
+			comp = fmt.Sprintf("CPU %d", c.idx)
 		}
 		out = append(out, ResourceSample{
 			Kind:         ResourceKindCPU,
 			Component:    comp,
-			ValuePercent: float32(integerValue(pdu)),
+			ValuePercent: float32(c.load),
 			Source:       ResourceSourceCiscoProcess,
 		})
-		return nil
-	})
-	return out
+	}
+	return out, nil
 }
 
 // walkCiscoMemory pulls each named memory pool's used + free bytes.
 // Pool name comes from ciscoMemoryPoolName; total bytes = used + free.
-func walkCiscoMemory(s *session) []ResourceSample {
+func walkCiscoMemory(s *session) ([]ResourceSample, error) {
 	type pool struct {
+		idx  uint32
 		name string
 		used uint64
 		free uint64
 	}
-	pools := map[uint32]*pool{}
-	ensure := func(i uint32) *pool {
-		if p, ok := pools[i]; ok {
-			return p
-		}
-		p := &pool{}
-		pools[i] = p
-		return p
-	}
-	_ = s.walk(OIDCiscoMemoryPoolName, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDCiscoMemoryPoolName); ok {
-			ensure(idx).name = octetString(pdu)
-		}
-		return nil
-	})
-	_ = s.walk(OIDCiscoMemoryPoolUsed, func(pdu gosnmp.SnmpPDU) error {
+	// The used column comes first: without it there is no sample to
+	// make, so nothing to walk the other columns for.
+	var pools []*pool
+	byIdx := map[uint32]*pool{}
+	err := s.walk(OIDCiscoMemoryPoolUsed, func(pdu gosnmp.SnmpPDU) error {
 		if idx, ok := indexFromOID(pdu.Name, OIDCiscoMemoryPoolUsed); ok {
-			ensure(idx).used = uint64(integerValue(pdu))
+			p := &pool{idx: idx, used: uint64(integerValue(pdu))}
+			pools = append(pools, p)
+			byIdx[idx] = p
 		}
 		return nil
 	})
-	_ = s.walk(OIDCiscoMemoryPoolFree, func(pdu gosnmp.SnmpPDU) error {
-		if idx, ok := indexFromOID(pdu.Name, OIDCiscoMemoryPoolFree); ok {
-			ensure(idx).free = uint64(integerValue(pdu))
+	if err != nil {
+		return nil, fmt.Errorf("ciscoMemoryPoolUsed: %w", err)
+	}
+	if len(pools) == 0 {
+		return nil, nil
+	}
+	cols := []struct {
+		name string
+		oid  string
+		fn   func(p *pool, pdu gosnmp.SnmpPDU)
+	}{
+		{"ciscoMemoryPoolFree", OIDCiscoMemoryPoolFree, func(p *pool, pdu gosnmp.SnmpPDU) { p.free = uint64(integerValue(pdu)) }},
+		{"ciscoMemoryPoolName", OIDCiscoMemoryPoolName, func(p *pool, pdu gosnmp.SnmpPDU) { p.name = octetString(pdu) }},
+	}
+	for _, c := range cols {
+		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
+			if idx, ok := indexFromOID(pdu.Name, c.oid); ok {
+				if p := byIdx[idx]; p != nil {
+					c.fn(p, pdu)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
-		return nil
-	})
+	}
 	out := make([]ResourceSample, 0, len(pools))
 	for _, p := range pools {
 		total := p.used + p.free
@@ -713,7 +853,7 @@ func walkCiscoMemory(s *session) []ResourceSample {
 			Source:       ResourceSourceCiscoMempool,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // walkInterfaces fetches every column we care about from ifTable +

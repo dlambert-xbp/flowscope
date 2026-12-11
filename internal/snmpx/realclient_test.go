@@ -120,6 +120,26 @@ func TestWalkBGPDropsNumberedAristaInstancesOnceVRFsAreNamed(t *testing.T) {
 		}
 	})
 
+	// The walk is tried again next pass; "vrf-N" rows written now would
+	// stand as peers of their own beside the named ones written then.
+	t.Run("VRF discovery fails", func(t *testing.T) {
+		agent := startAgent(t, map[string][]gosnmp.SnmpPDU{
+			"public":      mibOf(localAS, arista, []gosnmp.SnmpPDU{vrfRow("blue")}),
+			"public@blue": mibOf(localAS, bgpPeerRows("10.1.0.2", 65101)),
+		})
+		agent.set(func(a *fakeAgent) {
+			a.lose = func(oid string) bool { return strings.HasPrefix(oid, "."+OIDAristaVrfRoutingStatus) }
+		})
+		peers, err := NewClient(agent.config("public", lossTimeout)).WalkBGP(context.Background(), agentAddr)
+		if err == nil || !strings.Contains(err.Error(), "vrf discovery") {
+			t.Errorf("err = %v; want the discovery failure", err)
+		}
+		want := []string{"default/10.0.0.2/aristabgp"}
+		if got := peerKeys(peers); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("peers = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("no VRFs discovered", func(t *testing.T) {
 		agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mibOf(localAS, arista)})
 		peers, err := NewClient(agent.config("public", lossTimeout)).WalkBGP(context.Background(), agentAddr)

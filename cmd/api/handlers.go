@@ -603,12 +603,13 @@ func (h *handlers) deleteCredential(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter})
 }
 
-// testCredential performs an ad-hoc walk of just sysDescr against
-// the configured binding and returns the result. Cheap, fast, and
-// confirms credentials work without the operator waiting for the
-// next scheduler tick. Profile-referenced bindings resolve the profile
-// before walking so the test exercises the same code path the
-// scheduler does.
+// testCredential probes the device with the configured binding: the
+// system group and the interface table, as the scheduler walks them,
+// without the resource tables. It confirms the credential works, and
+// that the interface table can be read whole, without the operator
+// waiting for the next scheduler tick. Profile-referenced bindings
+// resolve the profile before walking so the test exercises the same
+// code path the scheduler does.
 //
 //	POST /api/snmp/credentials/{exporter}/test
 func (h *handlers) testCredential(w http.ResponseWriter, r *http.Request) {
@@ -638,9 +639,12 @@ func (h *handlers) testCredential(w http.ResponseWriter, r *http.Request) {
 		cfg = snmpx.FromCredential(cred)
 	}
 	client := snmpx.NewClient(cfg)
-	walkCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	// The interface table of a big device takes several seconds to read
+	// in pages that fit one packet, more when replies are lost and sent
+	// again; 20s leaves room for both.
+	walkCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	inv, err := client.Walk(walkCtx, exporter)
+	inv, err := client.Probe(walkCtx, exporter)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
