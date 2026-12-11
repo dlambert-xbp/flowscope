@@ -9,6 +9,7 @@ import {
   useLiveInterval,
   type TimeRange,
 } from '../timeRange'
+import { useTheme } from '../theme'
 import { TimeseriesChart, resolveColor } from './TimeseriesChart'
 
 // Per-interface ingress/egress line chart on the Devices tab. The
@@ -24,6 +25,8 @@ export function InterfaceChart({
   ifindex: number
   range?: TimeRange
 }) {
+  // Re-render on a theme switch so the series colours are read again.
+  useTheme()
   const apiRange = toApi(range)
   const winLabel = rangeLabel(range)
   const rangeKey =
@@ -51,13 +54,13 @@ export function InterfaceChart({
   const xs = points.map((p) => Math.floor(new Date(p.ts).getTime() / 1000))
   const inSeries = {
     label: 'in',
-    color: resolveColor('--color-accent', '#8aa8c8'),
+    color: resolveColor('--color-accent', '#ff5b1f'),
     values: points.map((p) => p.in_bps),
     format: (v: number) => fmt.bps(v),
   }
   const outSeries = {
     label: 'out',
-    color: resolveColor('--color-ok', '#7fa67f'),
+    color: resolveColor('--color-ok', '#5a9c5f'),
     values: points.map((p) => p.out_bps),
     format: (v: number) => fmt.bps(v),
   }

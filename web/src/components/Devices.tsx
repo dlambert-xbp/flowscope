@@ -10,6 +10,7 @@ import type {
   ExporterHealthRow,
   InterfaceRow,
 } from '../api'
+import { useTheme } from '../theme'
 import { InterfaceChart } from './InterfaceChart'
 import { TimeseriesChart, resolveColor } from './TimeseriesChart'
 import { FlowsTopN, FlowsInvestigate } from './Flows'
@@ -1367,6 +1368,8 @@ function ExpandedKindChart({
   comps: DeviceResource[]
   onClose: () => void
 }) {
+  // Re-render on a theme switch so the palette below is read again.
+  useTheme()
   const usesNumeric = !isUtilizationKind(kind)
   // Pick the longest component as the timestamp source. Components
   // from the same walk should agree on timestamps, but a sensor that
@@ -1479,15 +1482,17 @@ function MultiSeriesLegend({
 // Palette names (CSS vars) and their hard-coded fallbacks, resolved
 // at call time so theme switches re-pick the right hex. The five
 // entries cover most real devices (≤4–5 sensors per kind); a sixth+
-// sensor of the same kind cycles back to accent.
+// sensor of the same kind cycles back to accent. Series 2–4 are
+// categorical colours of their own, not ok / warn / crit: a sensor's
+// line should not read as healthy or alarming because of its slot.
 const MULTI_SERIES_PALETTE = [
   '--color-accent',
-  '--color-ok',
-  '--color-warn',
-  '--color-crit',
+  '--color-series-2',
+  '--color-series-3',
+  '--color-series-4',
   '--color-faint',
 ] as const
-const MULTI_SERIES_FALLBACKS = ['#8aa8c8', '#7fa67f', '#d4a72c', '#d97757', '#888'] as const
+const MULTI_SERIES_FALLBACKS = ['#ff5b1f', '#4a98fe', '#0fb4ab', '#a966dd', '#87888b'] as const
 
 // rollupOf computes the per-kind headline number plus context label
 // + tone. Each kind has its own "what does overall mean" rule:
@@ -1513,14 +1518,14 @@ function rollupOf(
         headline: 'ALL OK',
         unit: '',
         context: `${total} ${total === 1 ? 'supply' : 'supplies'}`,
-        tone: { text: 'text-ok', stroke: 'var(--color-ok, #7fa67f)' },
+        tone: { text: 'text-ok', stroke: 'var(--color-ok, #5a9c5f)' },
       }
     }
     return {
       headline: `${faults} FAULT`,
       unit: '',
       context: `${faults} of ${total} faulted`,
-      tone: { text: 'text-crit', stroke: 'var(--color-crit, #d97757)' },
+      tone: { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' },
     }
   }
 
@@ -1630,9 +1635,9 @@ function reducerFor(kind: DeviceResourceKind): (xs: number[]) => number {
 }
 
 function utilizationToneAt(pct: number): { text: string; stroke: string } {
-  if (pct >= 80) return { text: 'text-crit', stroke: 'var(--color-crit, #d97757)' }
-  if (pct >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a72c)' }
-  return { text: 'text-text', stroke: 'var(--color-accent, #8aa8c8)' }
+  if (pct >= 80) return { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' }
+  if (pct >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a017)' }
+  return { text: 'text-text', stroke: 'var(--color-accent, #ff5b1f)' }
 }
 
 function sensorToneFor(
@@ -1640,10 +1645,10 @@ function sensorToneFor(
   value: number,
 ): { text: string; stroke: string } {
   if (kind === 'temperature') {
-    if (value >= 75) return { text: 'text-crit', stroke: 'var(--color-crit, #d97757)' }
-    if (value >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a72c)' }
+    if (value >= 75) return { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' }
+    if (value >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a017)' }
   }
-  return { text: 'text-text', stroke: 'var(--color-accent, #8aa8c8)' }
+  return { text: 'text-text', stroke: 'var(--color-accent, #ff5b1f)' }
 }
 
 function truncate(s: string, n: number): string {
@@ -1675,7 +1680,7 @@ function Sparkline({
   if (points.length === 0) {
     return (
       <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[22px]" preserveAspectRatio="none">
-        <line x1={0} y1={h - 1} x2={w} y2={h - 1} stroke="var(--color-line, #2a2a2a)" />
+        <line x1={0} y1={h - 1} x2={w} y2={h - 1} stroke="var(--color-line, #2a2d32)" />
       </svg>
     )
   }

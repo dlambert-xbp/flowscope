@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useSyncExternalStore, type ReactNode } from 'react'
 import { getConfig } from './config'
 
 export type ThemePref = 'light' | 'dark' | 'system'
@@ -27,31 +27,62 @@ function resolve(pref: ThemePref): ResolvedTheme {
   return pref
 }
 
+// The theme is one piece of state for the whole page, not one per
+// component. Every useTheme() caller subscribes to it, so a switch
+// re-renders all of them together: the charts, which read the --color-*
+// tokens when they draw, rebuild in the new theme's colours at once
+// instead of keeping the old ones until they remount.
+type ThemeState = { pref: ThemePref; resolved: ResolvedTheme }
+
+let state: ThemeState | null = null
+const listeners = new Set<() => void>()
+
+// apply makes next the page's theme: <html data-theme> first, so that
+// the subscribers re-rendering next read the new tokens, then the
+// saved preference, then the subscribers.
+function apply(next: ThemeState) {
+  state = next
+  document.documentElement.setAttribute('data-theme', next.resolved)
+  try {
+    localStorage.setItem(STORAGE_KEY, next.pref)
+  } catch {
+    // ignore — prefs won't persist across reloads
+  }
+  listeners.forEach((l) => l())
+}
+
+// snapshot sets the theme up on first use, after main.tsx has loaded
+// the config that holds the tenant's default. Like the per-component
+// hook it replaces, it saves the starting preference, which is what
+// lets the bootstrap script in index.html paint the right theme first
+// on the next load.
+function snapshot(): ThemeState {
+  if (state === null) {
+    const pref = readPref()
+    apply({ pref, resolved: resolve(pref) })
+    window
+      .matchMedia('(prefers-color-scheme: light)')
+      .addEventListener('change', () => {
+        if (state?.pref === 'system') apply({ pref: 'system', resolved: resolve('system') })
+      })
+  }
+  return state!
+}
+
+function subscribe(onChange: () => void) {
+  listeners.add(onChange)
+  return () => {
+    listeners.delete(onChange)
+  }
+}
+
+function setPref(pref: ThemePref) {
+  apply({ pref, resolved: resolve(pref) })
+}
+
 export function useTheme() {
-  const [pref, setPrefState] = useState<ThemePref>(readPref)
-  const [resolved, setResolved] = useState<ResolvedTheme>(() => resolve(readPref()))
-
-  useEffect(() => {
-    const next = resolve(pref)
-    setResolved(next)
-    document.documentElement.setAttribute('data-theme', next)
-    try {
-      localStorage.setItem(STORAGE_KEY, pref)
-    } catch {
-      // ignore — prefs won't persist across reloads
-    }
-    if (pref !== 'system') return
-    const mq = window.matchMedia('(prefers-color-scheme: light)')
-    const onChange = () => {
-      const r = mq.matches ? 'light' : 'dark'
-      setResolved(r)
-      document.documentElement.setAttribute('data-theme', r)
-    }
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [pref])
-
-  return { pref, setPref: setPrefState, resolved }
+  const { pref, resolved } = useSyncExternalStore(subscribe, snapshot)
+  return { pref, setPref, resolved }
 }
 
 export function ThemeToggle() {
