@@ -131,3 +131,18 @@ points FLOWSCOPE_SNMP_KEY_REF at the same path.
   readOnly: true
 {{- end }}
 {{- end }}
+
+{{/*
+flowscope.envValue renders one entry of a component's `env:` map as a
+quoted string. A number written unquoted in a values file reaches the
+template as a float64, which `quote` prints in scientific notation
+(16777216 -> "1.6777216e+07") and the services' integer settings then
+reject at startup; toJson prints it in full.
+*/}}
+{{- define "flowscope.envValue" -}}
+{{- if kindIs "float64" . -}}
+{{- toJson . | quote -}}
+{{- else -}}
+{{- quote . -}}
+{{- end -}}
+{{- end }}

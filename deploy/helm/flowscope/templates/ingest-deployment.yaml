@@ -56,7 +56,7 @@ spec:
               value: ":{{ .Values.ingest.service.ipfixPort }}"
             {{- range $k, $v := .Values.ingest.env }}
             - name: {{ $k }}
-              value: {{ $v | quote }}
+              value: {{ include "flowscope.envValue" $v }}
             {{- end }}
           resources:
             {{- toYaml .Values.ingest.resources | nindent 12 }}
