@@ -294,6 +294,13 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 		slog.Warn("snmp: walk failed", "exporter", target, "err", err)
 		return
 	}
+	if inv.Status != "ok" {
+		// The walk carries no interfaces, so persist writes none and the
+		// last complete interface table stays current.
+		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "interfaces").Inc()
+		slog.Warn("snmp: interface walk incomplete; interface rows not updated",
+			"exporter", target, "status", inv.Status, "problem", inv.Problem)
+	}
 	if err := s.persist(ctx, inv); err != nil {
 		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "persist").Inc()
 		slog.Warn("snmp: persist failed", "exporter", target, "err", err)
@@ -303,8 +310,10 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 	// Neighbor walk runs on its own slower cadence (5 min by default).
 	// Topology is stable so we don't burn LLDP TLVs every 60s. The
 	// neighbor walker reuses the ifTable we just walked so it can
-	// label local ports without a second pass.
-	if s.shouldWalkNeighbors(target) {
+	// label local ports without a second pass, so it waits for a walk
+	// that has the table: without it every neighbor row would be written
+	// with no local port name.
+	if inv.Status == "ok" && s.shouldWalkNeighbors(target) {
 		ifTable := make(map[uint32]string, len(inv.Interfaces))
 		for _, i := range inv.Interfaces {
 			if i.IfDescr != "" {
@@ -338,25 +347,32 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 	// BGP4-MIB return an empty slice — the walker logs nothing in that
 	// path so an L2 switch in the fleet doesn't spam the logs every
 	// few minutes.
+	//
+	// A walk that failed in part still returns the peers of the VRFs it
+	// walked in full; those are written. It is not marked as walked, so
+	// the next pass tries again rather than waiting out the cadence.
 	if s.shouldWalkBGP(target) {
 		peers, berr := client.WalkBGP(walkCtx, target)
 		if berr != nil {
-			slog.Warn("snmp: bgp walk failed", "exporter", target, "err", berr)
-		} else if len(peers) > 0 {
+			obs.SNMPBGPWalkFailuresTotal.WithLabelValues(target, "walk").Inc()
+			slog.Warn("snmp: bgp walk failed", "exporter", target, "peers_kept", len(peers), "err", berr)
+		}
+		persisted := true
+		if len(peers) > 0 {
 			if perr := s.persistBGPPeers(ctx, peers); perr != nil {
+				persisted = false
+				obs.SNMPBGPWalkFailuresTotal.WithLabelValues(target, "persist").Inc()
 				slog.Warn("snmp: persist bgp peers failed", "exporter", target, "err", perr)
 			} else {
-				s.mu.Lock()
-				s.lastBGPWalked[target] = time.Now()
-				s.mu.Unlock()
 				slog.Info("snmp: bgp peers walked",
 					"exporter", target,
 					"peers", len(peers),
 				)
 			}
-		} else {
-			// Mark as walked so the empty-result path doesn't re-attempt
-			// every tick.
+		}
+		if berr == nil && persisted {
+			// Also when there were no peers, so a device without BGP is not
+			// walked again every tick.
 			s.mu.Lock()
 			s.lastBGPWalked[target] = time.Now()
 			s.mu.Unlock()

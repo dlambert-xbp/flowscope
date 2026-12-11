@@ -254,7 +254,10 @@ var (
 // bound the universe.
 var (
 	// SNMPWalkFailuresTotal counts inventory walk failures by exporter
-	// and stage ("inventory" = SNMP I/O, "persist" = ClickHouse insert).
+	// and stage: "inventory" = the device did not answer the sys* GET,
+	// "interfaces" = the interface table walk stopped part-way (the
+	// walk's interface rows are not written), "persist" = ClickHouse
+	// insert.
 	SNMPWalkFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_walk_failures_total",
@@ -284,6 +287,33 @@ var (
 			Help: "Cumulative LLDP/CDP neighbors discovered, by exporter.",
 		},
 		[]string{"exporter"},
+	)
+
+	// SNMPRepliesLostTotal counts SNMP requests whose reply did not
+	// arrive before the timeout. A table walk resends the request asking
+	// for fewer rows, so a lost reply costs time rather than data until
+	// several in a row are lost and the walk gives up, which the failure
+	// counters record. A steady count against one exporter usually means
+	// the path loses IP fragments of big replies, or the agent is
+	// overloaded.
+	SNMPRepliesLostTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_snmp_replies_lost_total",
+			Help: "SNMP requests whose reply did not arrive before the timeout, by exporter.",
+		},
+		[]string{"exporter"},
+	)
+
+	// SNMPBGPWalkFailuresTotal counts BGP peer walks that failed in
+	// whole or in part, by exporter and stage ("walk" = SNMP, "persist"
+	// = ClickHouse insert). The peers of the VRFs that were walked in
+	// full are still written.
+	SNMPBGPWalkFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_snmp_bgp_walk_failures_total",
+			Help: "SNMP BGP peer walk failures, by exporter and stage.",
+		},
+		[]string{"exporter", "stage"},
 	)
 )
 

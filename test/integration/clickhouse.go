@@ -127,6 +127,8 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// here so the topology integration tests can rely on an empty
 		// table between cases.
 		"lldp_neighbors",
+		// One row per SNMP walk; the device inventory tests seed it.
+		"device_inventory",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.

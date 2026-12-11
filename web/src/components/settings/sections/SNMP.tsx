@@ -1039,7 +1039,12 @@ function CredentialRow({
       {test && (
         <tr>
           <td colSpan={7} className="bg-raise px-4 py-2.5 font-mono text-[11.5px]">
-            {test.ok ? (
+            {test.ok && test.status === 'partial' ? (
+              <span className="text-warn">
+                ⚠ partial · sys_name={test.sys_name || '—'} · {test.problem || 'interface walk incomplete'} ·{' '}
+                {test.poll_duration_ms}ms
+              </span>
+            ) : test.ok ? (
               <span className="text-ok">
                 ✓ ok · sys_name={test.sys_name || '—'} · interfaces={test.interfaces} ·{' '}
                 {test.poll_duration_ms}ms

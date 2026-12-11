@@ -443,6 +443,10 @@ export type SNMPScan = {
 export type SNMPTestResult = {
   ok: boolean
   error?: string
+  // 'partial' when the device answered but its interface table could
+  // not be walked to the end; problem says why and interfaces is 0.
+  status?: string
+  problem?: string
   sys_descr?: string
   sys_name?: string
   interfaces?: number

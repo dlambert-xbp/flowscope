@@ -2,6 +2,7 @@ package snmpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -48,13 +49,15 @@ const VRFDefault = "default"
 
 // walkBGPPeers fetches the RFC 4273 bgpPeerTable rows. Returns an
 // empty slice (no error) on devices that don't implement BGP4-MIB —
-// most CPEs and L2 switches won't.
+// most CPEs and L2 switches won't. When a column or bgpLocalAs cannot
+// be fetched it returns an error and no peers: a peer missing the
+// columns after the failed one would show a zero ASN and no state times.
 //
 // The walker is deliberately minimal in phase 2: BGP4-MIB only,
 // IPv4-only peers, 16-bit ASN. Vendor extensions (cbgpPeer2 for
 // IPv6 + 32-bit ASN, jnxBgpM2) are additive in a follow-up — the
 // table schema and the BGPPeer struct are already shaped for them.
-func walkBGPPeers(g *gosnmp.GoSNMP, exporter string) ([]BGPPeer, error) {
+func walkBGPPeers(s *session, exporter string) ([]BGPPeer, error) {
 	type entry struct {
 		state          int
 		adminStatus    int
@@ -83,8 +86,8 @@ func walkBGPPeers(g *gosnmp.GoSNMP, exporter string) ([]BGPPeer, error) {
 		return strings.TrimPrefix(n, base+"."), true
 	}
 
-	walk := func(oid string, fn func(suffix string, pdu gosnmp.SnmpPDU)) {
-		_ = g.BulkWalk(oid, func(pdu gosnmp.SnmpPDU) error {
+	walk := func(name, oid string, fn func(suffix string, pdu gosnmp.SnmpPDU)) error {
+		err := s.walk(oid, func(pdu gosnmp.SnmpPDU) error {
 			suffix, ok := parseSuffix(pdu.Name, oid)
 			if !ok {
 				return nil
@@ -92,34 +95,52 @@ func walkBGPPeers(g *gosnmp.GoSNMP, exporter string) ([]BGPPeer, error) {
 			fn(suffix, pdu)
 			return nil
 		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		return nil
 	}
 
-	walk(OIDBgpPeerState, func(suffix string, pdu gosnmp.SnmpPDU) {
+	if err := walk("bgpPeerState", OIDBgpPeerState, func(suffix string, pdu gosnmp.SnmpPDU) {
 		ensure(suffix).state = integerValue(pdu)
-	})
+	}); err != nil {
+		return nil, err
+	}
 	if len(by) == 0 {
 		// Device doesn't speak BGP4-MIB. Return early so we don't waste
 		// round-trips on the rest of the columns.
 		return nil, nil
 	}
-	walk(OIDBgpPeerAdminStatus, func(suffix string, pdu gosnmp.SnmpPDU) {
+	if err := walk("bgpPeerAdminStatus", OIDBgpPeerAdminStatus, func(suffix string, pdu gosnmp.SnmpPDU) {
 		ensure(suffix).adminStatus = integerValue(pdu)
-	})
-	walk(OIDBgpPeerRemoteAS, func(suffix string, pdu gosnmp.SnmpPDU) {
+	}); err != nil {
+		return nil, err
+	}
+	if err := walk("bgpPeerRemoteAs", OIDBgpPeerRemoteAS, func(suffix string, pdu gosnmp.SnmpPDU) {
 		ensure(suffix).remoteAS = integerValue(pdu)
-	})
-	walk(OIDBgpPeerFsmEstablishedTime, func(suffix string, pdu gosnmp.SnmpPDU) {
+	}); err != nil {
+		return nil, err
+	}
+	if err := walk("bgpPeerFsmEstablishedTime", OIDBgpPeerFsmEstablishedTime, func(suffix string, pdu gosnmp.SnmpPDU) {
 		ensure(suffix).fsmEstablished = uint32Value(pdu)
-	})
-	walk(OIDBgpPeerInUpdateElapsedTime, func(suffix string, pdu gosnmp.SnmpPDU) {
+	}); err != nil {
+		return nil, err
+	}
+	if err := walk("bgpPeerInUpdateElapsedTime", OIDBgpPeerInUpdateElapsedTime, func(suffix string, pdu gosnmp.SnmpPDU) {
 		ensure(suffix).inUpdateAge = uint32Value(pdu)
-	})
+	}); err != nil {
+		return nil, err
+	}
 
-	// bgpLocalAs is a scalar; one Get is enough. Tolerate the failure
-	// path silently — operators on devices that don't expose it still
-	// get peer state, just not the local-ASN column.
+	// bgpLocalAs is a scalar; one Get is enough. A device that doesn't
+	// expose it answers noSuchObject, which leaves the local-ASN column
+	// at 0; only a reply that never comes is an error.
+	pkt, err := s.get([]string{OIDBgpPeerLocalAS + ".0"})
+	if err != nil {
+		return nil, fmt.Errorf("bgpLocalAs: %w", err)
+	}
 	var localAS uint32
-	if pkt, err := g.Get([]string{OIDBgpPeerLocalAS + ".0"}); err == nil && len(pkt.Variables) == 1 {
+	if len(pkt.Variables) == 1 {
 		localAS = uint32Value(pkt.Variables[0])
 	}
 
@@ -192,47 +213,68 @@ func uint32Value(pdu gosnmp.SnmpPDU) uint32 {
 // all. Logging the failure mode is the caller's job (so operators
 // can correlate with scheduler metrics).
 //
-// Resolution order:
+// It walks two sources and returns the peers of both:
 //
-//  1. ARISTA-VRF-MIB context walk (Arista EOS): discover VRFs on
-//     the device, then walk RFC 4273 BGP4-MIB once per VRF using
-//     `community@vrfname` SNMP context addressing. This is the only
-//     SNMP-accessible source of per-VRF BGP on Arista EOS — no
-//     Arista BGP MIB carries the correlation, but every VRF has its
-//     own SNMP context with a complete BGP4-MIB view.
-//  2. ARISTA-BGP4V2-MIB (Arista EOS, global table only): used as a
-//     fallback when no VRFs are exposed (single-VRF deployments).
-//     Returns peers in the global routing instance with
-//     PeerInstance=1 → vrf="default".
-//  3. cbgpPeer3Table (Cisco VRF-aware) — TODO stub.
-//  4. jnxBgpM2PeerTable (Junos VRF-aware) — TODO stub.
-//  5. RFC 4273 BGP4-MIB (no VRF context). Global routing table
-//     only (vrf="default"), IPv4 peers only, 16-bit ASN. Always
-//     works on standards-compliant gear that runs BGP.
+//   - The default VRF, from the first of these that has peers:
+//     ARISTA-BGP4V2-MIB (Arista EOS: IPv6 peers, 32-bit ASNs and
+//     descriptions), cbgpPeer3Table (Cisco, TODO stub),
+//     jnxBgpM2PeerTable (Junos, TODO stub), then RFC 4273 BGP4-MIB
+//     (global table only, IPv4 peers, 16-bit ASN; works on any
+//     standards-compliant gear that runs BGP).
+//   - Every other VRF, through ARISTA-VRF-MIB (Arista EOS): discover
+//     the VRFs, then walk BGP4-MIB once per VRF in that VRF's SNMP
+//     context (`community@vrfname` for v2c, the context name for v3).
+//     This is the only SNMP-accessible source of per-VRF BGP on EOS: no
+//     Arista BGP MIB names the VRF, but every VRF has its own context
+//     with a complete BGP4-MIB view. aristaVrfTable does not list the
+//     default VRF, which is why the default walk always runs.
 //
-// The first walker that returns non-empty wins.
+// When part of the walk fails, WalkBGP returns the peers of the VRFs
+// that were walked in full together with an error naming what failed.
 func (rc *RealClient) WalkBGP(ctx context.Context, target string) ([]BGPPeer, error) {
-	if peers := walkBGPPerVRFArista(ctx, rc.cfg, target); len(peers) > 0 {
-		return peers, nil
+	global, gerr := walkBGPDefault(ctx, rc.cfg, target)
+	if gerr != nil {
+		gerr = fmt.Errorf("default vrf: %w", gerr)
 	}
-	g, err := buildGoSNMP(target, rc.cfg, ctx)
+	named, vrfs, nerr := walkBGPPerVRFArista(ctx, rc.cfg, target)
+	if vrfs > 0 {
+		global = defaultVRFOnly(global)
+	}
+	return append(global, named...), errors.Join(gerr, nerr)
+}
+
+// walkBGPDefault walks the default VRF's peers: the first source in
+// WalkBGP's list that has any.
+func walkBGPDefault(ctx context.Context, cfg Config, target string) ([]BGPPeer, error) {
+	s, err := openSession(ctx, target, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("snmpx: bgp dial %s: %w", target, err)
+		return nil, err
 	}
-	if err := g.Connect(); err != nil {
-		return nil, fmt.Errorf("snmpx: bgp connect %s: %w", target, err)
+	defer s.close()
+	if peers, err := walkAristaBGPV2(s, target); err != nil || len(peers) > 0 {
+		return peers, err
 	}
-	defer g.Conn.Close()
-	if peers := walkAristaBGPV2(g, target); len(peers) > 0 {
+	if peers := walkCiscoBGPPeer3(s, target); len(peers) > 0 {
 		return peers, nil
 	}
-	if peers := walkCiscoBGPPeer3(g, target); len(peers) > 0 {
+	if peers := walkJuniperBGPM2(s, target); len(peers) > 0 {
 		return peers, nil
 	}
-	if peers := walkJuniperBGPM2(g, target); len(peers) > 0 {
-		return peers, nil
+	return walkBGPPeers(s, target)
+}
+
+// defaultVRFOnly drops peers outside the default VRF. ARISTA-BGP4V2-MIB
+// numbers routing instances rather than naming them (see
+// aristaInstanceToVRF); once the VRFs have been walked by name, its
+// other instances would repeat those peers under made-up "vrf-N" names.
+func defaultVRFOnly(peers []BGPPeer) []BGPPeer {
+	out := peers[:0]
+	for _, p := range peers {
+		if p.VRF == VRFDefault {
+			out = append(out, p)
+		}
 	}
-	return walkBGPPeers(g, target)
+	return out
 }
 
 // walkBGPPerVRFArista is the per-VRF context walker for Arista EOS.
@@ -241,22 +283,16 @@ func (rc *RealClient) WalkBGP(ctx context.Context, target string) ([]BGPPeer, er
 //  1. Open a default-context session and walk aristaVrfTable to get
 //     the list of configured VRFs (banctec_bpo, datacenter,
 //     exela_cloud, …).
-//  2. For each VRF, open a fresh session with community = base@vrf
-//     (v2c) and walk RFC 4273 bgpPeerTable. Tag the resulting
-//     BGPPeer rows with the real VRF name and Source="bgp4-vrf".
+//  2. For each VRF, open a fresh session in that VRF's context and
+//     walk RFC 4273 bgpPeerTable. Tag the resulting BGPPeer rows with
+//     the real VRF name and Source="bgp4-vrf".
 //
-// Returns nil when:
-//   - The device doesn't expose ARISTA-VRF-MIB (not an Arista, or
-//     EOS too old). Caller falls through to the next walker.
-//   - aristaVrfTable returns zero rows (single-VRF EOS deployment
-//     with no configured VRFs). Caller falls through.
-//
-// SNMPv3 contexts are not yet supported by this walker — the
-// per-VRF session keeps cfg.Version="v2c" and only mutates the
-// community. v3 would set ContextName on the gosnmp instance
-// instead; tracked as a follow-up. Most EOS deployments use v2c
-// for SNMP today so this covers the common case.
-func walkBGPPerVRFArista(ctx context.Context, cfg Config, target string) []BGPPeer {
+// vrfs is how many VRFs discovery found. It is 0 when the device
+// doesn't expose ARISTA-VRF-MIB (not an Arista, or EOS too old), has
+// no VRFs configured, or discovery failed (then err says so). A VRF
+// whose walk fails is left out of peers and named in err; the others
+// are still returned.
+func walkBGPPerVRFArista(ctx context.Context, cfg Config, target string) (peers []BGPPeer, vrfs int, err error) {
 	// Both v2c and v3 are supported. v2c uses community@vrf
 	// addressing; v3 uses ContextName on the gosnmp session. Bail
 	// only if we don't have credentials of either flavor.
@@ -264,57 +300,64 @@ func walkBGPPerVRFArista(ctx context.Context, cfg Config, target string) []BGPPe
 	case "", "v2c":
 		if cfg.Community == "" {
 			slog.Info("snmp: bgp per-vrf skipped (v2c with no community)", "exporter", target)
-			return nil
+			return nil, 0, nil
 		}
 	case "v3":
 		if cfg.V3Username == "" {
 			slog.Info("snmp: bgp per-vrf skipped (v3 with no username)", "exporter", target)
-			return nil
+			return nil, 0, nil
 		}
 	default:
 		slog.Info("snmp: bgp per-vrf skipped (unsupported version)", "exporter", target, "version", cfg.Version)
-		return nil
+		return nil, 0, nil
 	}
-	vrfs := discoverAristaVRFs(ctx, cfg, target)
+	names, err := discoverAristaVRFs(ctx, cfg, target)
+	if err != nil {
+		return nil, 0, fmt.Errorf("vrf discovery: %w", err)
+	}
 	slog.Info("snmp: bgp per-vrf vrf discovery",
 		"exporter", target,
 		"version", cfg.Version,
-		"vrfs_found", len(vrfs),
-		"vrfs", vrfs,
+		"vrfs_found", len(names),
+		"vrfs", names,
 	)
-	if len(vrfs) == 0 {
-		return nil
-	}
-	var all []BGPPeer
-	for _, vrf := range vrfs {
-		peers := walkVRFContextBGP(ctx, cfg, target, vrf)
+	var errs []error
+	for _, vrf := range names {
+		if vrf == VRFDefault {
+			// The default walk covers it.
+			continue
+		}
+		if ctx.Err() != nil {
+			errs = append(errs, fmt.Errorf("vrf %s: %w", vrf, ctx.Err()))
+			break
+		}
+		vp, err := walkVRFContextBGP(ctx, cfg, target, vrf)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("vrf %s: %w", vrf, err))
+			continue
+		}
 		slog.Info("snmp: bgp per-vrf walked",
 			"exporter", target,
 			"vrf", vrf,
-			"peers", len(peers),
+			"peers", len(vp),
 		)
-		all = append(all, peers...)
+		peers = append(peers, vp...)
 	}
-	return all
+	return peers, len(names), errors.Join(errs...)
 }
 
 // discoverAristaVRFs walks aristaVrfTable in the default context and
 // returns the configured VRF names. The OID suffix of any column
 // under the entry is the VRF name encoded as a length-prefixed
 // SnmpAdminString.
-func discoverAristaVRFs(ctx context.Context, cfg Config, target string) []string {
-	g, err := buildGoSNMP(target, cfg, ctx)
+func discoverAristaVRFs(ctx context.Context, cfg Config, target string) ([]string, error) {
+	s, err := openSession(ctx, target, cfg)
 	if err != nil {
-		slog.Warn("snmp: vrf discovery dial failed", "exporter", target, "err", err)
-		return nil
+		return nil, err
 	}
-	if err := g.Connect(); err != nil {
-		slog.Warn("snmp: vrf discovery connect failed", "exporter", target, "err", err)
-		return nil
-	}
-	defer g.Conn.Close()
+	defer s.close()
 	var names []string
-	walkErr := g.BulkWalk(OIDAristaVrfRoutingStatus, func(pdu gosnmp.SnmpPDU) error {
+	err = s.walk(OIDAristaVrfRoutingStatus, func(pdu gosnmp.SnmpPDU) error {
 		n := strings.TrimPrefix(pdu.Name, ".")
 		if !strings.HasPrefix(n, OIDAristaVrfRoutingStatus+".") {
 			return nil
@@ -327,10 +370,10 @@ func discoverAristaVRFs(ctx context.Context, cfg Config, target string) []string
 		names = append(names, name)
 		return nil
 	})
-	if walkErr != nil {
-		slog.Warn("snmp: vrf discovery walk failed", "exporter", target, "err", walkErr)
+	if err != nil {
+		return nil, err
 	}
-	return names
+	return names, nil
 }
 
 // parseSnmpAdminStringSuffix decodes an OID-encoded SnmpAdminString:
@@ -372,10 +415,9 @@ func parseSnmpAdminStringSuffix(suffix string) (string, bool) {
 // Default VRF queries the device's default context (bare community
 // for v2c, empty ContextName for v3).
 //
-// Errors are silent (return nil): Arista returns "no such object"
-// when there are no BGP peers in a VRF, and we don't want to spam
-// logs for every empty VRF on every poll cycle.
-func walkVRFContextBGP(ctx context.Context, cfg Config, target, vrf string) []BGPPeer {
+// A VRF with no BGP peers has an empty bgpPeerTable, which is not an
+// error; a walk that cannot finish is.
+func walkVRFContextBGP(ctx context.Context, cfg Config, target, vrf string) ([]BGPPeer, error) {
 	scoped := cfg
 	if vrf != VRFDefault {
 		switch cfg.Version {
@@ -387,23 +429,20 @@ func walkVRFContextBGP(ctx context.Context, cfg Config, target, vrf string) []BG
 			scoped.V3Context = vrf
 		}
 	}
-	g, err := buildGoSNMP(target, scoped, ctx)
+	s, err := openSession(ctx, target, scoped)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	if err := g.Connect(); err != nil {
-		return nil
-	}
-	defer g.Conn.Close()
-	peers, err := walkBGPPeers(g, target)
+	defer s.close()
+	peers, err := walkBGPPeers(s, target)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for i := range peers {
 		peers[i].VRF = vrf
 		peers[i].Source = "bgp4-vrf"
 	}
-	return peers
+	return peers, nil
 }
 
 // walkAristaBGPV2 walks aristaBgp4V2PeerTable + aristaBgp4V2PeerEventTimesTable.
@@ -411,14 +450,15 @@ func walkVRFContextBGP(ctx context.Context, cfg Config, target, vrf string) []BG
 // (Unsigned32 instance + InetAddressType + length-prefixed
 // InetAddress). Devices that don't run BGP, or run it without
 // exposing the Arista MIB, return zero rows; the caller then falls
-// through to BGP4-MIB.
+// through to BGP4-MIB. A column that cannot be walked to its end is an
+// error, and no peers are returned.
 //
 // Per the MIB, aristaBgp4V2PeerInstance is "1 for single-instance
 // impls"; vendors number additional VRFs sequentially. The MIB
 // itself doesn't expose names, so we render instance 1 as "default"
 // and others as "vrf-<N>". A friendly-name mapping (instance →
 // operator-supplied VRF label) is a later UX layer.
-func walkAristaBGPV2(g *gosnmp.GoSNMP, target string) []BGPPeer {
+func walkAristaBGPV2(s *session, target string) ([]BGPPeer, error) {
 	type entry struct {
 		instance       uint32
 		addrType       int
@@ -441,17 +481,6 @@ func walkAristaBGPV2(g *gosnmp.GoSNMP, target string) []BGPPeer {
 		return strings.TrimPrefix(n, base+"."), true
 	}
 
-	walk := func(oid string, fn func(suffix string, pdu gosnmp.SnmpPDU)) {
-		_ = g.BulkWalk(oid, func(pdu gosnmp.SnmpPDU) error {
-			suffix, ok := parseSuffix(pdu.Name, oid)
-			if !ok {
-				return nil
-			}
-			fn(suffix, pdu)
-			return nil
-		})
-	}
-
 	ensure := func(suffix string) *entry {
 		if e, ok := by[suffix]; ok {
 			return e
@@ -465,44 +494,61 @@ func walkAristaBGPV2(g *gosnmp.GoSNMP, target string) []BGPPeer {
 		return e
 	}
 
-	walk(OIDAristaBgp4V2PeerState, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
-			e.state = integerValue(pdu)
+	// walk calls fn with the row's entry, for rows whose index parses.
+	walk := func(name, oid string, fn func(e *entry, pdu gosnmp.SnmpPDU)) error {
+		err := s.walk(oid, func(pdu gosnmp.SnmpPDU) error {
+			suffix, ok := parseSuffix(pdu.Name, oid)
+			if !ok {
+				return nil
+			}
+			if e := ensure(suffix); e != nil {
+				fn(e, pdu)
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
-	})
-	if len(by) == 0 {
 		return nil
 	}
-	walk(OIDAristaBgp4V2PeerAdminStatus, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+
+	if err := walk("aristaBgp4V2PeerState", OIDAristaBgp4V2PeerState, func(e *entry, pdu gosnmp.SnmpPDU) {
+		e.state = integerValue(pdu)
+	}); err != nil {
+		return nil, err
+	}
+	if len(by) == 0 {
+		return nil, nil
+	}
+	cols := []struct {
+		name string
+		oid  string
+		fn   func(e *entry, pdu gosnmp.SnmpPDU)
+	}{
+		{"aristaBgp4V2PeerAdminStatus", OIDAristaBgp4V2PeerAdminStatus, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.adminStatus = integerValue(pdu)
-		}
-	})
-	walk(OIDAristaBgp4V2PeerRemoteAs, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+		}},
+		{"aristaBgp4V2PeerRemoteAs", OIDAristaBgp4V2PeerRemoteAs, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.remoteAS = uint32Value(pdu)
-		}
-	})
-	walk(OIDAristaBgp4V2PeerLocalAs, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+		}},
+		{"aristaBgp4V2PeerLocalAs", OIDAristaBgp4V2PeerLocalAs, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.localAS = uint32Value(pdu)
-		}
-	})
-	walk(OIDAristaBgp4V2PeerDescription, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+		}},
+		{"aristaBgp4V2PeerDescription", OIDAristaBgp4V2PeerDescription, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.descr = octetString(pdu)
-		}
-	})
-	walk(OIDAristaBgp4V2PeerFsmEstTime, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+		}},
+		{"aristaBgp4V2PeerFsmEstablishedTime", OIDAristaBgp4V2PeerFsmEstTime, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.fsmEstablished = uint32Value(pdu)
-		}
-	})
-	walk(OIDAristaBgp4V2PeerInUpdElapsed, func(suffix string, pdu gosnmp.SnmpPDU) {
-		if e := ensure(suffix); e != nil {
+		}},
+		{"aristaBgp4V2PeerInUpdatesElapsedTime", OIDAristaBgp4V2PeerInUpdElapsed, func(e *entry, pdu gosnmp.SnmpPDU) {
 			e.inUpdateAge = uint32Value(pdu)
+		}},
+	}
+	for _, c := range cols {
+		if err := walk(c.name, c.oid, c.fn); err != nil {
+			return nil, err
 		}
-	})
+	}
 
 	now := time.Now().UTC()
 	out := make([]BGPPeer, 0, len(by))
@@ -536,7 +582,7 @@ func walkAristaBGPV2(g *gosnmp.GoSNMP, target string) []BGPPeer {
 			Source:          "aristabgp",
 		})
 	}
-	return out
+	return out, nil
 }
 
 // parseAristaBgpV2Index parses an aristaBgp4V2PeerEntry suffix
@@ -610,8 +656,8 @@ func aristaInstanceToVRF(instance uint32) string {
 // doc Phase 2 follow-up section. The mock client emits multi-VRF
 // peers so the UI / alert template / scope filter are exercisable
 // without this real walker landing first.
-func walkCiscoBGPPeer3(g *gosnmp.GoSNMP, target string) []BGPPeer {
-	_ = g
+func walkCiscoBGPPeer3(s *session, target string) []BGPPeer {
+	_ = s
 	_ = target
 	return nil
 }
@@ -620,8 +666,8 @@ func walkCiscoBGPPeer3(g *gosnmp.GoSNMP, target string) []BGPPeer {
 // carries the VRF name. Same status as walkCiscoBGPPeer3 — TODO for a
 // follow-up PR. Returning nil keeps WalkBGP's resolution chain honest:
 // fall through to BGP4-MIB on devices we haven't taught yet.
-func walkJuniperBGPM2(g *gosnmp.GoSNMP, target string) []BGPPeer {
-	_ = g
+func walkJuniperBGPM2(s *session, target string) []BGPPeer {
+	_ = s
 	_ = target
 	return nil
 }

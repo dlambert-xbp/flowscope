@@ -792,7 +792,11 @@ type SNMPInterface struct {
 }
 
 // QueryDeviceInventory returns the freshest SNMP snapshot for an
-// exporter plus all interfaces from the same poll. Returns
+// exporter, with the interfaces of its newest complete walk: the newest
+// poll whose status is "ok". A walk that cannot finish the interface
+// table now writes no interface rows (and before that it wrote
+// incomplete ones), so the freshest poll is not always the one to take
+// them from. IfaceCount counts the interfaces returned. Returns
 // ErrNotFound when SNMP has never walked this device.
 func QueryDeviceInventory(ctx context.Context, conn driver.Conn, exporter netip.Addr) (*DeviceInventory, error) {
 	expIP := toIPv6(exporter)
@@ -822,15 +826,28 @@ LIMIT 1`
 	}
 	inv.Exporter = exporter.Unmap().String()
 
+	// The two tables hold the same walk's time at different precision.
+	// The snmp scheduler inserts the device_inventory row with the time
+	// as a bound parameter, which clickhouse-go writes as whole seconds,
+	// and the interface rows as a batch, which keeps milliseconds. So the
+	// interface rows of a walk are those in the second its inventory row
+	// names, not those at exactly that time. LIMIT 1 BY keeps one row per
+	// interface should two walks of a device ever start in one second.
 	const qi = `
+WITH (
+    SELECT max(polled_at) FROM device_inventory
+    WHERE exporter = ? AND poll_status = 'ok'
+) AS ok_at
 SELECT
     ifindex, if_descr, if_alias, if_type, if_speed_bps, if_mtu,
     if_admin_status, if_oper_status,
     if_in_errors, if_out_errors, if_in_discards, if_out_discards
 FROM device_snmp_interfaces
-WHERE exporter = ? AND polled_at = ?
-ORDER BY ifindex`
-	rows, err := conn.Query(ctx, qi, expIP, inv.PolledAt)
+WHERE exporter = ?
+  AND polled_at >= ok_at AND polled_at < ok_at + INTERVAL 1 SECOND
+ORDER BY ifindex, polled_at DESC
+LIMIT 1 BY ifindex`
+	rows, err := conn.Query(ctx, qi, expIP, expIP)
 	if err != nil {
 		return nil, fmt.Errorf("store: query inventory interfaces: %w", err)
 	}
@@ -846,7 +863,11 @@ ORDER BY ifindex`
 		}
 		inv.Interfaces = append(inv.Interfaces, i)
 	}
-	return &inv, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read inventory interfaces: %w", err)
+	}
+	inv.IfaceCount = uint32(len(inv.Interfaces))
+	return &inv, nil
 }
 
 // DeviceResource is one row of the /api/devices/{exporter}/resources

@@ -38,12 +38,14 @@ type Neighbor struct {
 // resolves lldpRemLocalPortNum (which is the ifIndex) to a human
 // name from the ifTable snapshot we already walked.
 //
-// The walker is deliberately forgiving: vendors disagree on which
-// TLVs they populate, embedded nulls show up in sys_desc, and some
-// devices return SNMP_NOSUCHOBJECT for tables they don't implement.
-// We sanitise on the way out and surface partial rows rather than
-// dropping the whole walk.
-func walkLLDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor, error) {
+// The walker is forgiving about content: vendors disagree on which
+// TLVs they populate, embedded nulls show up in sys_desc, and a device
+// without LLDP simply has no rows. We sanitise on the way out. It is
+// strict about the walk itself: when a column cannot be walked to its
+// end it returns an error and no rows, because a row missing the
+// columns after the failed one would replace a complete row in
+// lldp_neighbors.
+func walkLLDPNeighbors(s *session, portName map[uint32]string) ([]Neighbor, error) {
 	type entry struct {
 		chassisSubtype int
 		chassisRaw     []byte
@@ -89,59 +91,64 @@ func walkLLDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor
 		return tail, lp, true
 	}
 
-	// One column at a time. BulkWalk returns "no such object" as an
-	// error on devices that don't implement LLDP at all — caller
-	// treats that as a soft miss, not a hard failure.
-	missCount := 0
-	walk := func(oid string, fn func(suffix string, lp uint32, pdu gosnmp.SnmpPDU)) error {
-		err := g.BulkWalk(oid, func(pdu gosnmp.SnmpPDU) error {
-			suffix, lp, ok := parseSuffix(pdu.Name, oid)
+	type col struct {
+		name string
+		oid  string
+		fn   func(e *entry, pdu gosnmp.SnmpPDU)
+	}
+	walk := func(c col) error {
+		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
+			suffix, _, ok := parseSuffix(pdu.Name, c.oid)
 			if !ok {
 				return nil
 			}
-			fn(suffix, lp, pdu)
+			c.fn(ensure(suffix), pdu)
 			return nil
 		})
 		if err != nil {
-			missCount++
-			// Soft fail: device probably doesn't speak LLDP.
-			return nil
+			return fmt.Errorf("%s: %w", c.name, err)
 		}
 		return nil
 	}
 
-	_ = walk(OIDLldpRemChassisIdSubtype, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).chassisSubtype = integerValue(pdu)
-	})
-	_ = walk(OIDLldpRemChassisID, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).chassisRaw = octetBytes(pdu)
-	})
-	_ = walk(OIDLldpRemPortIDSubtype, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).portSubtype = integerValue(pdu)
-	})
-	_ = walk(OIDLldpRemPortID, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).portRaw = octetBytes(pdu)
-	})
-	_ = walk(OIDLldpRemPortDesc, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).portDesc = sanitize(octetString(pdu))
-	})
-	_ = walk(OIDLldpRemSysName, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).sysName = sanitize(octetString(pdu))
-	})
-	_ = walk(OIDLldpRemSysDesc, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).sysDesc = sanitize(octetString(pdu))
-	})
-	_ = walk(OIDLldpRemSysCapEnabled, func(suffix string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(suffix).capEnabled = octetBytes(pdu)
-	})
+	// Chassis ID first: a row without one is never kept, so when the
+	// column is empty (no neighbors, or no LLDP-MIB) there is nothing to
+	// walk the other columns for.
+	if err := walk(col{"lldpRemChassisId", OIDLldpRemChassisID, func(e *entry, pdu gosnmp.SnmpPDU) {
+		e.chassisRaw = octetBytes(pdu)
+	}}); err != nil {
+		return nil, err
+	}
+	if len(by) == 0 {
+		return nil, nil
+	}
+	for _, c := range []col{
+		{"lldpRemChassisIdSubtype", OIDLldpRemChassisIdSubtype, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.chassisSubtype = integerValue(pdu)
+		}},
+		{"lldpRemPortIdSubtype", OIDLldpRemPortIDSubtype, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.portSubtype = integerValue(pdu)
+		}},
+		{"lldpRemPortId", OIDLldpRemPortID, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.portRaw = octetBytes(pdu)
+		}},
+		{"lldpRemPortDesc", OIDLldpRemPortDesc, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.portDesc = sanitize(octetString(pdu))
+		}},
+		{"lldpRemSysName", OIDLldpRemSysName, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.sysName = sanitize(octetString(pdu))
+		}},
+		{"lldpRemSysDesc", OIDLldpRemSysDesc, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.sysDesc = sanitize(octetString(pdu))
+		}},
+		{"lldpRemSysCapEnabled", OIDLldpRemSysCapEnabled, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.capEnabled = octetBytes(pdu)
+		}},
+	} {
+		if err := walk(c); err != nil {
+			return nil, err
+		}
+	}
 
 	// Management addresses are sparse and tabled separately; index
 	// the suffix into the same map. The suffix shape is
@@ -149,7 +156,7 @@ func walkLLDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor
 	// match the first three numeric parts back to the rest of the
 	// row, then format the trailing address bytes per addrSubtype
 	// (1=ipv4, 2=ipv6).
-	_ = g.BulkWalk(OIDLldpRemManAddrIfSubtype, func(pdu gosnmp.SnmpPDU) error {
+	err := s.walk(OIDLldpRemManAddrIfSubtype, func(pdu gosnmp.SnmpPDU) error {
 		n := strings.TrimPrefix(pdu.Name, ".")
 		if !strings.HasPrefix(n, OIDLldpRemManAddrIfSubtype+".") {
 			return nil
@@ -187,6 +194,9 @@ func walkLLDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor
 		ent.mgmtAddr = formatMgmtAddr(subtype, raw)
 		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("lldpRemManAddrIfSubtype: %w", err)
+	}
 
 	out := make([]Neighbor, 0, len(by))
 	for suffix, e := range by {
@@ -225,9 +235,10 @@ func walkLLDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor
 // needs.
 //
 // Many devices don't speak CDP — Arista in default mode, every
-// non-Cisco vendor. The walker treats SNMP_NOSUCHOBJECT as a clean
-// "this device doesn't have CDP" signal and returns an empty slice.
-func walkCDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor, error) {
+// non-Cisco vendor. Their walk finds no rows and this returns an empty
+// slice. As with LLDP, a column that cannot be walked to its end is an
+// error and no rows are returned.
+func walkCDPNeighbors(s *session, portName map[uint32]string) ([]Neighbor, error) {
 	type entry struct {
 		deviceID     string
 		devicePort   string
@@ -264,45 +275,60 @@ func walkCDPNeighbors(g *gosnmp.GoSNMP, portName map[uint32]string) ([]Neighbor,
 		return tail, ifIdx, true
 	}
 
-	walk := func(oid string, fn func(suffix string, lp uint32, pdu gosnmp.SnmpPDU)) {
-		_ = g.BulkWalk(oid, func(pdu gosnmp.SnmpPDU) error {
-			suffix, lp, ok := parseSuffix(pdu.Name, oid)
+	type col struct {
+		name string
+		oid  string
+		fn   func(e *entry, pdu gosnmp.SnmpPDU)
+	}
+	walk := func(c col) error {
+		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
+			suffix, _, ok := parseSuffix(pdu.Name, c.oid)
 			if !ok {
 				return nil
 			}
-			fn(suffix, lp, pdu)
+			c.fn(ensure(suffix), pdu)
 			return nil
 		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.name, err)
+		}
+		return nil
 	}
 
-	walk(OIDCdpCacheDeviceID, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).deviceID = sanitize(octetString(pdu))
-	})
-	walk(OIDCdpCacheDevicePort, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).devicePort = sanitize(octetString(pdu))
-	})
-	walk(OIDCdpCachePlatform, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).platform = sanitize(octetString(pdu))
-	})
-	walk(OIDCdpCacheVersion, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).version = sanitize(octetString(pdu))
-	})
-	walk(OIDCdpCacheCapabilities, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).capabilities = octetBytes(pdu)
-	})
-	walk(OIDCdpCacheAddressType, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).addrType = integerValue(pdu)
-	})
-	walk(OIDCdpCacheAddress, func(s string, lp uint32, pdu gosnmp.SnmpPDU) {
-		_ = lp
-		ensure(s).addrRaw = octetBytes(pdu)
-	})
+	// Device ID first: a row without one is never kept, so when the
+	// column is empty there is nothing to walk the other columns for.
+	if err := walk(col{"cdpCacheDeviceId", OIDCdpCacheDeviceID, func(e *entry, pdu gosnmp.SnmpPDU) {
+		e.deviceID = sanitize(octetString(pdu))
+	}}); err != nil {
+		return nil, err
+	}
+	if len(by) == 0 {
+		return nil, nil
+	}
+	for _, c := range []col{
+		{"cdpCacheDevicePort", OIDCdpCacheDevicePort, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.devicePort = sanitize(octetString(pdu))
+		}},
+		{"cdpCachePlatform", OIDCdpCachePlatform, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.platform = sanitize(octetString(pdu))
+		}},
+		{"cdpCacheVersion", OIDCdpCacheVersion, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.version = sanitize(octetString(pdu))
+		}},
+		{"cdpCacheCapabilities", OIDCdpCacheCapabilities, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.capabilities = octetBytes(pdu)
+		}},
+		{"cdpCacheAddressType", OIDCdpCacheAddressType, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.addrType = integerValue(pdu)
+		}},
+		{"cdpCacheAddress", OIDCdpCacheAddress, func(e *entry, pdu gosnmp.SnmpPDU) {
+			e.addrRaw = octetBytes(pdu)
+		}},
+	} {
+		if err := walk(c); err != nil {
+			return nil, err
+		}
+	}
 
 	out := make([]Neighbor, 0, len(by))
 	for suffix, e := range by {
@@ -621,25 +647,33 @@ var (
 // walker writes everything it sees and lets the read path sort it
 // out.
 //
+// When either table cannot be walked to its end it returns an error
+// and no neighbors, so the scheduler keeps the rows it already has
+// rather than overwrite them with incomplete ones.
+//
 // Returns immediately with ctx.Err() if cancelled, so the scheduler's
 // 30s walk timeout still applies cleanly.
 func (rc *RealClient) WalkNeighbors(ctx context.Context, target string, ifTable map[uint32]string) ([]Neighbor, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	g, err := buildGoSNMP(target, rc.cfg, ctx)
+	s, err := openSession(ctx, target, rc.cfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := g.Connect(); err != nil {
-		return nil, fmt.Errorf("snmp connect %s: %w", target, err)
-	}
-	defer g.Conn.Close()
+	defer s.close()
 
-	lldp, _ := walkLLDPNeighbors(g, ifTable)
-	cdp, _ := walkCDPNeighbors(g, ifTable)
-	out := append(lldp, cdp...)
-	return out, nil
+	lldp, err := walkLLDPNeighbors(s, ifTable)
+	if err != nil {
+		return nil, fmt.Errorf("lldp: %w", err)
+	}
+	cdp, err := walkCDPNeighbors(s, ifTable)
+	if err != nil {
+		return nil, fmt.Errorf("cdp: %w", err)
+	}
+	out := make([]Neighbor, 0, len(lldp)+len(cdp))
+	out = append(out, lldp...)
+	return append(out, cdp...), nil
 }
 
 // WalkNeighbors is the Client interface extension. The MockClient
