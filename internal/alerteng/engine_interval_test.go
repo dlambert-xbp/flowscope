@@ -59,7 +59,7 @@ func TestEvaluate_IntervalRuleSkipsAndHolds(t *testing.T) {
 	}
 
 	// Interval elapses: the rule runs again and the alert closes.
-	e.lastEval[keyOwner(rule)] = time.Now().Add(-2 * time.Hour)
+	e.lastEval[keyOwner(rule)] = evalMark{at: time.Now().Add(-2 * time.Hour)}
 	e.evaluate(ctx)
 	if rule.calls != 2 {
 		t.Fatalf("rule calls after interval elapsed = %d, want 2", rule.calls)

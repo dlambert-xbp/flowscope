@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,44 @@ func minIntervalOf(r Rule) time.Duration {
 	return 0
 }
 
+// StampedRule is implemented by rules whose definition can change while
+// the engine runs (InstanceRule). The stamp changes whenever the
+// definition does.
+type StampedRule interface {
+	DefinitionStamp() string
+}
+
+// definitionOf returns r's definition stamp, or "" for rules that never
+// change at runtime.
+func definitionOf(r Rule) string {
+	if sr, ok := r.(StampedRule); ok {
+		return sr.DefinitionStamp()
+	}
+	return ""
+}
+
+// rulesFingerprint identifies a loaded rule set: one entry per rule, its
+// definition stamp (or ID), sorted. Any add, edit, disable or delete of
+// an instance changes it.
+func rulesFingerprint(rules []Rule) string {
+	parts := make([]string, 0, len(rules))
+	for _, r := range rules {
+		if s := definitionOf(r); s != "" {
+			parts = append(parts, s)
+		} else {
+			parts = append(parts, r.ID())
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\n")
+}
+
+// evalMark is when an IntervalRule last ran and which definition ran.
+type evalMark struct {
+	at  time.Time
+	def string
+}
+
 // Engine evaluates Rules on a tick and writes alert_events rows.
 type Engine struct {
 	conn            driver.Conn
@@ -94,10 +133,14 @@ type Engine struct {
 	mu      sync.Mutex
 	rules   []Rule    // guarded by mu
 	version time.Time // max(updated_at) at the time `rules` was last loaded
-	open    map[string]openAlert // guarded by mu; key = instance_id|scope|group_key (or rule_id| when no instance)
+	// fingerprint is rulesFingerprint(rules) for the instance source;
+	// refresh swaps the rules only when it changes. Guarded by mu.
+	fingerprint string
+	open        map[string]openAlert // guarded by mu; key = instance_id|scope|group_key (or rule_id| when no instance)
 	// lastEval records when each IntervalRule (keyed by keyOwner) was
-	// last evaluated, successful or not. Guarded by mu. Lazily created.
-	lastEval map[string]time.Time
+	// last evaluated, successful or not, and which definition ran.
+	// Guarded by mu. Lazily created.
+	lastEval map[string]evalMark
 }
 
 type openAlert struct {
@@ -164,6 +207,7 @@ func (e *Engine) WithInstanceSource(src InstanceSettingsSource, registry Templat
 		e.registry = BuildTemplateRegistry()
 	}
 	e.version = version
+	e.fingerprint = rulesFingerprint(e.rules)
 	return e
 }
 
@@ -179,7 +223,7 @@ func (e *Engine) WithInstanceSource(src InstanceSettingsSource, registry Templat
 func (e *Engine) Run(ctx context.Context) error {
 	e.mu.Lock()
 	e.open = make(map[string]openAlert)
-	e.lastEval = make(map[string]time.Time) // new term: evaluate every rule on the first tick
+	e.lastEval = make(map[string]evalMark) // new term: evaluate every rule on the first tick
 	err := e.bootstrapOpenState(ctx)
 	e.mu.Unlock()
 	if err != nil {
@@ -208,8 +252,10 @@ func (e *Engine) Run(ctx context.Context) error {
 }
 
 // refreshRules reloads from the active settings source and swaps the
-// active rule slice when max(updated_at) has advanced. Called on the
-// refresh ticker; cheap when nothing has changed.
+// active rule slice when it changed: for the instance source, when the
+// set of instance definitions differs (rulesFingerprint); for the legacy
+// source, when max(updated_at) has advanced. Called on the refresh
+// ticker; cheap when nothing has changed.
 //
 // When both an instance source and a legacy source are wired, the
 // instance source wins — the legacy source is read only for callers
@@ -238,7 +284,16 @@ func (e *Engine) refreshRules(ctx context.Context) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !version.After(e.version) {
+	if e.instanceSrc != nil {
+		// max(updated_at) over the enabled rows can't see an instance
+		// being disabled or deleted: the row just leaves the set and the
+		// max doesn't move. Compare the loaded set itself.
+		fp := rulesFingerprint(rules)
+		if fp == e.fingerprint {
+			return
+		}
+		e.fingerprint = fp
+	} else if !version.After(e.version) {
 		return
 	}
 	e.rules = rules
@@ -269,20 +324,24 @@ func (e *Engine) evaluate(ctx context.Context) {
 	// same map: the engine learned nothing new about them either.
 	failedOwners := make(map[string]bool)
 	if e.lastEval == nil {
-		e.lastEval = make(map[string]time.Time)
+		e.lastEval = make(map[string]evalMark)
 	}
 
 	for _, r := range e.rules {
 		if iv := minIntervalOf(r); iv > 0 {
 			owner := keyOwner(r)
-			if last, ok := e.lastEval[owner]; ok && now.Sub(last) < iv {
+			def := definitionOf(r)
+			// The interval throttles re-running the same query; an
+			// edited definition is due at once so the operator's change
+			// takes effect on the next tick, not up to iv later.
+			if last, ok := e.lastEval[owner]; ok && last.def == def && now.Sub(last.at) < iv {
 				failedOwners[owner] = true
 				continue
 			}
 			// Recorded before evaluating so a rule that keeps failing
 			// (e.g. timing out) is also rate-limited, not retried
 			// every tick.
-			e.lastEval[owner] = now
+			e.lastEval[owner] = evalMark{at: now, def: def}
 		}
 		violations, err := r.Evaluate(ctx, e.conn)
 		if err != nil {
