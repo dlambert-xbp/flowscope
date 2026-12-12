@@ -62,6 +62,12 @@ notice immediately if broken:
 10. Flows → Investigate → export CSV downloads the filtered rows; a
     file cut short at the export limit is named and noted as such, even
     when it lands after the view has changed.
+11. Tables sort and resize: Investigate's in/out toggle moves the
+    interface chip (URL and query follow), its headers re-sort on the
+    server, a client-sorted table (Settings → Exporters) flips its rows,
+    a dragged column width survives a reload and a double-click resets
+    it, the Devices rail folds and stays folded across a reload, and
+    saving the first allowlist row asks before turning deny-by-default on.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

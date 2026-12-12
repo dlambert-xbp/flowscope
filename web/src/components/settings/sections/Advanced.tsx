@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, type AdvancedField } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { SectionHeader } from '../Shell'
 import { Banner, LoadError, Section, StyleScope } from '../shared'
 
@@ -53,35 +54,7 @@ export function Advanced() {
               {svc}
             </div>
             <div className="border border-line">
-              <table className="w-full">
-                <thead>
-                  <tr className="border-b border-line bg-raise">
-                    <Th>name</Th>
-                    <Th>env var</Th>
-                    <Th>default</Th>
-                    <Th>description</Th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((f) => (
-                    <tr key={`${svc}-${f.name}`} className="border-b border-line/60">
-                      <td className="px-3 py-1.5 text-[12.5px] text-text">{f.name}</td>
-                      <td className="px-3 py-1.5 text-[12px] font-mono text-faint">
-                        {f.env_var ?? '—'}
-                      </td>
-                      <td className="px-3 py-1.5 text-[12px] font-mono text-dim">
-                        {f.default_text ?? '—'}
-                      </td>
-                      <td
-                        className="px-3 py-1.5 text-[12px] text-faint max-w-[60ch]"
-                        title={f.description}
-                      >
-                        {f.description}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <FieldTable svc={svc} items={items} />
             </div>
           </div>
         ))}
@@ -90,10 +63,52 @@ export function Advanced() {
   )
 }
 
-function Th({ children }: { children?: React.ReactNode }) {
+// FIELD_COLS sorts by what each column shows; "—" (or an empty cell)
+// has no value and sorts last either way.
+const FIELD_COLS: SortColumns<AdvancedField> = {
+  name: (f) => f.name,
+  env_var: (f) => f.env_var || null,
+  default: (f) => f.default_text || null,
+  description: (f) => f.description,
+}
+
+// FieldTable is one service's fields. Each service's table sorts, and
+// keeps its column widths, on its own; until sorted its rows stay in
+// catalogue order.
+function FieldTable({ svc, items }: { svc: string; items: AdvancedField[] }) {
+  const { sortedRows, thProps } = useTableSort(items, FIELD_COLS)
+  // Service names aren't ids ("snmp + api"): kebab-case them.
+  const slug = svc.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'other'
   return (
-    <th className="text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2">
-      {children}
-    </th>
+    <DataTable id={`settings-advanced-${slug}`} className="w-full">
+      <thead>
+        {/* font-mono here: the header cells inherit it. */}
+        <tr className="border-b border-line bg-raise font-mono">
+          <Th {...thProps('name')}>name</Th>
+          <Th {...thProps('env_var')}>env var</Th>
+          <Th {...thProps('default')}>default</Th>
+          <Th {...thProps('description')}>description</Th>
+        </tr>
+      </thead>
+      <tbody>
+        {sortedRows.map((f) => (
+          <tr key={`${svc}-${f.name}`} className="border-b border-line/60">
+            <td className="px-3 py-1.5 text-[12.5px] text-text">{f.name}</td>
+            <td className="px-3 py-1.5 text-[12px] font-mono text-faint">
+              {f.env_var ?? '—'}
+            </td>
+            <td className="px-3 py-1.5 text-[12px] font-mono text-dim">
+              {f.default_text ?? '—'}
+            </td>
+            <td
+              className="px-3 py-1.5 text-[12px] text-faint max-w-[60ch]"
+              title={f.description}
+            >
+              {f.description}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </DataTable>
   )
 }

@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Fragment, useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { HttpError, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
 import type {
   BGPPeerRow,
@@ -25,7 +25,7 @@ import {
   useTimeRange,
   type TimeRange,
 } from '../timeRange'
-import { Th, useTableSort, type SortColumns } from './sortable'
+import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { formatModel } from '../lib/oidModels'
 import {
   UNCATEGORIZED_LABEL,
@@ -44,10 +44,29 @@ const DEVICE_IFACE_COLS: SortColumns<InterfaceRow> = {
   last_seen: (r) => r.last_seen,
 }
 
+// BGP_PEER_COLS sorts a VRF's peer table by what each column shows. A
+// peer with no AFI/SAFI, no description or no recorded state change
+// has no value there, so it sorts last either way.
+const BGP_PEER_COLS: SortColumns<BGPPeerRow> = {
+  peer: (p) => p.peer_addr,
+  remote_asn: (p) => p.peer_asn,
+  state: (p) => p.state,
+  afi_safi: (p) => (p.afi || p.safi ? `${p.afi || '?'}/${p.safi || '?'}` : null),
+  description: (p) => p.peer_description || null,
+  last_change: (p) => (isEpoch(p.last_change_at) ? null : new Date(p.last_change_at).getTime()),
+}
+
 const RAIL_WIDTH_KEY = 'flowscope.devices.railWidth'
 const RAIL_WIDTH_DEFAULT = 280
 const RAIL_WIDTH_MIN = 220
 const RAIL_WIDTH_MAX = 480
+// The device list folds down to a strip this wide that holds only the
+// button unfolding it. Folding leaves the saved width above alone, so
+// unfolding brings the rail back at the width the operator dragged it to.
+const RAIL_COLLAPSED_KEY = 'flowscope.devices.railCollapsed'
+const RAIL_COLLAPSED_WIDTH = 36
+// RAIL_BODY_ID names the device list the rail's fold button controls.
+const RAIL_BODY_ID = 'devices-rail-body'
 
 // URL param holding the currently selected exporter on the Devices
 // tab. Named "device" rather than "exporter" so it doesn't collide
@@ -113,6 +132,27 @@ function useResizableWidth(key: string, def: number, min: number, max: number) {
     document.body.style.userSelect = 'none'
   }
   return { width, onMouseDown }
+}
+
+// useRailCollapsed remembers whether the operator folded the device
+// list away: "1" folded, "0" open. Open by default.
+function useRailCollapsed() {
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1'
+    } catch {
+      // localStorage unavailable (private mode, SSR) — start open
+      return false
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, collapsed ? '1' : '0')
+    } catch {
+      // ignore
+    }
+  }, [collapsed])
+  return [collapsed, setCollapsed] as const
 }
 
 // TwoLine renders a primary value with a smaller, faint secondary
@@ -204,9 +244,18 @@ export function Devices({
     RAIL_WIDTH_MIN,
     RAIL_WIDTH_MAX,
   )
+  // Folding the rail only narrows its column: the Directory stays
+  // mounted, so its filter text and folder state survive, and the
+  // selection, ?device= and the saved width are untouched.
+  const [railCollapsed, setRailCollapsed] = useRailCollapsed()
 
   return (
-    <div className="grid h-full" style={{ gridTemplateColumns: `${rail.width}px 1fr` }}>
+    <div
+      className="grid h-full"
+      style={{
+        gridTemplateColumns: `${railCollapsed ? RAIL_COLLAPSED_WIDTH : rail.width}px 1fr`,
+      }}
+    >
       <Directory
         devices={devices}
         health={healthRows}
@@ -217,6 +266,8 @@ export function Devices({
         healthError={health.error}
         range={range}
         onResizeStart={rail.onMouseDown}
+        railCollapsed={railCollapsed}
+        onRailCollapsedChange={setRailCollapsed}
       />
       <Feature
         exporter={selected}
@@ -332,6 +383,8 @@ function Directory({
   healthError,
   range,
   onResizeStart,
+  railCollapsed,
+  onRailCollapsedChange,
 }: {
   devices: Device[]
   health: ExporterHealthRow[]
@@ -342,6 +395,10 @@ function Directory({
   healthError: Error | null
   range: TimeRange
   onResizeStart: (e: React.MouseEvent) => void
+  // railCollapsed folds the rail to a strip holding only the button
+  // that unfolds it.
+  railCollapsed: boolean
+  onRailCollapsedChange: (collapsed: boolean) => void
 }) {
   const refMs = freshnessRefMs(range)
   const [filter, setFilter] = useState('')
@@ -433,73 +490,115 @@ function Directory({
   }, [])
 
   return (
-    <aside className="relative border-r border-line bg-surface flex flex-col overflow-hidden">
-      <div className="p-3 border-b border-line">
-        <input
-          placeholder="filter exporters…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="w-full h-7 px-2 bg-ink border border-line text-[12.5px] outline-none focus:border-accent"
-        />
-      </div>
-      <div className="overflow-auto">
-        <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
-          <span>exporters</span>
-          <span>
-            {loading ? '…' : error && devices.length === 0 ? '—' : `${filtered.length}/${devices.length}`}
-          </span>
-        </div>
-        {/* A failed list fetch must never read as "no exporters". Rows
-            from the last good fetch (if any) stay below for navigation. */}
-        {error && (
-          <div className="px-3 py-2 text-[12px] font-mono text-crit break-words">
-            error · {error.message}
-            {devices.length > 0 && <span className="text-faint"> · showing last loaded list</span>}
-          </div>
-        )}
-        {healthError && (
-          <div className="px-3 py-2 text-[11px] font-mono text-crit break-words">
-            source badges unavailable · {healthError.message}
-          </div>
-        )}
-        {filtered.length === 0 && !loading && (devices.length > 0 || !error) && (
-          <div data-testid="devices-empty" className="px-3 py-6 text-[12px] font-mono text-dim">
-            {devices.length === 0
-              ? 'no exporters seen in window'
-              : 'no matches'}
-          </div>
-        )}
-        {groups.map((g) => {
-          // Filter forces a group open when it has matches so the
-          // operator never has to expand a folder to see what they
-          // typed. Otherwise respect the persisted collapsed set —
-          // the initial state of which already excludes the selected
-          // device's group, so the highlight is visible on mount.
-          const isCollapsed = !filterActive && collapsed.has(g.name)
-          return (
-            <DirectoryGroup
-              key={g.slug}
-              group={g}
-              collapsed={isCollapsed}
-              onToggle={() => toggleGroup(g.name)}
-              selected={selected}
-              onSelect={onSelect}
-              seconds={rangeSeconds(range)}
-              health={health}
-              refMs={refMs}
-            />
-          )
-        })}
-      </div>
+    <aside
+      data-testid="devices-rail"
+      data-collapsed={railCollapsed ? 'true' : 'false'}
+      className="relative border-r border-line bg-surface flex flex-col overflow-hidden"
+    >
+      {/* Folded, this header is the whole strip. The fold button stays
+          one element in both states (only the input before it comes
+          and goes), so keyboard focus stays on it as the rail folds
+          and unfolds. */}
       <div
-        role="separator"
-        aria-label="Resize directory"
-        aria-orientation="vertical"
-        onMouseDown={onResizeStart}
-        className="absolute top-0 right-0 h-full w-1.5 -mr-[3px] cursor-col-resize z-10 group"
+        className={
+          railCollapsed
+            ? 'py-3 border-b border-line flex justify-center'
+            : 'p-3 border-b border-line flex items-center gap-2'
+        }
       >
-        <div className="h-full w-px ml-auto bg-line group-hover:bg-accent group-active:bg-accent transition-colors" />
+        {!railCollapsed && (
+          <input
+            placeholder="filter exporters…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            className="flex-1 min-w-0 h-7 px-2 bg-ink border border-line text-[12.5px] outline-none focus:border-accent"
+          />
+        )}
+        <button
+          type="button"
+          onClick={() => onRailCollapsedChange(!railCollapsed)}
+          title={
+            railCollapsed
+              ? error || healthError
+                ? 'Expand device list (it has an error to show)'
+                : 'Expand device list'
+              : 'Collapse device list'
+          }
+          aria-label={railCollapsed ? 'Expand device list' : 'Collapse device list'}
+          aria-expanded={!railCollapsed}
+          aria-controls={railCollapsed ? undefined : RAIL_BODY_ID}
+          data-testid={railCollapsed ? 'devices-rail-expand' : 'devices-rail-collapse'}
+          className="relative h-7 w-7 shrink-0 flex items-center justify-center border border-line bg-ink font-mono text-[11px] text-faint hover:text-text focus-visible:text-text focus-visible:border-accent"
+        >
+          <span aria-hidden>{railCollapsed ? '»' : '«'}</span>
+          {railCollapsed && (error || healthError) && (
+            <span aria-hidden className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-crit" data-testid="devices-rail-error-dot" />
+          )}
+        </button>
       </div>
+      {!railCollapsed && (
+        <div id={RAIL_BODY_ID} className="overflow-auto">
+          <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
+            <span>exporters</span>
+            <span>
+              {loading ? '…' : error && devices.length === 0 ? '—' : `${filtered.length}/${devices.length}`}
+            </span>
+          </div>
+          {/* A failed list fetch must never read as "no exporters". Rows
+              from the last good fetch (if any) stay below for navigation. */}
+          {error && (
+            <div className="px-3 py-2 text-[12px] font-mono text-crit break-words">
+              error · {error.message}
+              {devices.length > 0 && <span className="text-faint"> · showing last loaded list</span>}
+            </div>
+          )}
+          {healthError && (
+            <div className="px-3 py-2 text-[11px] font-mono text-crit break-words">
+              source badges unavailable · {healthError.message}
+            </div>
+          )}
+          {filtered.length === 0 && !loading && (devices.length > 0 || !error) && (
+            <div data-testid="devices-empty" className="px-3 py-6 text-[12px] font-mono text-dim">
+              {devices.length === 0
+                ? 'no exporters seen in window'
+                : 'no matches'}
+            </div>
+          )}
+          {groups.map((g) => {
+            // Filter forces a group open when it has matches so the
+            // operator never has to expand a folder to see what they
+            // typed. Otherwise respect the persisted collapsed set —
+            // the initial state of which already excludes the selected
+            // device's group, so the highlight is visible on mount.
+            const isCollapsed = !filterActive && collapsed.has(g.name)
+            return (
+              <DirectoryGroup
+                key={g.slug}
+                group={g}
+                collapsed={isCollapsed}
+                onToggle={() => toggleGroup(g.name)}
+                selected={selected}
+                onSelect={onSelect}
+                seconds={rangeSeconds(range)}
+                health={health}
+                refMs={refMs}
+              />
+            )
+          })}
+        </div>
+      )}
+      {/* Folded, the strip has a fixed width: no drag handle. */}
+      {!railCollapsed && (
+        <div
+          role="separator"
+          aria-label="Resize directory"
+          aria-orientation="vertical"
+          onMouseDown={onResizeStart}
+          className="absolute top-0 right-0 h-full w-1.5 -mr-[3px] cursor-col-resize z-10 group"
+        >
+          <div className="h-full w-px ml-auto bg-line group-hover:bg-accent group-active:bg-accent transition-colors" />
+        </div>
+      )}
     </aside>
   )
 }
@@ -1027,57 +1126,63 @@ function BGPTab({ exporter }: { exporter: string }) {
 }
 
 function BGPPeersTable({ peers }: { peers: BGPPeerRow[] }) {
-  const sorted = [...peers].sort((a, b) => {
-    // Established at the bottom so non-Established peers (the actionable
-    // rows) read first. Within each group, sort by peer_addr for stability.
-    const ae = a.state === 'established' ? 1 : 0
-    const be = b.state === 'established' ? 1 : 0
-    if (ae !== be) return ae - be
-    return a.peer_addr.localeCompare(b.peer_addr)
-  })
+  // Until the operator sorts by a column: Established at the bottom so
+  // non-Established peers (the actionable rows) read first. Within each
+  // group, sort by peer_addr for stability.
+  const byState = useMemo(
+    () =>
+      [...peers].sort((a, b) => {
+        const ae = a.state === 'established' ? 1 : 0
+        const be = b.state === 'established' ? 1 : 0
+        if (ae !== be) return ae - be
+        return a.peer_addr.localeCompare(b.peer_addr)
+      }),
+    [peers],
+  )
+  const { sortedRows, thProps } = useTableSort(byState, BGP_PEER_COLS)
+  // One table per VRF, all under one id: a column width set on one
+  // VRF's table is the width every VRF's table opens with.
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-[12px] font-mono">
-        <thead>
-          <tr className="text-faint text-[10.5px] uppercase tracking-[0.06em] border-b border-line">
-            <th className="text-left py-1 pr-3">peer</th>
-            <th className="text-left py-1 pr-3">remote ASN</th>
-            <th className="text-left py-1 pr-3">state</th>
-            <th className="text-left py-1 pr-3">afi/safi</th>
-            <th className="text-left py-1 pr-3">description</th>
-            <th className="text-left py-1 pr-3">last change</th>
+    <DataTable id="devices-bgp-peers" className="w-full text-[12px] font-mono">
+      <thead>
+        <tr className="text-faint text-[10.5px] uppercase tracking-[0.06em] border-b border-line">
+          <Th {...thProps('peer')}>peer</Th>
+          <Th {...thProps('remote_asn')}>remote ASN</Th>
+          <Th {...thProps('state')}>state</Th>
+          <Th {...thProps('afi_safi')}>afi/safi</Th>
+          <Th {...thProps('description')}>description</Th>
+          <Th {...thProps('last_change')}>last change</Th>
+        </tr>
+      </thead>
+      <tbody>
+        {sortedRows.map((p) => (
+          <tr key={`${p.vrf}_${p.peer_addr}`} className="border-b border-line/50 align-top">
+            <td className="py-1.5 pr-3 text-text">{p.peer_addr}</td>
+            <td className="py-1.5 pr-3 text-dim">AS{p.peer_asn}</td>
+            <td className="py-1.5 pr-3">
+              <span
+                className={`inline-block px-1.5 py-px border text-[10.5px] uppercase tracking-[0.06em] ${
+                  p.state === 'established'
+                    ? 'border-ok text-ok'
+                    : p.state === 'idle'
+                    ? 'border-crit text-crit'
+                    : 'border-warn text-warn'
+                }`}
+              >
+                {p.state}
+              </span>
+            </td>
+            <td className="py-1.5 pr-3 text-faint">
+              {p.afi || '?'}/{p.safi || '?'}
+            </td>
+            <td className="py-1.5 pr-3 text-dim">{p.peer_description || '—'}</td>
+            <td className="py-1.5 pr-3 text-faint">
+              {isEpoch(p.last_change_at) ? '—' : new Date(p.last_change_at).toLocaleString()}
+            </td>
           </tr>
-        </thead>
-        <tbody>
-          {sorted.map((p) => (
-            <tr key={`${p.vrf}_${p.peer_addr}`} className="border-b border-line/50 align-top">
-              <td className="py-1.5 pr-3 text-text">{p.peer_addr}</td>
-              <td className="py-1.5 pr-3 text-dim">AS{p.peer_asn}</td>
-              <td className="py-1.5 pr-3">
-                <span
-                  className={`inline-block px-1.5 py-px border text-[10.5px] uppercase tracking-[0.06em] ${
-                    p.state === 'established'
-                      ? 'border-ok text-ok'
-                      : p.state === 'idle'
-                      ? 'border-crit text-crit'
-                      : 'border-warn text-warn'
-                  }`}
-                >
-                  {p.state}
-                </span>
-              </td>
-              <td className="py-1.5 pr-3 text-faint">
-                {p.afi || '?'}/{p.safi || '?'}
-              </td>
-              <td className="py-1.5 pr-3 text-dim">{p.peer_description || '—'}</td>
-              <td className="py-1.5 pr-3 text-faint">
-                {isEpoch(p.last_change_at) ? '—' : new Date(p.last_change_at).toLocaleString()}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+        ))}
+      </tbody>
+    </DataTable>
   )
 }
 
@@ -1806,15 +1911,9 @@ function InterfacesTab({
   // Default: sort by interface name asc — gives natural ABC order
   // (Ethernet1 < Ethernet2 < … < Ethernet10 < Port-Channel1 < …)
   // because useTableSort uses localeCompare(numeric: true).
-  const { sortedRows, sortKey, sortDir, toggle } = useTableSort(ifaces, DEVICE_IFACE_COLS, {
+  const { sortedRows, thProps } = useTableSort(ifaces, DEVICE_IFACE_COLS, {
     key: 'interface',
     dir: 'asc',
-  })
-  const thProps = (k: string) => ({
-    sortKey: k,
-    active: sortKey === k,
-    dir: sortDir,
-    onToggle: toggle,
   })
   return (
     <div>
@@ -1851,7 +1950,7 @@ function InterfacesTab({
           </div>
         )
       ) : (
-        <table className="w-full table-fixed">
+        <DataTable id="devices-interfaces" className="w-full table-fixed">
           <colgroup>
             <col style={{ width: '34%' }} />
             <col />
@@ -1869,7 +1968,7 @@ function InterfacesTab({
               <Th {...thProps('in_peak')} align="r">in peak</Th>
               <Th {...thProps('out_peak')} align="r">out peak</Th>
               <Th {...thProps('last_seen')} align="r">last seen</Th>
-              <th />
+              <Th />
             </tr>
           </thead>
           <tbody>
@@ -1946,7 +2045,7 @@ function InterfacesTab({
               )
             })}
           </tbody>
-        </table>
+        </DataTable>
       )}
     </div>
   )
