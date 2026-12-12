@@ -4,12 +4,21 @@ import { api, fmt } from '../api'
 import type { RecentFlow } from '../api'
 import type { Filter } from '../filters'
 import { ServiceLabel, useServiceName } from './ServiceLabel'
-import { Th, useTableSort, type SortColumns } from './sortable'
+import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { Hostname } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
 
+// epochMs reads an API timestamp as epoch milliseconds, null when it
+// doesn't parse. The API drops trailing zeros from fractional seconds
+// ("…:05Z", "…:05.25Z", "…:05.5Z"), so as text these don't sort in time
+// order within a second.
+function epochMs(iso: string): number | null {
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? null : t
+}
+
 const FLOW_COLS: SortColumns<RecentFlow> = {
-  observed: (r) => r.observed,
+  observed: (r) => epochMs(r.observed),
   exporter: (r) => r.exporter_name || r.exporter,
   source: (r) => r.source,
   src_dst: (r) => `${r.src_addr}:${r.src_port} ${r.dst_addr}:${r.dst_port}`,
@@ -74,7 +83,8 @@ export function LiveTail({
     staleTime: 0,
   })
   const flows = recent.data?.flows ?? []
-  const { sortedRows, sortKey, sortDir, toggle } = useTableSort(flows, FLOW_COLS, {
+  // Newest first until the operator picks another column.
+  const { sortedRows, thProps } = useTableSort(flows, FLOW_COLS, {
     key: 'observed',
     dir: 'desc',
   })
@@ -91,12 +101,6 @@ export function LiveTail({
       setPulse((n) => n + 1)
     }
   }, [recent.dataUpdatedAt])
-  const thProps = (k: string) => ({
-    sortKey: k,
-    active: sortKey === k,
-    dir: sortDir,
-    onToggle: toggle,
-  })
   return (
     <section>
       <div className="flex items-baseline gap-3 px-4 py-3 border-b border-line">
@@ -183,7 +187,7 @@ export function LiveTail({
                   click any value to filter & investigate
                 </div>
               )}
-              <table className="w-full table-fixed">
+              <DataTable id="flows-live-tail" className="w-full table-fixed">
               <colgroup>
                 <col style={{ width: '110px' }} />
                 <col style={{ width: '160px' }} />
@@ -211,7 +215,7 @@ export function LiveTail({
                   <FlowRow key={i} f={f} onAdd={onAdd} />
                 ))}
               </tbody>
-            </table>
+            </DataTable>
             </>
           )}
         </div>

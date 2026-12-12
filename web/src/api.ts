@@ -317,7 +317,21 @@ export type StorageHealth = {
   device_inventory_rows_estimate: number
 }
 
-export type FlowsListSort = 'observed' | 'bytes' | 'packets'
+// FlowsListSort is what /api/flows/list (and the CSV export) orders the
+// Investigate rows by: one per column of its table, with src and dst
+// for the two ends of the src → dst column. exporter is the SNMP name,
+// then the address; src and dst the address, then the port; service
+// the protocol, then the destination port. Rows that tie come newest
+// first.
+export type FlowsListSort =
+  | 'observed'
+  | 'bytes'
+  | 'packets'
+  | 'exporter'
+  | 'src'
+  | 'dst'
+  | 'proto'
+  | 'service'
 export type FlowsListDir = 'asc' | 'desc'
 
 // FlowsExport is one CSV file from api.exportFlowsCSV: rows data rows,

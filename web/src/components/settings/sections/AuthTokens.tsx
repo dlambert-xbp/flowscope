@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useEffect, useState } from 'react'
 import { api, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
 import {
@@ -109,6 +110,34 @@ function SessionToken() {
 
 /* ----------------------------- API tokens (server) ----------------------------- */
 
+// isRevoked and lastUsedAt read past the zero timestamps the api
+// sends for "not revoked" and "never used".
+function isRevoked(t: APIToken): boolean {
+  return !!t.revoked_at && t.revoked_at !== '0001-01-01T00:00:00Z' && !t.revoked_at.startsWith('1970')
+}
+
+function lastUsedAt(t: APIToken): string | null {
+  const v = t.last_used_at
+  return v && !v.startsWith('0001') && !v.startsWith('1970') ? v : null
+}
+
+// epochMs is an api timestamp as a sort value; a missing or
+// unparseable one is null, which sorts last.
+function epochMs(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(ms) ? null : ms
+}
+
+// Sort values for the token list, each the value its column shows.
+const TOKEN_COLS: SortColumns<APIToken> = {
+  name: (t) => t.name,
+  scope: (t) => t.scope,
+  prefix: (t) => t.prefix,
+  created: (t) => epochMs(t.created_at),
+  last_used: (t) => epochMs(lastUsedAt(t)),
+  state: (t) => (isRevoked(t) ? 'revoked' : 'active'),
+}
+
 function Tokens() {
   const list = useQuery({
     queryKey: ['api-tokens'],
@@ -120,6 +149,7 @@ function Tokens() {
   // Rows only once the list has loaded; a failed (e.g. 403) fetch must
   // not read as "API tokens · 0".
   const rows = list.error ? undefined : list.data?.rows
+  const { sortedRows, thProps } = useTableSort(rows ?? [], TOKEN_COLS)
   return (
     <Section
       eyebrow={`API tokens · ${rows ? (list.data?.count ?? rows.length) : '—'}`}
@@ -148,35 +178,28 @@ function Tokens() {
       )}
       {rows && rows.length > 0 && (
         <div className="border border-line">
-          <table className="w-full">
+          <DataTable id="settings-api-tokens" className="w-full">
             <thead>
-              <tr className="border-b border-line bg-raise">
-                <Th>name</Th>
-                <Th>scope</Th>
-                <Th>prefix</Th>
-                <Th>created</Th>
-                <Th>last used</Th>
-                <Th>state</Th>
+              {/* font-mono here: the header cells inherit it. */}
+              <tr className="border-b border-line bg-raise font-mono">
+                <Th {...thProps('name')}>name</Th>
+                <Th {...thProps('scope')}>scope</Th>
+                <Th {...thProps('prefix')}>prefix</Th>
+                <Th {...thProps('created')}>created</Th>
+                <Th {...thProps('last_used')}>last used</Th>
+                <Th {...thProps('state')}>state</Th>
                 <Th />
               </tr>
             </thead>
             <tbody>
-              {rows.map((t) => (
+              {sortedRows.map((t) => (
                 <TokenRow key={t.id} t={t} />
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
     </Section>
-  )
-}
-
-function Th({ children }: { children?: React.ReactNode }) {
-  return (
-    <th className="text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2">
-      {children}
-    </th>
   )
 }
 
@@ -187,7 +210,8 @@ function TokenRow({ t }: { t: APIToken }) {
     mutationFn: () => api.revokeToken(t.id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['api-tokens'] }),
   })
-  const revoked = !!t.revoked_at && t.revoked_at !== '0001-01-01T00:00:00Z' && !t.revoked_at.startsWith('1970')
+  const revoked = isRevoked(t)
+  const usedAt = lastUsedAt(t)
   return (
     <Fragment>
       <tr className="border-b border-line/60 hover:bg-surface">
@@ -202,9 +226,7 @@ function TokenRow({ t }: { t: APIToken }) {
           {t.created_at?.slice(0, 19).replace('T', ' ')} {t.created_by ? `· ${t.created_by}` : ''}
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {t.last_used_at && !t.last_used_at.startsWith('0001') && !t.last_used_at.startsWith('1970')
-            ? t.last_used_at.slice(0, 19).replace('T', ' ')
-            : 'never'}
+          {usedAt ? usedAt.slice(0, 19).replace('T', ' ') : 'never'}
         </td>
         <td className="px-3 py-1.5">
           {revoked ? <Tag tone="crit">revoked</Tag> : <Tag tone="ok">active</Tag>}

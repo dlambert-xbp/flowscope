@@ -1907,25 +1907,66 @@ LIMIT ?`
 }
 
 // FlowsListSort is the sort dimension for the paginated flows-list
-// endpoint that powers the Flows-tab Investigate panel. Whitelisted
-// server-side so the column can be inlined into ORDER BY safely.
+// endpoint that powers the Flows-tab Investigate panel, one per column
+// of its table. Whitelisted server-side; flowsListOrderBy turns each
+// into fixed ORDER BY keys, so nothing from the request reaches the SQL.
 type FlowsListSort string
 
 const (
 	FlowsListSortObserved FlowsListSort = "observed"
 	FlowsListSortBytes    FlowsListSort = "bytes"
 	FlowsListSortPackets  FlowsListSort = "packets"
+	// FlowsListSortExporter orders by the exporter's SNMP name, then its
+	// address. An exporter SNMP has not named sorts as an empty name:
+	// first ascending, last descending.
+	FlowsListSortExporter FlowsListSort = "exporter"
+	// FlowsListSortSrc and FlowsListSortDst order by address, then port.
+	FlowsListSortSrc   FlowsListSort = "src"
+	FlowsListSortDst   FlowsListSort = "dst"
+	FlowsListSortProto FlowsListSort = "proto"
+	// FlowsListSortService orders by protocol, then destination port:
+	// the pair the Investigate table names the service from.
+	FlowsListSortService FlowsListSort = "service"
 )
 
 func ParseFlowsListSort(s string) FlowsListSort {
-	switch s {
-	case string(FlowsListSortBytes):
-		return FlowsListSortBytes
-	case string(FlowsListSortPackets):
-		return FlowsListSortPackets
+	switch v := FlowsListSort(s); v {
+	case FlowsListSortBytes, FlowsListSortPackets, FlowsListSortExporter,
+		FlowsListSortSrc, FlowsListSortDst, FlowsListSortProto, FlowsListSortService:
+		return v
 	default:
 		return FlowsListSortObserved
 	}
+}
+
+// flowsListOrderBy returns the ORDER BY keys for a sort and direction.
+// Every sort but observed ends with the newest row first, so rows that
+// tie on the sorted column keep one order from page to page.
+func flowsListOrderBy(sort FlowsListSort, dir FlowsListDir) string {
+	d := " ASC"
+	if dir != FlowsListDirAsc {
+		d = " DESC"
+	}
+	var keys string
+	switch sort {
+	case FlowsListSortBytes:
+		keys = "f.bytes" + d
+	case FlowsListSortPackets:
+		keys = "f.packets" + d
+	case FlowsListSortExporter:
+		keys = "exporter_name" + d + ", f.exporter" + d
+	case FlowsListSortSrc:
+		keys = "f.src_addr" + d + ", f.src_port" + d
+	case FlowsListSortDst:
+		keys = "f.dst_addr" + d + ", f.dst_port" + d
+	case FlowsListSortProto:
+		keys = "f.proto" + d
+	case FlowsListSortService:
+		keys = "f.proto" + d + ", f.dst_port" + d
+	default:
+		return "f.observed" + d
+	}
+	return keys + ", f.observed DESC"
 }
 
 // FlowsListDir is the sort direction for QueryFlowsList. Whitelisted
@@ -2015,7 +2056,7 @@ SELECT
 FROM flows AS f
 LEFT JOIN inv ON f.exporter = inv.exporter
 WHERE ` + whereSQL + `
-ORDER BY f.` + string(sort) + ` ` + string(dir)
+ORDER BY ` + flowsListOrderBy(sort, dir)
 }
 
 // scanFlowsListRow reads one row of flowsListSQL.

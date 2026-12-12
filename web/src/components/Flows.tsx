@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, fmt, saveFile } from '../api'
 import type {
   FlowsListDir,
@@ -23,6 +23,7 @@ import { LiveTail } from './LiveTail'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
+import { ColumnResizer, DataTable, Th, useResizable } from './sortable'
 
 // Flows tab — page chrome:
 //   Live tail (collapsible, expanded by default)
@@ -278,6 +279,7 @@ export function FlowsTopN({
         sortBy={sortBy}
         topN={topN}
         onAdd={add}
+        onRemove={f.remove}
         onDrill={setDrill}
       />
       <FlowDrawer
@@ -618,6 +620,15 @@ function DeviceInput({
 
 /* ----------------------------- Interface picker ----------------------------- */
 
+// IfaceKey is the filter key an interface is chipped under: the
+// interface the flow entered by (in) or left by (out).
+type IfaceKey = 'input_ifindex' | 'output_ifindex'
+
+const IFACE_KEY_LABELS: Record<IfaceKey, string> = {
+  input_ifindex: 'in iface',
+  output_ifindex: 'out iface',
+}
+
 // InterfacePicker is the prominent Interface field. It resolves an
 // interface name (if_descr or if_alias substring match) against the
 // SNMP-walked inventory of the selected exporter and chips the
@@ -640,10 +651,10 @@ function InterfacePicker({
   onClear: (k: FilterKey) => void
 }) {
   const [text, setText] = useState('')
-  // Default to output (egress) — the more common spike-investigation
-  // lens. Operator can flip to ingress before submit.
-  const [direction, setDirection] =
-    useState<'output_ifindex' | 'input_ifindex'>('output_ifindex')
+  // Direction of the next pick. Default to output (egress) — the more
+  // common spike-investigation lens. Operator can flip to ingress
+  // before submit.
+  const [pickDirection, setPickDirection] = useState<IfaceKey>('output_ifindex')
   const [open, setOpen] = useState(false)
   const inv = useQuery({
     queryKey: ['device-inventory', exporter ?? ''],
@@ -664,22 +675,48 @@ function InterfacePicker({
         )
         .slice(0, 12)
     : ifaces.slice(0, 12)
+  // The in/out toggle shows the direction of the interface chip when
+  // exactly one is set, and flipping it moves that chip to the other
+  // direction: the same interface, matched as ingress instead of
+  // egress or the reverse. With neither set it picks the direction of
+  // the next pick; with both (rare) it picks which chip shows here.
+  // A chip for the shown direction replaces the input (confirmed-
+  // selection mode); without one, the input is editable.
+  const inChip = existing.find((x) => x.key === 'input_ifindex')
+  const outChip = existing.find((x) => x.key === 'output_ifindex')
+  const chipped: IfaceKey | null =
+    inChip && !outChip ? 'input_ifindex' : outChip && !inChip ? 'output_ifindex' : null
+  const direction: IfaceKey = chipped ?? pickDirection
+  const directionChip = direction === 'input_ifindex' ? inChip : outChip
+  const chooseDirection = (next: IfaceKey) => {
+    setPickDirection(next)
+    if (chipped && chipped !== next && directionChip) {
+      // Both are updates to the one chip list, so they land in a
+      // single render and a single URL write.
+      onClear(chipped)
+      onSubmit({
+        key: next,
+        value: directionChip.value,
+        label: directionChip.label,
+        keyLabel: IFACE_KEY_LABELS[next],
+      })
+    }
+  }
+  const clearChip = () => {
+    // Keep the toggle on this direction once its chip goes.
+    setPickDirection(direction)
+    onClear(direction)
+  }
   const submit = (i: { ifindex: number; if_descr: string; if_alias: string }) => {
     onSubmit({
       key: direction,
       value: String(i.ifindex),
       label: i.if_descr || i.if_alias || `ifindex ${i.ifindex}`,
-      keyLabel: direction === 'input_ifindex' ? 'in iface' : 'out iface',
+      keyLabel: IFACE_KEY_LABELS[direction],
     })
     setText('')
     setOpen(false)
   }
-  // Confirmed-selection mode for the active direction. If both
-  // directions are chipped (rare), each shows; if neither, the input
-  // is editable.
-  const inChip = existing.find((x) => x.key === 'input_ifindex')
-  const outChip = existing.find((x) => x.key === 'output_ifindex')
-  const directionChip = direction === 'input_ifindex' ? inChip : outChip
   const labelText = exporter
     ? exporterName
       ? `interface name (on ${exporterName})`
@@ -693,15 +730,17 @@ function InterfacePicker({
       <div className="inline-flex border border-line overflow-hidden">
         <DirectionToggle
           active={direction === 'input_ifindex'}
-          onClick={() => setDirection('input_ifindex')}
+          onClick={() => chooseDirection('input_ifindex')}
           disabled={!exporter}
+          testId="filter-iface-dir-in"
         >
           in
         </DirectionToggle>
         <DirectionToggle
           active={direction === 'output_ifindex'}
-          onClick={() => setDirection('output_ifindex')}
+          onClick={() => chooseDirection('output_ifindex')}
           disabled={!exporter}
+          testId="filter-iface-dir-out"
         >
           out
         </DirectionToggle>
@@ -713,7 +752,7 @@ function InterfacePicker({
           </span>
           <button
             type="button"
-            onClick={() => onClear(direction)}
+            onClick={clearChip}
             aria-label="clear interface"
             className="text-faint hover:text-crit text-[12px] leading-none px-1"
           >
@@ -777,11 +816,13 @@ function DirectionToggle({
   active,
   onClick,
   disabled,
+  testId,
   children,
 }: {
   active: boolean
   onClick: () => void
   disabled?: boolean
+  testId: string
   children: ReactNode
 }) {
   return (
@@ -789,6 +830,8 @@ function DirectionToggle({
       type="button"
       onClick={onClick}
       disabled={disabled}
+      aria-pressed={active}
+      data-testid={testId}
       className={`font-mono text-[11px] px-2 py-1 ${
         active
           ? 'bg-accent-wash text-text'
@@ -1175,6 +1218,7 @@ function ActivePanel({
   sortBy,
   topN,
   onAdd,
+  onRemove,
   onDrill,
 }: {
   tab: TabId
@@ -1184,6 +1228,9 @@ function ActivePanel({
   sortBy: TopNSort
   topN: number
   onAdd: (f: Filter) => void
+  // onRemove lets the Top interfaces [in]/[out] pivots swap a chip for
+  // the other direction rather than add to it.
+  onRemove: FilterAPI['remove']
   onDrill: (d: FlowDrillDown) => void
 }) {
   return (
@@ -1247,6 +1294,7 @@ function ActivePanel({
         <InterfacesList
           qs={qs}
           onAdd={onAdd}
+          onRemove={onRemove}
           onDrill={onDrill}
           range={range}
           rangeKey={rangeKey}
@@ -1586,7 +1634,16 @@ function ConversationsList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }
   )
 }
 
-function InterfacesList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: ListBase) {
+function InterfacesList({
+  qs,
+  onAdd,
+  onRemove,
+  onDrill,
+  range,
+  rangeKey,
+  sortBy,
+  topN,
+}: ListBase & { onRemove: FilterAPI['remove'] }) {
   const q = useQuery({
     queryKey: ['top-interfaces', qs.toString(), rangeKey, sortBy, topN],
     queryFn: () => api.topInterfaces(qs, range, topN, sortBy),
@@ -1603,7 +1660,7 @@ function InterfacesList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: L
       <Rows
         rows={q.data?.rows ?? []}
         keyOf={(r: TopInterface) => `${r.exporter}_${r.ifindex}`}
-        renderLeft={(r) => <InterfaceLeft r={r} onAdd={onAdd} />}
+        renderLeft={(r) => <InterfaceLeft r={r} qs={qs} onAdd={onAdd} onRemove={onRemove} />}
         valueOf={(r) => valueOfRow(sortBy, r)}
         renderRight={(r) => <InterfaceRight r={r} sortBy={sortBy} />}
         drillFor={(r) => {
@@ -1637,7 +1694,18 @@ function InterfacesList({ qs, onAdd, onDrill, range, rangeKey, sortBy, topN }: L
 // FilterTriggers that pivot the rest of the page to ingress-only or
 // egress-only traffic on this ifindex. Stacked label on top mirrors
 // the Devices tab's TwoLine pattern.
-function InterfaceLeft({ r, onAdd }: { r: TopInterface; onAdd: (f: Filter) => void }) {
+function InterfaceLeft({
+  r,
+  qs,
+  onAdd,
+  onRemove,
+}: {
+  r: TopInterface
+  // qs is the filter set the panel's rows answer to.
+  qs: URLSearchParams
+  onAdd: (f: Filter) => void
+  onRemove: FilterAPI['remove']
+}) {
   const exp = labelExporter(r)
   const ifLbl = labelInterface(r)
   const ifValue = String(r.ifindex)
@@ -1645,7 +1713,16 @@ function InterfaceLeft({ r, onAdd }: { r: TopInterface; onAdd: (f: Filter) => vo
   // An ifindex only identifies an interface per exporter (ifindex 1
   // exists on every device), so the [in]/[out] pivots also pin this
   // row's exporter — the same pair the row's drill-down applies.
+  // With that exporter pinned, a chip for the other direction holding
+  // this ifindex names this same interface, and traffic that both
+  // entered and left by it is almost always none: the pivot moves that
+  // chip to this direction instead of adding a second. A chip for
+  // another interface stays, so [in] here beside an out-iface chip
+  // still narrows to traffic crossing between the two. The updates
+  // all land in one render, so the URL is written once.
   const addIface = (f: Filter) => {
+    const other: FilterKey = f.key === 'input_ifindex' ? 'output_ifindex' : 'input_ifindex'
+    if (qs.get(other) === ifValue) onRemove(other, ifValue)
     onAdd({ key: 'exporter', value: r.exporter, label: r.sys_name || undefined })
     onAdd(f)
   }
@@ -1890,6 +1967,15 @@ function TopServiceLeft({ r, onAdd }: { r: TopService; onAdd: (f: Filter) => voi
 const PAGE_SIZE_OPTIONS = [50, 100, 200] as const
 const COLLAPSE_KEY = 'flowscope.investigate.collapsed'
 
+// A first click on time, packets or bytes sorts newest / largest
+// first; on any other column, A→Z (lowest first). A second click flips
+// it.
+const DESC_FIRST: ReadonlySet<FlowsListSort> = new Set<FlowsListSort>([
+  'observed',
+  'packets',
+  'bytes',
+])
+
 type ExportState =
   | { kind: 'idle' }
   | { kind: 'busy' }
@@ -1991,11 +2077,11 @@ function ExportCSV({
 }
 
 // Investigate is the bottom panel of the Flows tab. Paginated,
-// server-sorted (observed / bytes / packets), filtered through the
-// same chip set as the Top panels above. Click any cell value to add
-// or replace a chip — the page scrolls back to the top of Investigate
-// after a chip change so you don't lose context to a stale page
-// number.
+// server-sorted by any column (the src → dst column by either end),
+// with resizable columns, and filtered through the same chip set as
+// the Top panels above. Click any cell value to add or replace a chip
+// — the page scrolls back to the top of Investigate after a chip
+// change so you don't lose context to a stale page number.
 function Investigate({
   qs,
   range,
@@ -2062,9 +2148,10 @@ function Investigate({
       setDir((d) => (d === 'asc' ? 'desc' : 'asc'))
     } else {
       setSort(k)
-      setDir('desc')
+      setDir(DESC_FIRST.has(k) ? 'desc' : 'asc')
     }
   }
+  const sorting = { active: sort, dir, onToggle: cycleSort }
 
   // j/k row navigation. The highlighted index is reset whenever the
   // result set changes shape (filters, page, sort) so we don't carry
@@ -2120,6 +2207,9 @@ function Investigate({
         viaKey.current = true
         setHighlight((h) => (h - 1 + flows.length) % flows.length)
       } else if (e.key === 'Enter') {
+        // Enter on a focused control (a sort button, page button or
+        // resize handle) activates that control, not the row.
+        if (ae && ae.closest('button, a, [role="separator"]')) return
         const f = flows[highlight]
         if (!f) return
         e.preventDefault()
@@ -2195,7 +2285,7 @@ function Investigate({
               no flows match these filters in the window
             </div>
           ) : (
-            <table className="w-full table-fixed">
+            <DataTable id="flows-investigate" className="w-full table-fixed">
               <colgroup>
                 <col style={{ width: '110px' }} />
                 <col style={{ width: '240px' }} />
@@ -2208,37 +2298,29 @@ function Investigate({
               </colgroup>
               <thead>
                 <tr>
+                  <ServerTh sorts={[{ key: 'observed', label: 'time' }]} {...sorting} />
+                  <ServerTh sorts={[{ key: 'exporter', label: 'exporter' }]} {...sorting} />
                   <ServerTh
-                    sortKey="observed"
-                    active={sort}
-                    dir={dir}
-                    onToggle={cycleSort}
-                  >
-                    time
-                  </ServerTh>
-                  <th>exporter</th>
-                  <th>src → dst</th>
-                  <th>proto</th>
-                  <th>service</th>
+                    sorts={[
+                      { key: 'src', label: 'src' },
+                      { key: 'dst', label: 'dst' },
+                    ]}
+                    {...sorting}
+                  />
+                  <ServerTh sorts={[{ key: 'proto', label: 'proto' }]} {...sorting} />
                   <ServerTh
-                    sortKey="packets"
-                    active={sort}
-                    dir={dir}
-                    onToggle={cycleSort}
-                    align="r"
-                  >
-                    packets
-                  </ServerTh>
-                  <ServerTh
-                    sortKey="bytes"
-                    active={sort}
-                    dir={dir}
-                    onToggle={cycleSort}
-                    align="r"
-                  >
-                    bytes
-                  </ServerTh>
-                  <th />
+                    sorts={[
+                      {
+                        key: 'service',
+                        label: 'service',
+                        title: 'Sort by protocol, then destination port',
+                      },
+                    ]}
+                    {...sorting}
+                  />
+                  <ServerTh sorts={[{ key: 'packets', label: 'packets' }]} align="r" {...sorting} />
+                  <ServerTh sorts={[{ key: 'bytes', label: 'bytes' }]} align="r" {...sorting} />
+                  <Th />
                 </tr>
               </thead>
               <tbody>
@@ -2255,7 +2337,7 @@ function Investigate({
                   />
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           )}
           <div className="flex items-center gap-3 px-4 py-2.5 border-t border-line bg-ink">
             <span className="font-mono text-[11px] text-dim tabular">
@@ -2403,35 +2485,66 @@ function InvestigateRow({
   )
 }
 
+// ServerSort is one sort button in an Investigate header cell: the
+// order the server returns the rows in, and the button's text.
+type ServerSort = { key: FlowsListSort; label: string; title?: string }
+
+// ServerTh is a header cell of the server-sorted Investigate table. Each
+// of sorts is a button (data-testid investigate-sort-<key>) ordering the
+// rows by it; the src → dst column holds two, joined by an arrow. Inside
+// a DataTable the cell also carries a column-resize handle.
 function ServerTh({
-  sortKey,
+  sorts,
   active,
   dir,
   onToggle,
   align,
-  children,
 }: {
-  sortKey: FlowsListSort
+  sorts: readonly ServerSort[]
   active: FlowsListSort
   dir: FlowsListDir
   onToggle: (k: FlowsListSort) => void
   align?: 'r'
-  children: ReactNode
 }) {
-  const isActive = active === sortKey
+  const resizable = useResizable()
+  const sorted = sorts.some((s) => s.key === active)
+  const className =
+    [align === 'r' ? 'r' : '', resizable ? 'th-resizable' : ''].filter(Boolean).join(' ') ||
+    undefined
+  // A lone button fills its cell (.th-sort); side by side, each takes
+  // only the width of its text.
+  const fit = sorts.length > 1 ? { width: 'auto' } : undefined
   return (
-    <th className={align === 'r' ? 'r' : undefined}>
-      <button
-        type="button"
-        onClick={() => onToggle(sortKey)}
-        data-testid={`investigate-sort-${sortKey}`}
-        className={`th-sort ${align === 'r' ? 'th-sort-r' : ''} ${isActive ? 'is-active' : ''}`}
-      >
-        <span>{children}</span>
-        <span className="th-arrow" aria-hidden>
-          {isActive ? (dir === 'asc' ? '▲' : '▼') : '↕'}
-        </span>
-      </button>
+    <th
+      className={className}
+      aria-sort={sorted ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+    >
+      {sorts.map((s, i) => {
+        const isActive = active === s.key
+        return (
+          <Fragment key={s.key}>
+            {i > 0 && (
+              <span aria-hidden className="mx-1.5">
+                →
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onToggle(s.key)}
+              data-testid={`investigate-sort-${s.key}`}
+              title={s.title}
+              style={fit}
+              className={`th-sort ${align === 'r' ? 'th-sort-r' : ''} ${isActive ? 'is-active' : ''}`}
+            >
+              <span>{s.label}</span>
+              <span className="th-arrow" aria-hidden>
+                {isActive ? (dir === 'asc' ? '▲' : '▼') : '↕'}
+              </span>
+            </button>
+          </Fragment>
+        )
+      })}
+      <ColumnResizer />
     </th>
   )
 }

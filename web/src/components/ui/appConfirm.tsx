@@ -60,7 +60,7 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       <Dialog open={!!state} onClose={() => close(false)} title={state?.opts.title} width={460}>
         {state?.opts.body && (
-          <div className="text-[13px] text-text leading-[1.55] mb-4">
+          <div className="text-[13px] text-text leading-[1.55] mb-4" data-testid="app-confirm-body">
             {state.opts.body}
           </div>
         )}
@@ -68,6 +68,7 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => close(false)}
+            data-testid="app-confirm-cancel"
             className="font-mono text-[11px] uppercase tracking-[0.06em] px-3 py-1.5 border border-line text-dim hover:text-text"
           >
             {state?.opts.cancelLabel ?? 'cancel'}
@@ -75,6 +76,7 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => close(true)}
+            data-testid="app-confirm-ok"
             className={`font-mono text-[11px] uppercase tracking-[0.06em] px-3 py-1.5 border ${toneClass}`}
           >
             {state?.opts.confirmLabel ?? 'confirm'}
