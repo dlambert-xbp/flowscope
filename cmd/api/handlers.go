@@ -750,38 +750,49 @@ func (h *handlers) alertSummary(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s)
 }
 
-// ackAlert marks one alert as acknowledged.
+// ackAlert marks one opened alert as acknowledged.
 //
 //	POST /api/alerts/{id}/ack
+//
+// 409 when the alert is not opened (already acknowledged or closed).
 func (h *handlers) ackAlert(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	actor := actorFromRequest(r)
 	if err := store.AckAlert(r.Context(), h.conn, id, actor); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "alert not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAlertActionError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "state": "acknowledged"})
 }
 
-// closeAlert closes one alert manually.
+// closeAlert closes one opened or acknowledged alert manually.
 //
 //	POST /api/alerts/{id}/close
+//
+// 409 when the alert is already closed.
 func (h *handlers) closeAlert(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	actor := actorFromRequest(r)
 	if err := store.CloseAlert(r.Context(), h.conn, id, actor); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "alert not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeAlertActionError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "state": "closed"})
+}
+
+// writeAlertActionError maps an ack / close failure to its status: 404
+// for an unknown id, 409 when the alert is not in a state the action
+// applies to (acknowledging an alert that is already acknowledged or
+// closed, closing a closed one), 500 otherwise.
+func writeAlertActionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "alert not found")
+	case errors.Is(err, store.ErrAlertNotOpen):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 // actorFromRequest pulls the operator identity. With OIDC the actor

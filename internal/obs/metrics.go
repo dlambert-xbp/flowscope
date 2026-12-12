@@ -379,4 +379,39 @@ var (
 		},
 		[]string{"rule"},
 	)
+
+	// AlertWriteFailuresTotal counts alert_events batches the engine
+	// failed to write (one per failed tick). The engine leaves its
+	// in-memory state as it was, so the next tick writes the same opens
+	// and closes again; a sustained rate means alerts are not reaching
+	// the ledger, the UI or the notifier.
+	AlertWriteFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_alert_write_failures_total",
+			Help: "Alert engine ticks whose alert_events batch failed to write; the opens and closes are retried on the next tick.",
+		},
+	)
+
+	// AlertOperatorReadFailuresTotal counts ticks the engine skipped
+	// because it could not read the operator closes from alert_events.
+	// Evaluating without them could auto-close, and notify again, an
+	// alert an operator has just closed, so the tick waits.
+	AlertOperatorReadFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_alert_operator_read_failures_total",
+			Help: "Alert engine ticks skipped because operator closes could not be read from alert_events.",
+		},
+	)
+
+	// AlertBootstrapFailuresTotal counts failed attempts to rebuild the
+	// engine's open alerts from alert_events at the start of a
+	// leadership term. The engine evaluates nothing until a rebuild
+	// succeeds (it retries every tick): evaluating without it would
+	// re-open, and notify again, every alert already open.
+	AlertBootstrapFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_alert_bootstrap_failures_total",
+			Help: "Failed attempts to restore open alerts from alert_events at the start of a leadership term; the engine does not evaluate until one succeeds.",
+		},
+	)
 )

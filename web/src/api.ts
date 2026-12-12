@@ -192,11 +192,15 @@ export type NeighborsResponse = {
   neighbors: Neighbor[]
 }
 
+// Alert is one alert's current state. state is never 'heartbeat': the
+// list reports the newest transition, and an alert still firing reads
+// as 'opened'. id hashes (instance_id, scope, group_key).
 export type Alert = {
   id: string
+  instance_id: string
   rule_id: string
   severity: 'critical' | 'warning' | 'info'
-  state: 'opened' | 'heartbeat' | 'closed' | 'acknowledged'
+  state: 'opened' | 'closed' | 'acknowledged'
   scope: string
   scope_display: string // SNMP-enriched human form; falls back to scope when empty
   group_key: string
@@ -871,6 +875,26 @@ async function getJSON<T>(url: string): Promise<T> {
   return (await r.json()) as T
 }
 
+// alertAction POSTs an alert ack or close. A failure rejects with an
+// HttpError whose message carries the server's reason.
+async function alertAction(id: string, action: 'ack' | 'close'): Promise<unknown> {
+  const r = await fetch(`/api/alerts/${encodeURIComponent(id)}/${action}`, {
+    method: 'POST',
+    headers: authHeaders(false),
+  })
+  if (!r.ok) {
+    let reason = r.statusText
+    try {
+      const body = (await r.json()) as { error?: string }
+      if (body.error) reason = body.error
+    } catch {
+      // Not JSON: keep the status text.
+    }
+    throw new HttpError(`${action} → ${r.status}: ${reason}`, r.status)
+  }
+  return r.json()
+}
+
 // authHeaders builds the headers a read-tier POST (alert ack/close,
 // SNMP test/walk) needs: optional Content-Type plus the saved
 // X-Auth-Token if present. Centralised so every fetch in this file
@@ -1091,22 +1115,11 @@ export const api = {
   alertSummary: () => getJSON<AlertSummary>(`/api/alerts/summary`),
   alertDetail: (id: string) =>
     getJSON<AlertDetail>(`/api/alerts/${encodeURIComponent(id)}`),
-  ackAlert: (id: string) =>
-    fetch(`/api/alerts/${encodeURIComponent(id)}/ack`, {
-      method: 'POST',
-      headers: authHeaders(false),
-    }).then((r) => {
-      if (!r.ok) throw new Error(`ack ${id} → ${r.status}`)
-      return r.json()
-    }),
-  closeAlert: (id: string) =>
-    fetch(`/api/alerts/${encodeURIComponent(id)}/close`, {
-      method: 'POST',
-      headers: authHeaders(false),
-    }).then((r) => {
-      if (!r.ok) throw new Error(`close ${id} → ${r.status}`)
-      return r.json()
-    }),
+  // ackAlert / closeAlert reject with an HttpError carrying the status:
+  // 409 means the alert is no longer in a state the action applies to
+  // (someone else acknowledged or closed it, or the engine closed it).
+  ackAlert: (id: string) => alertAction(id, 'ack'),
+  closeAlert: (id: string) => alertAction(id, 'close'),
   listCredentials: () =>
     getJSON<{ count: number; credentials: SNMPCredential[] }>(
       `/api/snmp/credentials`,

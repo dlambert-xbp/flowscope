@@ -1,0 +1,586 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"sort"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+)
+
+// ErrAlertNotOpen is returned by AckAlert and CloseAlert when the alert
+// is not in a state the transition applies to: only an opened alert can
+// be acknowledged, and only an opened or acknowledged one closed. The
+// api maps it to 409 Conflict.
+var ErrAlertNotOpen = errors.New("store: alert is not open")
+
+// AlertStateCTE defines alert_state, the current state of every alert
+// in the alert_events ledger: one row per alert. It is the one
+// definition of alert state: the alert list, summary, detail, the
+// ack/close lookup and the alert engine's bootstrap (internal/alerteng)
+// all read it, so they cannot disagree. Use it as
+//
+//	"WITH " + AlertStateCTE + " SELECT … FROM alert_state …"
+//
+// An alert is keyed by (owner, scope, group_key). owner is the instance
+// that fired it (instance_id); rows written before instances existed,
+// and by the pre-instance api, carry an empty instance_id and belong to the
+// seed instance of their rule (seed_<rule_id>) — the same bridge the
+// engine applies. Two instances of one template that fire for the same
+// scope and group_key are two alerts.
+//
+// Columns:
+//
+//   - id: cityHash64(owner|scope|group_key); the api renders it as
+//     16-char hex (%016x) and looks it up with
+//     reinterpretAsUInt64(reverse(unhex(?))).
+//   - rule_id: the template, from the newest row that names one (the
+//     pre-fix engine wrote close rows for inst_ owners with an empty
+//     rule_id).
+//   - state: opened | acknowledged | closed. The episode's state comes
+//     from the newest opened or closed row; it reads acknowledged when
+//     that row is an opened one and an acknowledged row is newer than
+//     it. An ack that lands after the episode closed (a race with the
+//     engine's close, or a clock running ahead) is ignored rather than
+//     bringing the closed episode back. Heartbeats are evidence the
+//     condition still holds, not transitions, so they never overwrite
+//     an ack or a close. A key with heartbeats only (its opened row aged
+//     out under the TTL) reads as opened, or acknowledged when an ack
+//     row is left.
+//   - actor: who made that transition ('engine' or the operator).
+//   - severity, title, body, runbook, labels: from the newest row the
+//     engine wrote while the condition held (opened or heartbeat), so a
+//     closed alert still reads as what fired; the newest row of any
+//     kind when there is none.
+//   - opened_at: the newest opened row (the current or last episode),
+//     or the oldest row when no opened row is left.
+//   - last_active_at: the newest row of any kind.
+//   - last_transition_at: the row state was read from (1970 when none).
+//
+// Only keys the engine has written a row for are alerts. The pre-instance
+// api wrote its acks and closes with an empty instance_id and the
+// template as rule_id, also for alerts an operator-created instance
+// (inst_…) fired, so those rows bridge to seed_<rule_id>; when the seed
+// instance never fired for that scope and group_key, they would
+// otherwise form a phantom alert made of operator rows only.
+//
+// There is no time window: an alert stays visible, acknowledged or not,
+// for as long as the ledger keeps its rows (the alert_events TTL, 90
+// days). The limit that follows: an alert that stays open longer than
+// the TTL loses its opened row and then its ack or manual close, which
+// age out while the engine's newer heartbeats remain. It then reads as
+// opened again (an expired manual close: until the engine's suppression,
+// held in memory, ends or a new leadership term reloads it as open).
+//
+// Aliases in a ClickHouse SELECT are global to it, so an aggregate must
+// never be aliased with a column name the same SELECT reads (rule_id,
+// state, …): the inner query names its aggregates a_* and the outer
+// one renames them.
+const AlertStateCTE = `alert_state AS (
+    SELECT
+        cityHash64(concat(owner, '|', scope, '|', group_key))       AS id,
+        owner,
+        scope,
+        group_key,
+        a_rule_id                                                   AS rule_id,
+        multiIf(a_acked, 'acknowledged', a_base_rows = 0, 'opened', a_base_state) AS state,
+        multiIf(a_acked, a_ack_actor, a_base_rows = 0, 'engine', a_base_actor)    AS actor,
+        if(a_engine_rows > 0, a_engine_severity, a_latest_severity) AS severity,
+        if(a_engine_rows > 0, a_engine_title, a_latest_title)       AS title,
+        if(a_engine_rows > 0, a_engine_body, a_latest_body)         AS body,
+        if(a_engine_rows > 0, a_engine_runbook, a_latest_runbook)   AS runbook,
+        if(a_engine_rows > 0, a_engine_labels, a_latest_labels)     AS labels,
+        if(a_opens > 0, a_opened_at, a_first_ts)                    AS opened_at,
+        a_last_ts                                                   AS last_active_at,
+        if(a_acked, a_ack_ts, a_base_ts)                            AS last_transition_at
+    FROM (
+        SELECT
+            *,
+            a_acks > 0 AND (a_base_rows = 0 OR (a_base_state = 'opened' AND a_ack_ts > a_base_ts)) AS a_acked
+        FROM (
+            SELECT
+                ` + AlertOwnerExpr + `    AS owner,
+                scope,
+                group_key,
+                argMaxIf(rule_id, ts, rule_id != '')                            AS a_rule_id,
+                countIf(state IN ('opened', 'closed'))                         AS a_base_rows,
+                argMaxIf(state, ts, state IN ('opened', 'closed'))             AS a_base_state,
+                argMaxIf(actor, ts, state IN ('opened', 'closed'))             AS a_base_actor,
+                maxIf(ts, state IN ('opened', 'closed'))                       AS a_base_ts,
+                countIf(state = 'acknowledged')                                AS a_acks,
+                argMaxIf(actor, ts, state = 'acknowledged')                    AS a_ack_actor,
+                maxIf(ts, state = 'acknowledged')                              AS a_ack_ts,
+                countIf(state = 'opened')                                      AS a_opens,
+                maxIf(ts, state = 'opened')                                    AS a_opened_at,
+                countIf(actor = 'engine' AND state != 'closed')                AS a_engine_rows,
+                argMaxIf(severity, ts, actor = 'engine' AND state != 'closed') AS a_engine_severity,
+                argMaxIf(title, ts, actor = 'engine' AND state != 'closed')    AS a_engine_title,
+                argMaxIf(body, ts, actor = 'engine' AND state != 'closed')     AS a_engine_body,
+                argMaxIf(runbook, ts, actor = 'engine' AND state != 'closed')  AS a_engine_runbook,
+                argMaxIf(labels, ts, actor = 'engine' AND state != 'closed')   AS a_engine_labels,
+                argMax(severity, ts)                                           AS a_latest_severity,
+                argMax(title, ts)                                              AS a_latest_title,
+                argMax(body, ts)                                               AS a_latest_body,
+                argMax(runbook, ts)                                            AS a_latest_runbook,
+                argMax(labels, ts)                                             AS a_latest_labels,
+                min(ts)                                                        AS a_first_ts,
+                max(ts)                                                        AS a_last_ts
+            FROM alert_events
+            GROUP BY owner, scope, group_key
+            HAVING countIf(actor = 'engine') > 0
+        )
+    )
+)`
+
+// AlertOwnerExpr is the owner of an alert_events row, as AlertStateCTE
+// computes it.
+const AlertOwnerExpr = `if(instance_id = '', concat('seed_', rule_id), instance_id)`
+
+// Alert is the current state of one alert as AlertStateCTE derives it
+// from the append-only alert_events ledger. Fields match the JSON the
+// api returns to the React Alerts tab.
+type Alert struct {
+	ID           string            `json:"id"`          // hash of (instance_id, scope, group_key)
+	InstanceID   string            `json:"instance_id"` // the instance that fired it (seed_<rule_id> for legacy rows)
+	RuleID       string            `json:"rule_id"`
+	Severity     string            `json:"severity"`
+	State        string            `json:"state"`
+	Scope        string            `json:"scope"`         // raw, stable identifier (IP, "src→dst", etc.)
+	ScopeDisplay string            `json:"scope_display"` // human-friendly enrichment of Scope; falls back to Scope
+	GroupKey     string            `json:"group_key"`
+	Title        string            `json:"title"`
+	Body         string            `json:"body"`
+	Runbook      string            `json:"runbook"`
+	Actor        string            `json:"actor"`
+	OpenedAt     time.Time         `json:"opened_at"`
+	LastActiveAt time.Time         `json:"last_active_at"`
+	Labels       map[string]string `json:"labels"`
+}
+
+// AlertSummary is the four-bucket count over the open + recent
+// closed sets, used by the Alerts tab summary stats.
+type AlertSummary struct {
+	OpenCritical  uint64 `json:"open_critical"`
+	OpenWarning   uint64 `json:"open_warning"`
+	OpenInfo      uint64 `json:"open_info"`
+	Acknowledged  uint64 `json:"acknowledged"`
+	ClosedLast24h uint64 `json:"closed_last_24h"`
+}
+
+// QueryAlerts returns the current alert set, optionally filtered by
+// state: 'open' returns opened alerts, 'acknowledged' acknowledged
+// ones, 'closed' those closed in the last 24 hours. Empty state returns
+// opened and acknowledged alerts.
+func QueryAlerts(ctx context.Context, conn driver.Conn, state string) ([]Alert, error) {
+	q := "WITH " + AlertStateCTE + `
+SELECT
+    id, owner, rule_id, severity, state, scope, group_key,
+    title, body, runbook, actor, opened_at, last_active_at, labels
+FROM alert_state
+WHERE ` + alertStatePredicate(state) + `
+ORDER BY opened_at DESC`
+	rows, err := conn.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: query alerts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]Alert, 0, 32)
+	for rows.Next() {
+		var (
+			a  Alert
+			id uint64
+		)
+		if err := rows.Scan(
+			&id, &a.InstanceID, &a.RuleID, &a.Severity, &a.State, &a.Scope, &a.GroupKey,
+			&a.Title, &a.Body, &a.Runbook, &a.Actor,
+			&a.OpenedAt, &a.LastActiveAt, &a.Labels,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan alert: %w", err)
+		}
+		// Render the id as 16-char hex for stable URLs and JSON.
+		a.ID = fmt.Sprintf("%016x", id)
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Enrich scope_display when an alert's labels carry an exporter
+	// IP and SNMP has resolved a sys_name for it.
+	exporters := make(map[string]struct{}, len(out))
+	for _, a := range out {
+		if ip := a.Labels["exporter"]; ip != "" {
+			exporters[ip] = struct{}{}
+		}
+	}
+	if len(exporters) > 0 {
+		names := make(map[string]string, len(exporters))
+		for ip := range exporters {
+			if n := exporterSysName(ctx, conn, ip); n != "" {
+				names[ip] = n
+			}
+		}
+		for i := range out {
+			if ip := out[i].Labels["exporter"]; ip != "" {
+				if n := names[ip]; n != "" {
+					out[i].ScopeDisplay = scopeDisplay(out[i].Scope, ip, n)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// exporterSysName returns the newest SNMP sys_name for an exporter IP,
+// or "" when none is known (or the lookup fails: enrichment is
+// best-effort).
+func exporterSysName(ctx context.Context, conn driver.Conn, ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	const qn = `
+SELECT argMax(sys_name, polled_at)
+FROM device_inventory
+WHERE polled_at >= now() - INTERVAL 7 DAY AND exporter = ?
+GROUP BY exporter`
+	var n string
+	if err := conn.QueryRow(ctx, qn, toIPv6(addr)).Scan(&n); err != nil {
+		return ""
+	}
+	return n
+}
+
+// scopeDisplay replaces the IP in the scope text with "name · ip" when
+// the scope is the IP literally; else it appends the name as a hint.
+func scopeDisplay(scope, ip, name string) string {
+	if scope == ip {
+		return name + " · " + ip
+	}
+	return scope + " · " + name
+}
+
+// alertStatePredicate maps the api query parameter to a SQL WHERE over
+// alert_state.
+func alertStatePredicate(state string) string {
+	switch state {
+	case "open":
+		return "state = 'opened'"
+	case "acknowledged":
+		return "state = 'acknowledged'"
+	case "closed":
+		return "state = 'closed' AND last_transition_at >= now() - INTERVAL 24 HOUR"
+	default:
+		return "state IN ('opened', 'acknowledged')"
+	}
+}
+
+// QueryAlertSummary returns the bucket counts used by the Alerts tab
+// summary stats, counted the same way QueryAlerts filters. Single
+// round-trip over AlertStateCTE.
+func QueryAlertSummary(ctx context.Context, conn driver.Conn) (*AlertSummary, error) {
+	const q = "WITH " + AlertStateCTE + `
+SELECT
+    countIf(state = 'opened' AND severity = 'critical'),
+    countIf(state = 'opened' AND severity = 'warning'),
+    countIf(state = 'opened' AND severity = 'info'),
+    countIf(state = 'acknowledged'),
+    countIf(state = 'closed' AND last_transition_at >= now() - INTERVAL 24 HOUR)
+FROM alert_state`
+	row := conn.QueryRow(ctx, q)
+	var s AlertSummary
+	if err := row.Scan(
+		&s.OpenCritical, &s.OpenWarning, &s.OpenInfo, &s.Acknowledged, &s.ClosedLast24h,
+	); err != nil {
+		return nil, fmt.Errorf("store: query alert summary: %w", err)
+	}
+	return &s, nil
+}
+
+// AlertEvent is one row from alert_events — the audit trail behind a
+// single alert. The detail modal renders a list of these as a timeline
+// of "samples that triggered" (heartbeats) plus the state-transition
+// events (opened, acknowledged, closed).
+type AlertEvent struct {
+	Ts       time.Time         `json:"ts"`
+	State    string            `json:"state"`
+	Severity string            `json:"severity"`
+	Title    string            `json:"title"`
+	Body     string            `json:"body"`
+	Actor    string            `json:"actor"`
+	Labels   map[string]string `json:"labels"`
+}
+
+// AlertDetail bundles everything the alert detail modal needs in one
+// API response: the current alert summary (same shape as QueryAlerts),
+// the event timeline of its current (or, once closed, last) episode,
+// and a short list of linked flows derived from the labels the rule
+// recorded.
+type AlertDetail struct {
+	Alert    Alert        `json:"alert"`
+	Timeline []AlertEvent `json:"timeline"`
+	Flows    []RecentFlow `json:"flows"`
+	// FlowsSource explains how the linked-flow list was derived so the
+	// UI can show a one-line provenance hint. Possible values:
+	//   "labels"     — labels carried enough specificity to filter
+	//   "exporter"   — only the exporter IP was usable
+	//   "none"       — labels did not include any field we could filter on
+	FlowsSource string `json:"flows_source"`
+}
+
+// alertTimelineCap bounds the detail timeline. Every transition row of
+// the episode is kept; heartbeats fill the rest, newest first.
+const alertTimelineCap = 200
+
+// alertRecord is an Alert plus the ledger facts the write path needs.
+type alertRecord struct {
+	Alert
+	lastTransitionAt time.Time
+}
+
+// lookupAlert resolves an alert id (the 16-char hex QueryAlerts
+// returns) to its current state. ErrNotFound when no alert has it.
+func lookupAlert(ctx context.Context, conn driver.Conn, id string) (alertRecord, error) {
+	const q = "WITH " + AlertStateCTE + `
+SELECT
+    owner, rule_id, state, severity, scope, group_key,
+    title, body, runbook, actor, labels,
+    opened_at, last_active_at, last_transition_at
+FROM alert_state
+WHERE id = reinterpretAsUInt64(reverse(unhex(?)))`
+	r := alertRecord{Alert: Alert{ID: id}}
+	if err := conn.QueryRow(ctx, q, id).Scan(
+		&r.InstanceID, &r.RuleID, &r.State, &r.Severity, &r.Scope, &r.GroupKey,
+		&r.Title, &r.Body, &r.Runbook, &r.Actor, &r.Labels,
+		&r.OpenedAt, &r.LastActiveAt, &r.lastTransitionAt,
+	); err != nil {
+		if isNoRows(err) {
+			return alertRecord{}, ErrNotFound
+		}
+		return alertRecord{}, fmt.Errorf("store: lookup alert %s: %w", id, err)
+	}
+	if r.Labels == nil {
+		r.Labels = map[string]string{}
+	}
+	return r, nil
+}
+
+// QueryAlertDetail returns the full detail bundle for one alert by id.
+// id is the cityHash64-hex returned by QueryAlerts. ErrNotFound is
+// returned when no alert has that id.
+func QueryAlertDetail(ctx context.Context, conn driver.Conn, id string) (*AlertDetail, error) {
+	r, err := lookupAlert(ctx, conn, id)
+	if err != nil {
+		return nil, err
+	}
+	a := r.Alert
+
+	// Best-effort SNMP enrichment for scope_display, mirroring
+	// QueryAlerts so the modal header reads the same as the row that
+	// opened it.
+	if ip := a.Labels["exporter"]; ip != "" {
+		if n := exporterSysName(ctx, conn, ip); n != "" {
+			a.ScopeDisplay = scopeDisplay(a.Scope, ip, n)
+		}
+	}
+
+	timeline, err := queryAlertTimeline(ctx, conn, &a)
+	if err != nil {
+		return nil, err
+	}
+
+	// Linked flows: derive a FlowFilter from the labels recorded by
+	// the rule. Today's two built-ins write:
+	//   exporter_silent → labels{exporter}
+	//   heavy_talker    → labels{src_addr, dst_addr, bytes}
+	// The window is the alert's lifetime, clamped to [60s, 30m].
+	flows, source, err := queryAlertLinkedFlows(ctx, conn, &a)
+	if err != nil {
+		// Don't fail the whole response just because the flow lookup
+		// hiccupped — the timeline is still useful on its own.
+		flows = nil
+		source = "error: " + err.Error()
+	}
+
+	return &AlertDetail{
+		Alert:       a,
+		Timeline:    timeline,
+		Flows:       flows,
+		FlowsSource: source,
+	}, nil
+}
+
+// queryAlertTimeline returns the alert's rows from its current episode
+// (from opened_at on; for a closed alert, its last episode), oldest
+// first. Every transition row is kept; heartbeats fill the rest of
+// alertTimelineCap, the newest kept. opened_at is bound as epoch
+// milliseconds: clickhouse-go binds a time.Time to whole seconds, which
+// would pull in rows from the end of the previous episode.
+func queryAlertTimeline(ctx context.Context, conn driver.Conn, a *Alert) ([]AlertEvent, error) {
+	const where = `
+WHERE ` + AlertOwnerExpr + ` = ?
+  AND rule_id IN (?, '')
+  AND scope = ?
+  AND group_key = ?
+  AND ts >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')`
+	const transitionsQ = `
+SELECT ts, state, severity, title, body, actor, labels
+FROM alert_events` + where + `
+  AND state != 'heartbeat'
+ORDER BY ts ASC`
+	const heartbeatsQ = `
+SELECT ts, state, severity, title, body, actor, labels
+FROM alert_events` + where + `
+  AND state = 'heartbeat'
+ORDER BY ts DESC
+LIMIT ?`
+	from := a.OpenedAt.UnixMilli()
+	timeline, err := scanAlertEvents(ctx, conn, transitionsQ, a.InstanceID, a.RuleID, a.Scope, a.GroupKey, from)
+	if err != nil {
+		return nil, err
+	}
+	if room := alertTimelineCap - len(timeline); room > 0 {
+		beats, err := scanAlertEvents(ctx, conn, heartbeatsQ, a.InstanceID, a.RuleID, a.Scope, a.GroupKey, from, uint64(room))
+		if err != nil {
+			return nil, err
+		}
+		timeline = append(timeline, beats...)
+		sort.SliceStable(timeline, func(i, j int) bool { return timeline[i].Ts.Before(timeline[j].Ts) })
+	}
+	return timeline, nil
+}
+
+func scanAlertEvents(ctx context.Context, conn driver.Conn, q string, args ...any) ([]AlertEvent, error) {
+	rows, err := conn.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: alert detail timeline: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]AlertEvent, 0, 32)
+	for rows.Next() {
+		var ev AlertEvent
+		if err := rows.Scan(&ev.Ts, &ev.State, &ev.Severity, &ev.Title, &ev.Body, &ev.Actor, &ev.Labels); err != nil {
+			return nil, fmt.Errorf("store: scan alert event: %w", err)
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// queryAlertLinkedFlows turns alert labels into a flow filter and
+// returns up to 50 recent flows that match. Returns ([], "none", nil)
+// when no label is specific enough to filter on.
+func queryAlertLinkedFlows(ctx context.Context, conn driver.Conn, a *Alert) ([]RecentFlow, string, error) {
+	f := FlowFilter{
+		Exporter: a.Labels["exporter"],
+		SrcAddr:  a.Labels["src_addr"],
+		DstAddr:  a.Labels["dst_addr"],
+	}
+	source := ""
+	switch {
+	case f.SrcAddr != "" || f.DstAddr != "":
+		source = "labels"
+	case f.Exporter != "":
+		source = "exporter"
+	default:
+		return nil, "none", nil
+	}
+
+	// Window = alert lifetime, but clamp so a 7-day-old alert doesn't
+	// scan a week of flows just to populate a modal.
+	from := a.OpenedAt
+	to := a.LastActiveAt
+	if to.IsZero() {
+		to = time.Now().UTC()
+	}
+	if to.Before(from) {
+		from, to = to, from
+	}
+	span := to.Sub(from)
+	const minSpan = 60 * time.Second
+	const maxSpan = 30 * time.Minute
+	if span < minSpan {
+		// Pad symmetrically around openedAt so a brand-new alert still
+		// shows the flows immediately surrounding the open event.
+		half := (minSpan - span) / 2
+		from = from.Add(-half)
+		to = to.Add(half)
+	}
+	if to.Sub(from) > maxSpan {
+		from = to.Add(-maxSpan)
+	}
+	tr := AbsoluteRange(from, to)
+
+	// Use the existing list query so SNMP enrichment, IP unmap, and
+	// the WHERE-builder edge cases are all reused. Sort newest first.
+	flows, err := QueryFlowsList(ctx, conn, tr, 50, 0, FlowsListSortObserved, FlowsListDirDesc, f)
+	if err != nil {
+		return nil, "", err
+	}
+	return flows, source, nil
+}
+
+// AckAlert appends an acknowledged event for an alert. The alert id
+// is the cityHash64-hex returned by QueryAlerts. Only an opened alert
+// can be acknowledged; any other state returns ErrAlertNotOpen.
+func AckAlert(ctx context.Context, conn driver.Conn, id string, actor string) error {
+	return appendStateTransition(ctx, conn, id, "acknowledged", actor, "alert acknowledged by operator")
+}
+
+// CloseAlert appends a closed event. Operators may close an opened or
+// acknowledged alert before the engine auto-closes it (e.g. a false
+// positive); the engine then stays quiet about it until its condition
+// clears and fires again. A closed alert returns ErrAlertNotOpen.
+func CloseAlert(ctx context.Context, conn driver.Conn, id string, actor string) error {
+	return appendStateTransition(ctx, conn, id, "closed", actor, "manually closed by operator")
+}
+
+func appendStateTransition(ctx context.Context, conn driver.Conn, id, state, actor, body string) error {
+	r, err := lookupAlert(ctx, conn, id)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "acknowledged":
+		if r.State != "opened" {
+			return fmt.Errorf("%w: it is %s", ErrAlertNotOpen, r.State)
+		}
+	case "closed":
+		if r.State != "opened" && r.State != "acknowledged" {
+			return fmt.Errorf("%w: it is %s", ErrAlertNotOpen, r.State)
+		}
+	}
+	// State is read from the newest transition rows (AlertStateCTE), so
+	// this row must sort after the one it answers even when the two
+	// clocks disagree or land in the same millisecond. An ack that ends
+	// up after an engine close it raced with is ignored by the CTE. A
+	// batch keeps the milliseconds; a bound Exec would truncate ts to
+	// the second and could put the ack before the opened row it
+	// acknowledges.
+	ts := time.Now().UTC().Truncate(time.Millisecond)
+	if !ts.After(r.lastTransitionAt) {
+		ts = r.lastTransitionAt.UTC().Truncate(time.Millisecond).Add(time.Millisecond)
+	}
+	batch, err := conn.PrepareBatch(ctx, `INSERT INTO alert_events
+		(ts, rule_id, instance_id, severity, state, scope, group_key, title, body, runbook, actor, labels)`)
+	if err != nil {
+		return fmt.Errorf("store: append %s: %w", state, err)
+	}
+	if err := batch.Append(
+		ts, r.RuleID, r.InstanceID, r.Severity, state, r.Scope, r.GroupKey,
+		r.Title, body, r.Runbook, actor, r.Labels,
+	); err != nil {
+		_ = batch.Abort()
+		return fmt.Errorf("store: append %s: %w", state, err)
+	}
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("store: append %s: %w", state, err)
+	}
+	return nil
+}

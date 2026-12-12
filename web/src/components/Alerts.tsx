@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type ReactNode } from 'react'
-import { api, fmt } from '../api'
+import { api, fmt, HttpError } from '../api'
 import type { Alert, AlertSummary } from '../api'
 import { AlertDetail } from './AlertDetail'
 
@@ -209,6 +209,18 @@ function List({
 function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }) {
   const qc = useQueryClient()
   const [error, setError] = useState<string | null>(null)
+  // A 409 means the row is stale: the alert was already acknowledged
+  // or closed (by someone else, or by the engine). Say so in the row
+  // and refresh the list so it shows the current state. The message
+  // makes no claim about the refresh, so it stays true after it.
+  const onActionError = (e: Error) => {
+    if (e instanceof HttpError && e.status === 409) {
+      setError('already acknowledged or closed elsewhere')
+      void qc.invalidateQueries({ queryKey: ['alerts'] })
+      return
+    }
+    setError(e.message)
+  }
   // Every alert-derived query (list, summary, tab badge, Overview
   // rail, detail) is keyed under ['alerts', ...], so one prefix
   // invalidation covers them all.
@@ -216,13 +228,13 @@ function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }
     mutationFn: () => api.ackAlert(alert.id),
     onMutate: () => setError(null),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['alerts'] }),
-    onError: (e: Error) => setError(e.message),
+    onError: onActionError,
   })
   const close = useMutation({
     mutationFn: () => api.closeAlert(alert.id),
     onMutate: () => setError(null),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['alerts'] }),
-    onError: (e: Error) => setError(e.message),
+    onError: onActionError,
   })
 
   const sevColor =

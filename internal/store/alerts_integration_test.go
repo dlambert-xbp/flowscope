@@ -1,0 +1,365 @@
+//go:build integration
+
+// Integration tests for the alert read and write paths over
+// alert_events: the state AlertStateCTE derives (list, summary,
+// detail) and the ack / close transitions.
+//
+// Run with:
+//
+//	go test -tags=integration ./internal/store/...
+package store_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/store"
+	"github.com/dlambert-xbp/flowscope/test/integration"
+)
+
+// alertRow is one alert_events row a test seeds.
+type alertRow struct {
+	ts                               time.Time
+	ruleID, instanceID, state, actor string
+	severity, scope, groupKey, title string
+}
+
+func insertAlertRows(ctx context.Context, t *testing.T, conn driver.Conn, rows ...alertRow) {
+	t.Helper()
+	batch, err := conn.PrepareBatch(ctx, `INSERT INTO alert_events
+        (ts, rule_id, instance_id, severity, state, scope, group_key, title, body, runbook, actor, labels)`)
+	if err != nil {
+		t.Fatalf("prepare alert_events: %v", err)
+	}
+	for _, r := range rows {
+		sev := r.severity
+		if sev == "" {
+			sev = "critical"
+		}
+		actor := r.actor
+		if actor == "" {
+			actor = "engine"
+		}
+		if err := batch.Append(
+			r.ts, r.ruleID, r.instanceID, sev, r.state, r.scope, r.groupKey,
+			r.title, "", "", actor, map[string]string{},
+		); err != nil {
+			t.Fatalf("append alert_events: %v", err)
+		}
+	}
+	if err := batch.Send(); err != nil {
+		t.Fatalf("send alert_events: %v", err)
+	}
+}
+
+func listAlerts(ctx context.Context, t *testing.T, conn driver.Conn, filter string) []store.Alert {
+	t.Helper()
+	alerts, err := store.QueryAlerts(ctx, conn, filter)
+	if err != nil {
+		t.Fatalf("QueryAlerts(%q): %v", filter, err)
+	}
+	return alerts
+}
+
+// byScope indexes alerts by scope + "/" + instance_id.
+func byScope(alerts []store.Alert) map[string]store.Alert {
+	out := make(map[string]store.Alert, len(alerts))
+	for _, a := range alerts {
+		out[a.Scope+"/"+a.InstanceID] = a
+	}
+	return out
+}
+
+func TestAlerts_StateFromTransitions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Truncate(time.Millisecond).Add(-2 * time.Hour)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	insertAlertRows(ctx, t, h.Conn,
+		// acked: a legacy ack (instance_id '') merges into the seed
+		// instance's alert by time; later heartbeats don't undo it.
+		alertRow{ts: at(0), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "acked", groupKey: "acked", title: "acked fired"},
+		alertRow{ts: at(1), ruleID: "exporter_silent", instanceID: "", state: "acknowledged", actor: "alice", scope: "acked", groupKey: "acked", title: "acked fired"},
+		alertRow{ts: at(5), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "heartbeat", scope: "acked", groupKey: "acked", title: "acked fired"},
+		// heartbeats only (the opened row aged out): open.
+		alertRow{ts: at(10), ruleID: "heavy_talker", instanceID: "seed_heavy_talker", state: "heartbeat", severity: "warning", scope: "beats", groupKey: "beats", title: "beats"},
+		alertRow{ts: at(15), ruleID: "heavy_talker", instanceID: "seed_heavy_talker", state: "heartbeat", severity: "warning", scope: "beats", groupKey: "beats", title: "beats"},
+		// two instances of one template, same scope and group_key: two
+		// alerts. inst_b's close row was written by the old engine with
+		// rule_id ''.
+		alertRow{ts: at(20), ruleID: "heavy_talker", instanceID: "inst_a", state: "opened", severity: "info", scope: "twin", groupKey: "g", title: "twin a"},
+		alertRow{ts: at(21), ruleID: "heavy_talker", instanceID: "inst_b", state: "opened", scope: "twin", groupKey: "g", title: "twin b"},
+		alertRow{ts: at(22), ruleID: "", instanceID: "inst_b", state: "closed", scope: "twin", groupKey: "g", title: "auto-closed: condition cleared"},
+		// re-opened: closed, then a new episode.
+		alertRow{ts: at(30), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "again", groupKey: "again", title: "again"},
+		alertRow{ts: at(31), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "closed", scope: "again", groupKey: "again", title: "auto-closed: condition cleared"},
+		alertRow{ts: at(40), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "again", groupKey: "again", title: "again"},
+		// manually closed while violating, then heartbeats from an old
+		// engine: still closed.
+		alertRow{ts: at(50), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "shut", groupKey: "shut", title: "shut"},
+		alertRow{ts: at(51), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "closed", actor: "bob", scope: "shut", groupKey: "shut", title: "shut"},
+		alertRow{ts: at(52), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "heartbeat", scope: "shut", groupKey: "shut", title: "shut"},
+		// closed more than 24 hours ago: in no list.
+		alertRow{ts: t0.Add(-48 * time.Hour), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "old", groupKey: "old", title: "old"},
+		alertRow{ts: t0.Add(-47 * time.Hour), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "closed", scope: "old", groupKey: "old", title: "auto-closed: condition cleared"},
+	)
+
+	all := byScope(append(listAlerts(ctx, t, h.Conn, ""), listAlerts(ctx, t, h.Conn, "closed")...))
+	want := map[string]struct {
+		state, actor, ruleID, title string
+		openedAt                    time.Time
+	}{
+		"acked/seed_exporter_silent": {"acknowledged", "alice", "exporter_silent", "acked fired", at(0)},
+		"beats/seed_heavy_talker":    {"opened", "engine", "heavy_talker", "beats", at(10)},
+		"twin/inst_a":                {"opened", "engine", "heavy_talker", "twin a", at(20)},
+		"twin/inst_b":                {"closed", "engine", "heavy_talker", "twin b", at(21)},
+		"again/seed_exporter_silent": {"opened", "engine", "exporter_silent", "again", at(40)},
+		"shut/seed_exporter_silent":  {"closed", "bob", "exporter_silent", "shut", at(50)},
+	}
+	if len(all) != len(want) {
+		t.Fatalf("listed %d alerts, want %d: %+v", len(all), len(want), all)
+	}
+	for k, w := range want {
+		a, ok := all[k]
+		if !ok {
+			t.Errorf("%s: not listed", k)
+			continue
+		}
+		if a.State != w.state || a.Actor != w.actor || a.RuleID != w.ruleID || a.Title != w.title || !a.OpenedAt.Equal(w.openedAt) {
+			t.Errorf("%s: state %q actor %q rule %q title %q opened %s; want %q %q %q %q %s",
+				k, a.State, a.Actor, a.RuleID, a.Title, a.OpenedAt.UTC(), w.state, w.actor, w.ruleID, w.title, w.openedAt)
+		}
+	}
+	if all["twin/inst_a"].ID == all["twin/inst_b"].ID {
+		t.Error("two instances with the same scope and group_key share an alert id")
+	}
+	if got := all["beats/seed_heavy_talker"].LastActiveAt; !got.Equal(at(15)) {
+		t.Errorf("heartbeat-only alert last_active_at = %s, want %s", got.UTC(), at(15))
+	}
+
+	// The filters and the summary count the same way.
+	for filter, n := range map[string]int{"": 4, "open": 3, "acknowledged": 1, "closed": 2} {
+		if got := len(listAlerts(ctx, t, h.Conn, filter)); got != n {
+			t.Errorf("QueryAlerts(%q) = %d alerts, want %d", filter, got, n)
+		}
+	}
+	for _, a := range listAlerts(ctx, t, h.Conn, "") {
+		if a.State == "heartbeat" {
+			t.Errorf("%s listed with state heartbeat", a.Scope)
+		}
+	}
+	s, err := store.QueryAlertSummary(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("QueryAlertSummary: %v", err)
+	}
+	wantSummary := store.AlertSummary{OpenCritical: 1, OpenWarning: 1, OpenInfo: 1, Acknowledged: 1, ClosedLast24h: 2}
+	if *s != wantSummary {
+		t.Errorf("summary = %+v, want %+v", *s, wantSummary)
+	}
+}
+
+func TestAlerts_AckAndCloseTransitions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	// The opened row is a few seconds in the future, as when the
+	// engine's clock runs ahead of the api's: the ack must still sort
+	// after it.
+	opened := time.Now().UTC().Truncate(time.Millisecond).Add(5 * time.Second)
+	insertAlertRows(ctx, t, h.Conn,
+		alertRow{ts: opened, ruleID: "heavy_talker", instanceID: "inst_a", state: "opened", scope: "s", groupKey: "g", title: "fired"},
+	)
+	a := listAlerts(ctx, t, h.Conn, "open")[0]
+
+	if err := store.AckAlert(ctx, h.Conn, "ffffffffffffffff", "alice"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ack of an unknown id: err = %v, want ErrNotFound", err)
+	}
+	if err := store.AckAlert(ctx, h.Conn, a.ID, "alice"); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	acked := listAlerts(ctx, t, h.Conn, "acknowledged")
+	if len(acked) != 1 || acked[0].ID != a.ID || acked[0].Actor != "alice" {
+		t.Fatalf("acknowledged list = %+v, want %s by alice", acked, a.ID)
+	}
+	if err := store.AckAlert(ctx, h.Conn, a.ID, "alice"); !errors.Is(err, store.ErrAlertNotOpen) {
+		t.Fatalf("second ack: err = %v, want ErrAlertNotOpen", err)
+	}
+	if err := store.CloseAlert(ctx, h.Conn, a.ID, "bob"); err != nil {
+		t.Fatalf("close of an acknowledged alert: %v", err)
+	}
+	if err := store.CloseAlert(ctx, h.Conn, a.ID, "bob"); !errors.Is(err, store.ErrAlertNotOpen) {
+		t.Fatalf("second close: err = %v, want ErrAlertNotOpen", err)
+	}
+	if err := store.AckAlert(ctx, h.Conn, a.ID, "bob"); !errors.Is(err, store.ErrAlertNotOpen) {
+		t.Fatalf("ack of a closed alert: err = %v, want ErrAlertNotOpen", err)
+	}
+	closed := listAlerts(ctx, t, h.Conn, "closed")
+	if len(closed) != 1 || closed[0].ID != a.ID || closed[0].Actor != "bob" || closed[0].Title != "fired" {
+		t.Fatalf("closed list = %+v, want %s closed by bob, title kept", closed, a.ID)
+	}
+
+	// The operator rows carry the alert's owner and rule, and sort after
+	// what they answer.
+	rows, err := h.Conn.Query(ctx, `
+SELECT ts, state, rule_id, instance_id, actor
+FROM alert_events
+WHERE actor != 'engine'
+ORDER BY ts`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	prev := opened
+	var states []string
+	for rows.Next() {
+		var (
+			ts                               time.Time
+			state, ruleID, instanceID, actor string
+		)
+		if err := rows.Scan(&ts, &state, &ruleID, &instanceID, &actor); err != nil {
+			t.Fatal(err)
+		}
+		if ruleID != "heavy_talker" || instanceID != "inst_a" {
+			t.Errorf("%s row by %s: rule_id %q, instance_id %q; want heavy_talker, inst_a", state, actor, ruleID, instanceID)
+		}
+		if !ts.After(prev) {
+			t.Errorf("%s row at %s does not sort after %s", state, ts.UTC(), prev)
+		}
+		prev = ts
+		states = append(states, state)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 2 || states[0] != "acknowledged" || states[1] != "closed" {
+		t.Fatalf("operator rows = %v, want [acknowledged closed]", states)
+	}
+}
+
+func TestAlerts_DetailTimelineIsTheCurrentEpisode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Truncate(time.Second).Add(-24 * time.Hour)
+	row := func(ts time.Time, state, actor string) alertRow {
+		return alertRow{ts: ts, ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: state, actor: actor, scope: "s", groupKey: "s", title: state}
+	}
+	// Episode 1 ends at t0+1h. Episode 2 opens 300ms later, in the same
+	// second, so a timeline bound truncated to the second would pull in
+	// episode 1's close.
+	closedAt := t0.Add(time.Hour)
+	rows := []alertRow{
+		row(t0, "opened", ""),
+		row(closedAt, "closed", ""),
+	}
+	opened := closedAt.Add(300 * time.Millisecond)
+	rows = append(rows, row(opened, "opened", ""))
+	for i := 1; i <= 300; i++ {
+		rows = append(rows, row(opened.Add(time.Duration(i)*time.Minute), "heartbeat", ""))
+	}
+	rows = append(rows, row(opened.Add(90*time.Second), "acknowledged", "alice"))
+	insertAlertRows(ctx, t, h.Conn, rows...)
+
+	a := listAlerts(ctx, t, h.Conn, "acknowledged")[0]
+	d, err := store.QueryAlertDetail(ctx, h.Conn, a.ID)
+	if err != nil {
+		t.Fatalf("QueryAlertDetail: %v", err)
+	}
+	if d.Alert.State != "acknowledged" || !d.Alert.OpenedAt.Equal(opened) {
+		t.Fatalf("detail alert state %q opened %s, want acknowledged, %s", d.Alert.State, d.Alert.OpenedAt.UTC(), opened)
+	}
+	if len(d.Timeline) != 200 {
+		t.Fatalf("timeline = %d rows, want the cap of 200", len(d.Timeline))
+	}
+	if first := d.Timeline[0]; first.State != "opened" || !first.Ts.Equal(opened) {
+		t.Fatalf("timeline starts with %s at %s, want this episode's opened row at %s", first.State, first.Ts.UTC(), opened)
+	}
+	var acks, heartbeats int
+	for i, ev := range d.Timeline {
+		if i > 0 && ev.Ts.Before(d.Timeline[i-1].Ts) {
+			t.Fatalf("timeline not oldest first at %d", i)
+		}
+		switch ev.State {
+		case "acknowledged":
+			acks++
+		case "heartbeat":
+			heartbeats++
+		case "closed":
+			t.Fatalf("timeline holds the previous episode's close at %s", ev.Ts.UTC())
+		}
+	}
+	if acks != 1 || heartbeats != 198 {
+		t.Fatalf("timeline: %d acks, %d heartbeats; want 1, 198 (every transition kept)", acks, heartbeats)
+	}
+	// The heartbeats kept are the newest.
+	if last := d.Timeline[len(d.Timeline)-1]; !last.Ts.Equal(opened.Add(300 * time.Minute)) {
+		t.Fatalf("timeline ends at %s, want the newest heartbeat %s", last.Ts.UTC(), opened.Add(300*time.Minute))
+	}
+
+	if _, err := store.QueryAlertDetail(ctx, h.Conn, "ffffffffffffffff"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("detail of an unknown id: err = %v, want ErrNotFound", err)
+	}
+}
+
+// Keys made of operator rows only are not alerts, and an ack that lands
+// after the engine closed the episode does not bring it back.
+func TestAlerts_OperatorOnlyKeysAndLateAcks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Hour)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	insertAlertRows(ctx, t, h.Conn,
+		// The pre-instance api acked an inst_ alert: instance_id '' and
+		// the template as rule_id, so the row bridges to
+		// seed_heavy_talker, which never fired for this scope.
+		alertRow{ts: at(0), ruleID: "heavy_talker", instanceID: "inst_x", state: "opened", scope: "phantom", groupKey: "g", title: "fired"},
+		alertRow{ts: at(1), ruleID: "heavy_talker", instanceID: "", state: "acknowledged", actor: "alice", scope: "phantom", groupKey: "g", title: "fired"},
+		alertRow{ts: at(2), ruleID: "heavy_talker", instanceID: "", state: "closed", actor: "alice", scope: "phantom2", groupKey: "g", title: "fired"},
+		// ...and acked the old engine's rule_id '' close group.
+		alertRow{ts: at(3), ruleID: "", instanceID: "", state: "acknowledged", actor: "alice", scope: "phantom3", groupKey: "g", title: "x"},
+		// The engine closed the episode; an ack landed after it.
+		alertRow{ts: at(10), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "opened", scope: "late", groupKey: "late", title: "late"},
+		alertRow{ts: at(11), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "closed", scope: "late", groupKey: "late", title: "auto-closed: condition cleared"},
+		alertRow{ts: at(11).Add(200 * time.Millisecond), ruleID: "exporter_silent", instanceID: "seed_exporter_silent", state: "acknowledged", actor: "bob", scope: "late", groupKey: "late", title: "late"},
+	)
+
+	all := byScope(append(listAlerts(ctx, t, h.Conn, ""), listAlerts(ctx, t, h.Conn, "closed")...))
+	if len(all) != 2 {
+		t.Fatalf("listed %d alerts, want 2 (inst_x's and late): %+v", len(all), all)
+	}
+	if a := all["phantom/inst_x"]; a.State != "opened" {
+		t.Errorf("inst_x alert state %q, want opened (the legacy ack belongs to no alert)", a.State)
+	}
+	late, ok := all["late/seed_exporter_silent"]
+	if !ok || late.State != "closed" || late.Actor != "engine" {
+		t.Fatalf("late-acked alert: listed %v, state %q by %q; want closed by engine", ok, late.State, late.Actor)
+	}
+	if err := store.AckAlert(ctx, h.Conn, late.ID, "carol"); !errors.Is(err, store.ErrAlertNotOpen) {
+		t.Fatalf("ack of the closed alert: err = %v, want ErrAlertNotOpen", err)
+	}
+	s, err := store.QueryAlertSummary(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("QueryAlertSummary: %v", err)
+	}
+	if want := (store.AlertSummary{OpenCritical: 1, ClosedLast24h: 1}); *s != want {
+		t.Errorf("summary = %+v, want %+v", *s, want)
+	}
+}
