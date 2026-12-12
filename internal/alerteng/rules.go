@@ -73,12 +73,12 @@ func DefaultRules() []Rule {
 /* ----------------------------- ExporterSilent ----------------------------- */
 
 // Defaults for ExporterSilent, for new installs and new instances.
-// Stored instances keep the params they were saved with, so an install
-// upgraded from before exporter_last_seen keeps active_seconds 600 until
-// an operator or a later migration raises it. That migration must wait
-// until no older engine can run against the same settings: the older
-// rule reads active_seconds over the flows table, where a 7-day window
-// rescans a week of flows on every tick.
+// Stored instances keep the params they were saved with. An install
+// seeded before exporter_last_seen had active_seconds 600; migration
+// 000024 raises the default instance to these values if nobody has
+// edited it. An older engine must not run against settings migrated
+// that way: the older rule reads active_seconds over the flows table,
+// where a 7-day window rescans a week of flows on every tick.
 const (
 	defaultExporterSilentSeconds = 60
 	defaultExporterActiveSeconds = 7 * 24 * 60 * 60

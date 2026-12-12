@@ -1,11 +1,15 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // TestAlertRoutingPrecedence locks in the ordering between
@@ -63,6 +67,29 @@ func TestAlertRoutingPrecedence(t *testing.T) {
 				if k != c.want {
 					t.Fatalf("unexpected handler %q hit (want %q)", k, c.want)
 				}
+			}
+		})
+	}
+}
+
+// An ack or close the alert's state does not allow is a conflict, not
+// a server error: the web shows it in-app and refreshes the row.
+func TestWriteAlertActionError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"unknown id", store.ErrNotFound, http.StatusNotFound},
+		{"not open", fmt.Errorf("%w: it is closed", store.ErrAlertNotOpen), http.StatusConflict},
+		{"other", errors.New("clickhouse: timeout"), http.StatusInternalServerError},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeAlertActionError(rec, c.err)
+			if rec.Code != c.want {
+				t.Fatalf("status = %d, want %d", rec.Code, c.want)
 			}
 		})
 	}
