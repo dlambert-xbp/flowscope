@@ -14,10 +14,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/netip"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
 // Action is the high-level mutation kind. The set is closed; the api
@@ -98,11 +102,11 @@ func (w *chWriter) Record(ctx context.Context, e Event) error {
 	}
 	ipBytes := addr.As16()
 
-	const ins = `
-INSERT INTO audit_events
-   (ts, actor, action, resource, target, before_json, after_json, request_id, source_ip)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	return w.conn.Exec(ctx, ins,
+	// A batch, not Exec with bound parameters: Exec renders a byte
+	// slice as an array of numbers, which the IPv6 column rejects, so
+	// every row failed. A batch sends the address in the column's own
+	// type and keeps the timestamp's milliseconds.
+	err = w.insert(ctx,
 		time.Now().UTC(),
 		e.Actor,
 		string(e.Action),
@@ -111,8 +115,32 @@ INSERT INTO audit_events
 		beforeJSON,
 		afterJSON,
 		e.RequestID,
-		ipBytes[:],
+		net.IP(ipBytes[:]),
 	)
+	if err != nil {
+		// Callers drop this error so a failed audit write never fails
+		// the operator's change; count and log it here so it is seen.
+		obs.AuditWriteFailuresTotal.Inc()
+		slog.Warn("audit: event not recorded", "err", err,
+			"action", string(e.Action), "resource", e.Resource, "target", e.Target)
+	}
+	return err
+}
+
+func (w *chWriter) insert(ctx context.Context, values ...any) error {
+	batch, err := w.conn.PrepareBatch(ctx, `INSERT INTO audit_events
+   (ts, actor, action, resource, target, before_json, after_json, request_id, source_ip)`)
+	if err != nil {
+		return fmt.Errorf("audit: prepare: %w", err)
+	}
+	if err := batch.Append(values...); err != nil {
+		_ = batch.Abort()
+		return fmt.Errorf("audit: append: %w", err)
+	}
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("audit: send: %w", err)
+	}
+	return nil
 }
 
 type noopWriter struct{}
