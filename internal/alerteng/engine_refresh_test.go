@@ -141,7 +141,8 @@ func TestInstanceRule_DefinitionStampTracksEdits(t *testing.T) {
 }
 
 // ledgerlessConn is recConn whose alert_events ledger can't be read:
-// Run's bootstrap fails (logged, then skipped), so a test can drive the
+// Run's bootstrap fails (counted and logged; evaluation would wait for
+// it, but this test never evaluates), so a test can drive the
 // rest of Run without ClickHouse.
 type ledgerlessConn struct{ *recConn }
 

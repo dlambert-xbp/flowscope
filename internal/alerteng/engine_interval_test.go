@@ -29,11 +29,12 @@ func (r *intervalStub) Evaluate(ctx context.Context, c driver.Conn) ([]Violation
 // auto-close, even though the rule's (unseen) result would have cleared.
 func TestEvaluate_IntervalRuleSkipsAndHolds(t *testing.T) {
 	conn := &recConn{}
+	clock := newFakeClock()
 	rule := &intervalStub{
 		stubRule: stubRule{id: "baseline", viol: []Violation{{Scope: "a→b", GroupKey: "g"}}},
 		every:    time.Hour,
 	}
-	e := New(conn, []Rule{rule}, time.Second).WithStabilityWindow(0)
+	e := withClock(New(conn, []Rule{rule}, time.Second).WithStabilityWindow(0), clock)
 	ctx := context.Background()
 
 	e.evaluate(ctx) // first tick always evaluates
@@ -42,7 +43,10 @@ func TestEvaluate_IntervalRuleSkipsAndHolds(t *testing.T) {
 	}
 
 	rule.viol = nil // would clear, but the engine must not look yet
+	// 10 minutes of skipped ticks: past heartbeatEvery, so a heartbeat
+	// for the held alert would show, and inside the 1h interval.
 	for i := 0; i < 5; i++ {
+		clock.advance(2 * time.Minute)
 		e.evaluate(ctx)
 	}
 	if rule.calls != 1 {
@@ -59,7 +63,7 @@ func TestEvaluate_IntervalRuleSkipsAndHolds(t *testing.T) {
 	}
 
 	// Interval elapses: the rule runs again and the alert closes.
-	e.lastEval[keyOwner(rule)] = evalMark{at: time.Now().Add(-2 * time.Hour)}
+	e.lastEval[keyOwner(rule)] = evalMark{at: clock.t.Add(-2 * time.Hour)}
 	e.evaluate(ctx)
 	if rule.calls != 2 {
 		t.Fatalf("rule calls after interval elapsed = %d, want 2", rule.calls)

@@ -497,9 +497,14 @@ type batch struct {
 // again, and a second holding more than limit events would then return
 // the same events on every tick while all newer ones waited behind it.
 //
-// The cursor's own second is read again on purpose. The engine inserts
-// asynchronously, so some of its rows may not have landed when the last
-// batch was read.
+// The cursor's own second is read again on purpose: a row can land
+// after a newer one was read. The engine and the api write
+// independently, and an insert still in flight when the last batch was
+// read can carry an earlier ts than the newest row that batch saw. The
+// engine stamps its rows just before it sends them, so its rows trail
+// by at most the batch's round-trip, but they can still land after a
+// newer api row; one that trails by more than the re-read second is not
+// sent.
 func (d *Dispatcher) fetchBatch(ctx context.Context, cur time.Time, limit int) (batch, error) {
 	from := cur.UTC().Truncate(time.Second)
 	after := from.Add(time.Second)

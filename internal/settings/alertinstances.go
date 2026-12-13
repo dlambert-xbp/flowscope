@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -28,9 +29,11 @@ type AlertInstancesStore interface {
 	Update(ctx context.Context, in AlertRuleInstance, actor string) (*AlertRuleInstance, error)
 	Delete(ctx context.Context, instanceID, actor string) error
 	// EnsureSeed lazy-creates the per-template default instance if
-	// none exists. Idempotent. The api calls it on first read so
-	// templates added after migration 000017 get a default row
-	// without requiring a follow-up migration.
+	// none exists (Get returns ErrNotFound). Idempotent. Any other read
+	// error is returned and nothing is written, so a ClickHouse hiccup
+	// cannot reset an operator-edited seed to its defaults. The api
+	// calls it on first read so templates added after migration 000017
+	// get a default row without requiring a follow-up migration.
 	EnsureSeed(ctx context.Context, templateID, name string, defaultParams map[string]any, defaultSeverity string) (*AlertRuleInstance, error)
 }
 
@@ -166,8 +169,16 @@ func (s *chAlertInstancesStore) Delete(ctx context.Context, instanceID, actor st
 
 func (s *chAlertInstancesStore) EnsureSeed(ctx context.Context, templateID, name string, defaultParams map[string]any, defaultSeverity string) (*AlertRuleInstance, error) {
 	id := SeedInstanceID(templateID)
-	if cur, err := s.Get(ctx, id); err == nil {
+	cur, err := s.Get(ctx, id)
+	switch {
+	case err == nil:
 		return cur, nil
+	case !errors.Is(err, ErrNotFound):
+		// A failed read says nothing about whether the seed exists.
+		// Writing the defaults now would overwrite an operator's edits
+		// to it (the newest updated_at wins), so leave it for the next
+		// refresh.
+		return nil, fmt.Errorf("alert_rule_instances: ensure seed %s: %w", id, err)
 	}
 	now := time.Now().UTC()
 	in := AlertRuleInstance{

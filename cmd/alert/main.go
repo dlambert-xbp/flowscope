@@ -1,7 +1,9 @@
 // Command alert runs the FlowScope alert engine. It evaluates the
 // built-in rule set on a ticker and writes alert state transitions to
 // the alert_events table. The api service reads from that table to
-// serve /api/alerts; this binary writes only.
+// serve /api/alerts and writes operator acks and closes to it; this
+// binary reads it back only to restore state on a new leadership term
+// and to honor operator closes.
 //
 // In the same process the webhook dispatcher polls alert_events for
 // opened / closed transitions and fans out to enabled

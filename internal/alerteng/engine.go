@@ -4,13 +4,27 @@
 // a ticker. Each Rule is a pure function over ClickHouse: it queries
 // the data plane and returns the set of currently-violating
 // (scope, group_key) tuples. The engine diffs that against the last
-// known open set and writes one append-only row to alert_events for
-// each transition (opened, heartbeat, closed).
+// known open set and appends rows to alert_events: 'opened' when a key
+// starts violating, 'closed' once it has stayed clear for the stability
+// window, and, while it stays open, a 'heartbeat' at most every
+// heartbeatEvery as evidence the condition still holds.
+//
+// An alert's state comes from its transition rows (opened, acknowledged,
+// closed; see store.AlertStateCTE). Heartbeats never change it, so an
+// operator's ack sticks until the engine closes the alert. An
+// operator's manual close is honored: the engine writes nothing more
+// for that alert while its condition holds, and once it has cleared, a
+// new violation opens a new episode (and a new notification).
+//
+// All of a tick's rows go to ClickHouse in one synchronous batch. The
+// engine's in-memory state moves only once the batch has landed, so a
+// failed write is counted (flowscope_alert_write_failures_total) and
+// retried on the next tick rather than lost.
 //
 // Per VISION.md §6 — JSON rules, no DSL, no YAML inheritance, alert
 // hygiene is a feature. Auto-close (rules clearing themselves when
-// the condition recovers) is built in; webhook / email / syslog
-// channels arrive in a follow-up slice.
+// the condition recovers) is built in; notification channels live in
+// internal/notifier.
 package alerteng
 
 import (
@@ -25,6 +39,8 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/obs"
+	"github.com/dlambert-xbp/flowscope/internal/settings"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // Severity values. Stable strings — reused as Prometheus labels and
@@ -44,7 +60,7 @@ const (
 )
 
 // Violation is what a Rule returns: one row per current breach. The
-// engine builds (rule_id, scope, group_key) keys from these values.
+// engine builds (owner, scope, group_key) keys from these values.
 type Violation struct {
 	Scope    string
 	GroupKey string
@@ -120,15 +136,32 @@ type evalMark struct {
 	def string
 }
 
+// heartbeatEvery is how often the engine writes a heartbeat row for an
+// alert that stays open. Heartbeats only show the condition still
+// holds (the detail timeline, last_active_at); state comes from
+// transitions, so writing one every tick would only grow the ledger.
+const heartbeatEvery = 5 * time.Minute
+
+// ledgerTimeout bounds each ledger read and write the engine makes, so
+// a stuck ClickHouse cannot hold the engine's lock forever.
+const ledgerTimeout = 30 * time.Second
+
+// insertAlertEvents is the batch insert for every row the engine
+// writes. A batch keeps ts to the millisecond; a bound Exec would
+// truncate it to the second.
+const insertAlertEvents = `INSERT INTO alert_events
+	(ts, rule_id, instance_id, severity, state, scope, group_key, title, body, runbook, actor, labels)`
+
 // Engine evaluates Rules on a tick and writes alert_events rows.
 type Engine struct {
 	conn            driver.Conn
 	tick            time.Duration
 	refreshTick     time.Duration
 	stabilityWindow time.Duration
-	src             RuleSettingsSource         // legacy override source; nil ok
-	instanceSrc     InstanceSettingsSource     // new instance-aware source; preferred when set
-	registry        TemplateRegistry           // built-in templates keyed by id
+	src             RuleSettingsSource     // legacy override source; nil ok
+	instanceSrc     InstanceSettingsSource // new instance-aware source; preferred when set
+	registry        TemplateRegistry       // built-in templates keyed by id
+	now             func() time.Time       // clock; time.Now outside tests
 
 	mu      sync.Mutex
 	rules   []Rule    // guarded by mu
@@ -136,18 +169,50 @@ type Engine struct {
 	// fingerprint is rulesFingerprint(rules) for the instance source;
 	// refresh swaps the rules only when it changes. Guarded by mu.
 	fingerprint string
-	open        map[string]openAlert // guarded by mu; key = instance_id|scope|group_key (or rule_id| when no instance)
+	// open holds the alerts the engine has opened and not yet closed,
+	// keyed by alertKey(owner, scope, group_key). Guarded by mu.
+	open map[string]openAlert
+	// suppressed holds the alerts an operator closed while their
+	// condition still held. The engine writes nothing for them until
+	// the condition has stayed clear for the stability window, then
+	// forgets them. Same keys as open; a key is never in both. Guarded
+	// by mu.
+	suppressed map[string]suppression
+	// bootstrapped is whether open and suppressed have been rebuilt from
+	// the ledger this term. Until they have, evaluate retries the
+	// rebuild and evaluates nothing: without it the engine would re-open
+	// (and notify again) every alert that is already open, undoing acks,
+	// and re-open alerts an operator closed. Guarded by mu.
+	bootstrapped bool
 	// lastEval records when each IntervalRule (keyed by keyOwner) was
 	// last evaluated, successful or not, and which definition ran.
 	// Guarded by mu. Lazily created.
 	lastEval map[string]evalMark
 }
 
+// openAlert is one alert the engine has open.
 type openAlert struct {
+	ruleID     string // template id, written on every row (close rows included)
+	instanceID string // instance_id written on its rows; '' for legacy rules
 	severity   string
 	openedAt   time.Time
-	lastActive time.Time
-	clearedAt  time.Time // zero while violating; set to now() on first clear tick
+	lastActive time.Time // last tick the condition was seen violating
+	// lastWritten is the ts of the newest opened or heartbeat row that
+	// landed; the next heartbeat is due heartbeatEvery after it.
+	lastWritten time.Time
+	clearedAt   time.Time // zero while violating; set to now() on first clear tick
+}
+
+// suppression is an alert an operator closed while it was violating.
+type suppression struct {
+	ruleID    string
+	clearedAt time.Time // zero while violating; set on the first clear tick
+	// provisional marks a suppression bootstrap reloaded from the
+	// ledger. The ledger can't tell whether it ended in an earlier term
+	// (ending one writes nothing), so it ends at once on the first
+	// evaluation that finds the condition clear; seen violating first,
+	// it is the live one and becomes an ordinary suppression.
+	provisional bool
 }
 
 // New returns an Engine ready to Run. tick controls evaluation
@@ -167,7 +232,9 @@ func New(conn driver.Conn, rules []Rule, tick time.Duration) *Engine {
 		tick:            tick,
 		refreshTick:     60 * time.Second,
 		stabilityWindow: 60 * time.Second,
+		now:             time.Now,
 		open:            make(map[string]openAlert),
+		suppressed:      make(map[string]suppression),
 	}
 }
 
@@ -221,14 +288,7 @@ func (e *Engine) WithInstanceSource(src InstanceSettingsSource, registry Templat
 // previous term is stale, since another replica may have opened or
 // closed alerts while this one was a follower.
 func (e *Engine) Run(ctx context.Context) error {
-	e.mu.Lock()
-	e.open = make(map[string]openAlert)
-	e.lastEval = make(map[string]evalMark) // new term: evaluate every rule on the first tick
-	err := e.bootstrapOpenState(ctx)
-	e.mu.Unlock()
-	if err != nil {
-		slog.Warn("alerteng: bootstrap open state failed", "err", err)
-	}
+	e.startTerm(ctx)
 	// A replica that wins the lease may have been a follower since
 	// before an operator disabled, deleted or edited an instance, and
 	// its rules are the set it loaded then. Load the current set before
@@ -255,6 +315,30 @@ func (e *Engine) Run(ctx context.Context) error {
 			e.refreshRules(ctx)
 		}
 	}
+}
+
+// startTerm resets everything held in memory from a previous term and
+// rebuilds open and suppressed state from the ledger. When the rebuild
+// fails, evaluate retries it before evaluating anything.
+func (e *Engine) startTerm(ctx context.Context) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.open = make(map[string]openAlert)
+	e.suppressed = make(map[string]suppression)
+	e.lastEval = make(map[string]evalMark) // new term: evaluate every rule on the first tick
+	e.bootstrapped = false
+	e.bootstrap(ctx)
+}
+
+// bootstrap rebuilds open and suppressed state from the ledger and
+// records whether it succeeded. Callers hold e.mu.
+func (e *Engine) bootstrap(ctx context.Context) {
+	if err := e.bootstrapOpenState(ctx); err != nil {
+		obs.AlertBootstrapFailuresTotal.Inc()
+		slog.Warn("alerteng: bootstrap open state failed; evaluation waits for it", "err", err)
+		return
+	}
+	e.bootstrapped = true
 }
 
 // refreshRules reloads from the active settings source and swaps the
@@ -307,17 +391,49 @@ func (e *Engine) refreshRules(ctx context.Context) {
 	slog.Info("alerteng: rules reloaded", "rules", len(rules), "version", version)
 }
 
+// pendingWrite is one row of a tick's batch and the in-memory change
+// that becomes true once the row has landed.
+//
+// row.ts is left zero: flush stamps every row of the batch with the
+// time it is written and passes that time to commit.
+type pendingWrite struct {
+	row    alertRow
+	commit func(ts time.Time)
+}
+
 // evaluate runs every Rule once and reconciles open state.
 //
-// Open-alert keying uses (instance_id, scope, group_key) when the
-// rule is an InstanceRule, falling back to (rule_id, scope, group_key)
-// for legacy rules. The two key spaces never collide because the
-// instance form uses instance_id (always 'inst_<uuid>' or
-// 'seed_<template_id>') and the legacy form uses the bare template_id.
+// Alerts are keyed by (owner, scope, group_key), owner being the
+// instance_id of an InstanceRule ('inst_<uuid>' or 'seed_<template>')
+// and seed_<rule_id> for a legacy rule — the same owner
+// store.AlertStateCTE gives the rows a legacy rule writes with
+// an empty instance_id.
+//
+// The tick's rows are written in one batch at the end; opens, closes
+// and heartbeat stamps are applied to memory only if it lands.
 func (e *Engine) evaluate(ctx context.Context) {
-	now := time.Now().UTC()
+	now := e.now().UTC()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Nothing is evaluated until this term's state has been rebuilt
+	// from the ledger (see bootstrapped).
+	if !e.bootstrapped {
+		e.bootstrap(ctx)
+		if !e.bootstrapped {
+			return
+		}
+	}
+
+	// Operator closes first, so this tick writes nothing more for an
+	// alert closed by hand since the last one: no heartbeat, and no
+	// auto-close (a second RESOLVED). Without them the engine cannot
+	// tell, so it waits.
+	if err := e.applyOperatorCloses(ctx); err != nil {
+		slog.Warn("alerteng: read operator closes failed; skipping tick", "err", err)
+		obs.AlertOperatorReadFailuresTotal.Inc()
+		return
+	}
 
 	currentlyViolating := make(map[string]bool, len(e.open))
 	// failedOwners holds the key owners whose rule errored this tick.
@@ -332,10 +448,12 @@ func (e *Engine) evaluate(ctx context.Context) {
 	if e.lastEval == nil {
 		e.lastEval = make(map[string]evalMark)
 	}
+	var writes []pendingWrite
+	opening := make(map[string]bool) // keys with an opened row in this tick's batch
 
 	for _, r := range e.rules {
+		owner := keyOwner(r)
 		if iv := minIntervalOf(r); iv > 0 {
-			owner := keyOwner(r)
 			def := definitionOf(r)
 			// The interval throttles re-running the same query; an
 			// edited definition is due at once so the operator's change
@@ -353,46 +471,79 @@ func (e *Engine) evaluate(ctx context.Context) {
 		if err != nil {
 			slog.Warn("alerteng: rule failed", "rule", r.ID(), "err", err)
 			obs.AlertRuleEvalFailuresTotal.WithLabelValues(r.ID()).Inc()
-			failedOwners[keyOwner(r)] = true
+			failedOwners[owner] = true
 			continue
 		}
 		instanceID := instanceIDOf(r)
+		ruleID := r.ID()
 		for _, v := range violations {
-			key := alertKey(keyOwner(r), v.Scope, v.GroupKey)
+			key := alertKey(owner, v.Scope, v.GroupKey)
 			currentlyViolating[key] = true
 
+			if s, ok := e.suppressed[key]; ok {
+				// Closed by an operator and still violating: say
+				// nothing until it clears. A suppression bootstrap
+				// reloaded is the live one once seen violating.
+				s.clearedAt = time.Time{}
+				s.provisional = false
+				e.suppressed[key] = s
+				continue
+			}
 			if existing, ok := e.open[key]; ok {
-				// Heartbeat — already open. clearedAt resets to zero so
-				// a brief clear tick followed by a re-fire doesn't count
+				// Already open. clearedAt resets to zero so a brief
+				// clear tick followed by a re-fire doesn't count
 				// against the stability window.
-				e.open[key] = openAlert{
-					severity:   existing.severity,
-					openedAt:   existing.openedAt,
-					lastActive: now,
+				existing.lastActive = now
+				existing.clearedAt = time.Time{}
+				e.open[key] = existing
+				if now.Sub(existing.lastWritten) < heartbeatEvery {
+					continue
 				}
-				e.write(ctx, alertRow{
-					ts: now, ruleID: r.ID(), instanceID: instanceID,
-					severity: existing.severity, state: StateHeartbeat,
-					scope: v.Scope, groupKey: v.GroupKey, title: v.Title, body: v.Body, runbook: r.Runbook(),
-					labels: v.Labels,
+				writes = append(writes, pendingWrite{
+					row: alertRow{
+						ruleID: ruleID, instanceID: instanceID,
+						severity: existing.severity, state: StateHeartbeat,
+						scope: v.Scope, groupKey: v.GroupKey, title: v.Title, body: v.Body, runbook: r.Runbook(),
+						labels: v.Labels,
+					},
+					commit: func(ts time.Time) {
+						if oa, ok := e.open[key]; ok {
+							oa.lastWritten = ts
+							e.open[key] = oa
+						}
+					},
 				})
-			} else {
-				severity := v.Severity
-				if severity == "" {
-					severity = r.Severity()
-				}
-				e.open[key] = openAlert{severity: severity, openedAt: now, lastActive: now}
-				e.write(ctx, alertRow{
-					ts: now, ruleID: r.ID(), instanceID: instanceID,
+				continue
+			}
+			if opening[key] {
+				continue // the rule returned the key twice
+			}
+			opening[key] = true
+			severity := v.Severity
+			if severity == "" {
+				severity = r.Severity()
+			}
+			oa := openAlert{
+				ruleID: ruleID, instanceID: instanceID, severity: severity,
+				lastActive: now, // openedAt and lastWritten: the row's ts, set on commit
+			}
+			scope, title := v.Scope, v.Title
+			writes = append(writes, pendingWrite{
+				row: alertRow{
+					ruleID: ruleID, instanceID: instanceID,
 					severity: severity, state: StateOpened,
 					scope: v.Scope, groupKey: v.GroupKey, title: v.Title, body: v.Body, runbook: r.Runbook(),
 					labels: v.Labels,
-				})
-				slog.Info("alerteng: opened",
-					"rule", r.ID(), "instance", instanceID, "severity", severity,
-					"scope", v.Scope, "title", v.Title,
-				)
-			}
+				},
+				commit: func(ts time.Time) {
+					oa.openedAt, oa.lastWritten = ts, ts
+					e.open[key] = oa
+					slog.Info("alerteng: opened",
+						"rule", oa.ruleID, "instance", oa.instanceID, "severity", oa.severity,
+						"scope", scope, "title", title,
+					)
+				},
+			})
 		}
 	}
 
@@ -404,7 +555,8 @@ func (e *Engine) evaluate(ctx context.Context) {
 		if currentlyViolating[key] {
 			continue
 		}
-		if owner, _, _ := splitAlertKey(key); failedOwners[owner] {
+		owner, scope, groupKey := splitAlertKey(key)
+		if failedOwners[owner] {
 			continue // rule errored this tick: state unknown, hold
 		}
 		if oa.clearedAt.IsZero() {
@@ -414,22 +566,191 @@ func (e *Engine) evaluate(ctx context.Context) {
 		if now.Sub(oa.clearedAt) < e.stabilityWindow {
 			continue
 		}
-		owner, scope, groupKey := splitAlertKey(key)
-		// Recover a usable rule_id for the close row. If the owner is
-		// an instance_id ('inst_…' or 'seed_<template>'), the
-		// template_id is recoverable from the seed prefix; otherwise
-		// the owner already IS the rule_id.
-		ruleID, instanceID := ruleAndInstanceFromOwner(owner)
-		e.write(ctx, alertRow{
-			ts: now, ruleID: ruleID, instanceID: instanceID,
-			severity: oa.severity, state: StateClosed,
-			scope: scope, groupKey: groupKey,
-			title: "auto-closed: condition cleared",
-			body:  "condition cleared at evaluation tick",
+		stableFor := now.Sub(oa.clearedAt)
+		writes = append(writes, pendingWrite{
+			row: alertRow{
+				ruleID: oa.ruleID, instanceID: oa.instanceID,
+				severity: oa.severity, state: StateClosed,
+				scope: scope, groupKey: groupKey,
+				title: "auto-closed: condition cleared",
+				body:  "condition cleared at evaluation tick",
+			},
+			commit: func(time.Time) {
+				delete(e.open, key)
+				slog.Info("alerteng: closed", "rule", oa.ruleID, "instance", oa.instanceID, "scope", scope, "stable_for", stableFor)
+			},
 		})
-		slog.Info("alerteng: closed", "rule", ruleID, "instance", instanceID, "scope", scope, "stable_for", now.Sub(oa.clearedAt))
-		delete(e.open, key)
 	}
+
+	// An alert an operator closed is forgotten, silently, once its
+	// condition has stayed clear for the stability window. A violation
+	// after that opens a new episode. A provisional suppression
+	// (reloaded by bootstrap) ends on the first clear evaluation: it may
+	// have ended in an earlier term, and holding it for the window would
+	// swallow a new incident that starts meanwhile (for an IntervalRule
+	// the window spans a whole MinInterval).
+	for key, s := range e.suppressed {
+		if currentlyViolating[key] {
+			continue
+		}
+		owner, scope, _ := splitAlertKey(key)
+		if failedOwners[owner] {
+			continue
+		}
+		if s.provisional {
+			delete(e.suppressed, key)
+			slog.Info("alerteng: reloaded manual close found clear; ended", "rule", s.ruleID, "instance", owner, "scope", scope)
+			continue
+		}
+		if s.clearedAt.IsZero() {
+			s.clearedAt = now
+			e.suppressed[key] = s
+		}
+		if now.Sub(s.clearedAt) < e.stabilityWindow {
+			continue
+		}
+		delete(e.suppressed, key)
+		slog.Info("alerteng: manually closed alert cleared", "rule", s.ruleID, "instance", owner, "scope", scope)
+	}
+
+	e.flush(ctx, writes)
+}
+
+// flush writes the tick's rows in one batch and, once it has landed,
+// applies their in-memory changes. A failed batch changes nothing, so
+// the next tick writes the same opens and closes again (a heartbeat is
+// simply due again).
+//
+// Every row is stamped with the time the batch is written, not the
+// tick's start: evaluating every rule can take seconds, and the
+// dispatcher's cursor may pass a row stamped that far back (it re-reads
+// only the cursor's own second). The stamp is truncated to the
+// millisecond the ledger keeps, so openedAt in memory equals the
+// opened row's ts.
+func (e *Engine) flush(ctx context.Context, writes []pendingWrite) {
+	if len(writes) == 0 {
+		return
+	}
+	ts := e.now().UTC().Truncate(time.Millisecond)
+	rows := make([]alertRow, len(writes))
+	for i, w := range writes {
+		rows[i] = w.row
+		rows[i].ts = ts
+	}
+	if err := e.writeRows(ctx, rows); err != nil {
+		obs.AlertWriteFailuresTotal.Inc()
+		slog.Warn("alerteng: write failed; retrying next tick", "rows", len(rows), "err", err)
+		return
+	}
+	for _, w := range writes {
+		w.commit(ts)
+	}
+}
+
+// writeRows inserts rows into alert_events in one synchronous batch.
+func (e *Engine) writeRows(ctx context.Context, rows []alertRow) error {
+	ctx, cancel := context.WithTimeout(ctx, ledgerTimeout)
+	defer cancel()
+	batch, err := e.conn.PrepareBatch(ctx, insertAlertEvents)
+	if err != nil {
+		return fmt.Errorf("alerteng: prepare alert_events batch: %w", err)
+	}
+	for _, r := range rows {
+		if r.actor == "" {
+			r.actor = "engine"
+		}
+		if r.labels == nil {
+			r.labels = map[string]string{}
+		}
+		if err := batch.Append(
+			r.ts, r.ruleID, r.instanceID, r.severity, r.state, r.scope, r.groupKey,
+			r.title, r.body, r.runbook, r.actor, r.labels,
+		); err != nil {
+			_ = batch.Abort()
+			return fmt.Errorf("alerteng: append alert_events row: %w", err)
+		}
+	}
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("alerteng: send alert_events batch: %w", err)
+	}
+	return nil
+}
+
+// operatorClosesQuery reads the closes operators made (POST
+// /api/alerts/{id}/close) from a point in time on, owner bridged the
+// same way as store.AlertStateCTE. Acks need no engine action: they
+// change only the state the api shows, and the engine's heartbeats
+// never override them. The bound is epoch milliseconds, since a bound
+// time.Time is truncated to the second.
+const operatorClosesQuery = `
+SELECT ` + store.AlertOwnerExpr + `, scope, group_key, ts
+FROM alert_events
+WHERE state = 'closed'
+  AND actor != 'engine'
+  AND ts >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')
+ORDER BY ts ASC`
+
+// applyOperatorCloses moves each open alert an operator closed during
+// its current episode from open to suppressed.
+//
+// It reads every operator close since the oldest open episode began,
+// not from a cursor: the store writes a close strictly after the opened
+// row of the episode it answers, so this bound needs no allowance for a
+// clock that disagrees with the engine's, or for an insert that lands
+// late. A close older than an alert's openedAt answers an earlier
+// episode and is ignored; a close already applied finds its key gone
+// from open, so reading it again is harmless. Callers hold e.mu.
+func (e *Engine) applyOperatorCloses(ctx context.Context) error {
+	if len(e.open) == 0 {
+		return nil
+	}
+	var from time.Time
+	for _, oa := range e.open {
+		if from.IsZero() || oa.openedAt.Before(from) {
+			from = oa.openedAt
+		}
+	}
+	qctx, cancel := context.WithTimeout(ctx, ledgerTimeout)
+	defer cancel()
+	rows, err := e.conn.Query(qctx, operatorClosesQuery, from.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("alerteng: read operator closes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type opClose struct {
+		key string
+		ts  time.Time
+	}
+	var closes []opClose
+	for rows.Next() {
+		var (
+			owner, scope, groupKey string
+			ts                     time.Time
+		)
+		if err := rows.Scan(&owner, &scope, &groupKey, &ts); err != nil {
+			return fmt.Errorf("alerteng: scan operator close: %w", err)
+		}
+		closes = append(closes, opClose{key: alertKey(owner, scope, groupKey), ts: ts.UTC()})
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("alerteng: read operator closes: %w", err)
+	}
+
+	if e.suppressed == nil {
+		e.suppressed = make(map[string]suppression)
+	}
+	for _, c := range closes {
+		oa, ok := e.open[c.key]
+		if !ok || c.ts.Before(oa.openedAt) {
+			continue
+		}
+		delete(e.open, c.key)
+		e.suppressed[c.key] = suppression{ruleID: oa.ruleID}
+		owner, scope, _ := splitAlertKey(c.key)
+		slog.Info("alerteng: closed by an operator; quiet until the condition clears",
+			"rule", oa.ruleID, "instance", owner, "scope", scope)
+	}
+	return nil
 }
 
 // instanceIDOf returns the instance_id for an InstanceRule, or "" for
@@ -441,129 +762,104 @@ func instanceIDOf(r Rule) string {
 	return ""
 }
 
-// keyOwner returns the value used as the first segment of an alert
-// key — instance_id when present, rule_id otherwise. Keeps legacy
-// behavior intact for tests + degraded-mode deployments.
+// keyOwner returns the first segment of an alert key: the instance_id
+// of an InstanceRule, else the seed instance id of the rule
+// (seed_<rule_id>). A legacy rule writes an empty instance_id, and the ledger
+// (store.AlertStateCTE) attributes those rows to the seed instance, so
+// the engine keys them the same way and its bootstrap and the operator
+// closes it reads line up with what it evaluates.
 func keyOwner(r Rule) string {
 	if ir, ok := r.(InstanceRule); ok {
 		return ir.InstanceID()
 	}
-	return r.ID()
+	return settings.SeedInstanceID(r.ID())
 }
 
-// ruleAndInstanceFromOwner reverses keyOwner. Recognizes the seed-id
-// form so close events for seed instances carry both the rule_id and
-// the instance_id.
-func ruleAndInstanceFromOwner(owner string) (ruleID, instanceID string) {
-	switch {
-	case strings.HasPrefix(owner, "seed_"):
-		return owner[len("seed_"):], owner
-	case strings.HasPrefix(owner, "inst_"):
-		// We don't carry the template_id in the legacy alertKey shape
-		// for operator-created instances; closing rows leave rule_id
-		// blank rather than misattribute. The api lookups join on
-		// instance_id where it matters.
-		return "", owner
-	default:
-		return owner, ""
-	}
-}
-
-// bootstrapOpenState reconciles the in-memory open set from the
-// existing event ledger so a restart doesn't re-open alerts that
-// were already open and doesn't close ones that should remain open.
+// bootstrapOpenState rebuilds the in-memory state from the ledger, so a
+// restart neither re-opens alerts that are already open nor drops ones
+// that should stay open. It reads store.AlertStateCTE, the same state
+// the api shows:
 //
-// Open-alert bridge for the instance migration: pre-instance rows
-// carry instance_id = '' on the new column (or the column is
-// freshly-added and defaults to ''). Those rows are reattributed to
-// the seed instance for their rule_id (instance_id = 'seed_' + rule_id)
-// before being placed in the in-memory open map. Net effect: a
-// post-migration restart heartbeats existing alerts under the new
-// keying instead of dupe-firing close + re-open events.
+//   - opened or acknowledged alerts go into e.open (heartbeats resume
+//     heartbeatEvery after the newest row);
+//   - alerts whose newest transition is an operator's close go into
+//     e.suppressed, provisionally: the ledger can't tell a suppression
+//     that ended in an earlier term from a live one, so it ends on the
+//     first evaluation that finds the condition clear, and holds only
+//     when the condition still violates then. If the condition cleared
+//     and fired again while no leader ran, that one re-fire is swallowed
+//     too, until it clears;
+//   - alerts the engine closed are done.
+//
+// Rows written before instances existed (empty instance_id) belong to the
+// seed instance of their rule, merged by time with that instance's own
+// rows: a legacy ack followed by the seed's engine close reads as
+// closed and is not reloaded. Keys made only of operator rows are not
+// alerts (AlertStateCTE), so they are never loaded.
+//
+// e.open and e.suppressed are replaced only when the whole read
+// succeeds; on an error they are left empty. Callers hold e.mu.
 func (e *Engine) bootstrapOpenState(ctx context.Context) error {
-	const q = `
-SELECT
-    rule_id,
-    instance_id,
-    scope,
-    group_key,
-    argMax(severity, ts) AS severity,
-    min(ts) AS opened_at,
-    max(ts) AS last_active_at,
-    argMax(state, ts) AS state
-FROM alert_events
-WHERE ts >= now() - INTERVAL 7 DAY
-GROUP BY rule_id, instance_id, scope, group_key`
-	rows, err := e.conn.Query(ctx, q)
+	const q = "WITH " + store.AlertStateCTE + `
+SELECT owner, scope, group_key, rule_id, state, severity, opened_at, last_active_at
+FROM alert_state
+WHERE state IN ('opened', 'acknowledged') OR (state = 'closed' AND actor != 'engine')`
+	e.open = make(map[string]openAlert)
+	e.suppressed = make(map[string]suppression)
+	qctx, cancel := context.WithTimeout(ctx, ledgerTimeout)
+	defer cancel()
+	rows, err := e.conn.Query(qctx, q)
 	if err != nil {
 		return fmt.Errorf("alerteng: bootstrap query: %w", err)
 	}
-	defer rows.Close()
-	loaded := 0
-	bridged := 0
+	defer func() { _ = rows.Close() }()
+	open := make(map[string]openAlert)
+	suppressed := make(map[string]suppression)
 	for rows.Next() {
 		var (
-			ruleID, instanceID, scope, groupKey, severity, state string
-			openedAt, lastActiveAt                               time.Time
+			owner, scope, groupKey, ruleID, state, severity string
+			openedAt, lastActiveAt                          time.Time
 		)
-		if err := rows.Scan(&ruleID, &instanceID, &scope, &groupKey, &severity, &openedAt, &lastActiveAt, &state); err != nil {
-			return err
+		if err := rows.Scan(&owner, &scope, &groupKey, &ruleID, &state, &severity, &openedAt, &lastActiveAt); err != nil {
+			return fmt.Errorf("alerteng: bootstrap scan: %w", err)
 		}
+		if ruleID == "" && settings.IsSeedID(owner) {
+			ruleID = strings.TrimPrefix(owner, "seed_")
+		}
+		key := alertKey(owner, scope, groupKey)
 		if state == StateClosed {
+			suppressed[key] = suppression{ruleID: ruleID, provisional: true}
 			continue
 		}
-		// Bridge legacy events to the seed instance for their rule_id.
-		owner := instanceID
-		if owner == "" && ruleID != "" {
-			owner = "seed_" + ruleID
-			bridged++
-		} else if owner == "" {
-			continue // unattributable — skip
+		open[key] = openAlert{
+			ruleID: ruleID, instanceID: owner, severity: severity,
+			openedAt: openedAt.UTC(), lastActive: lastActiveAt.UTC(), lastWritten: lastActiveAt.UTC(),
 		}
-		e.open[alertKey(owner, scope, groupKey)] = openAlert{
-			severity: severity, openedAt: openedAt, lastActive: lastActiveAt,
-		}
-		loaded++
 	}
-	if loaded > 0 {
-		slog.Info("alerteng: bootstrap restored open alerts", "count", loaded, "bridged_pre_instance", bridged)
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("alerteng: bootstrap read: %w", err)
 	}
-	return rows.Err()
+	e.open, e.suppressed = open, suppressed
+	if len(open) > 0 || len(suppressed) > 0 {
+		slog.Info("alerteng: bootstrap restored alerts", "open", len(open), "closed_by_operator", len(suppressed))
+	}
+	return nil
 }
 
 // alertRow is what the engine writes to alert_events.
 type alertRow struct {
-	ts                                                 time.Time
+	ts                                                   time.Time
 	ruleID, instanceID, severity, state, scope, groupKey string
-	title, body, runbook                               string
-	actor                                              string
-	labels                                             map[string]string
+	title, body, runbook                                 string
+	actor                                                string
+	labels                                               map[string]string
 }
 
-func (e *Engine) write(ctx context.Context, r alertRow) {
-	if r.actor == "" {
-		r.actor = "engine"
-	}
-	if r.labels == nil {
-		r.labels = map[string]string{}
-	}
-	if err := e.conn.AsyncInsert(ctx,
-		`INSERT INTO alert_events
-		   (ts, rule_id, instance_id, severity, state, scope, group_key, title, body, runbook, actor, labels)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		false,
-		r.ts, r.ruleID, r.instanceID, r.severity, r.state, r.scope, r.groupKey,
-		r.title, r.body, r.runbook, r.actor, r.labels,
-	); err != nil {
-		slog.Warn("alerteng: write failed", "rule", r.ruleID, "instance", r.instanceID, "err", err)
-	}
+func alertKey(owner, scope, groupKey string) string {
+	return owner + "\x1f" + scope + "\x1f" + groupKey
 }
 
-func alertKey(ruleID, scope, groupKey string) string {
-	return ruleID + "\x1f" + scope + "\x1f" + groupKey
-}
-
-func splitAlertKey(k string) (ruleID, scope, groupKey string) {
+func splitAlertKey(k string) (owner, scope, groupKey string) {
 	parts := strings.SplitN(k, "\x1f", 3)
 	if len(parts) != 3 {
 		return k, "", ""
