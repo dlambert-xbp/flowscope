@@ -928,6 +928,22 @@ function RawRecord({ flow }: { flow: RecentFlow }) {
       title: `0x${flow.tcp_flags.toString(16).padStart(2, '0')} = ${flow.tcp_flags}`,
     },
     { k: 'source', v: flow.source, mono: true },
+    {
+      k: 'sampling',
+      v:
+        flow.sampling_rate > 1
+          ? `1 in ${fmt.num(flow.sampling_rate)} · bytes and packets are estimates`
+          : flow.sampling_rate === 1
+            ? 'not sampled'
+            : '—',
+      mono: true,
+      title:
+        flow.sampling_rate > 1
+          ? `One sampled packet, multiplied by ${flow.sampling_rate} when it was received`
+          : flow.sampling_rate === 1
+            ? 'The exporter reported every packet'
+            : 'No sampling rate was applied to this record',
+    },
   ]
   return (
     <div className="px-3 pb-3 pt-1 border-t border-line-soft bg-surface">

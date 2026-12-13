@@ -105,12 +105,13 @@ func TestFlowCSVRecord(t *testing.T) {
 		DstAS:         4294967295,
 		TCPFlags:      0x1b,
 		Source:        "sflow.v5",
+		SamplingRate:  1024,
 	}
 	want := []string{
 		"2026-12-11T23:07:20.123Z", "10.0.0.1", "'=cmd",
 		"192.0.2.1", "51515", "2001:db8::7", "443", "6",
 		"1099511627776", "12", "3", "4",
-		"65001", "4294967295", "27", "sflow.v5",
+		"65001", "4294967295", "27", "sflow.v5", "1024",
 	}
 	got := flowCSVRecord(f)
 	if strings.Join(got, "|") != strings.Join(want, "|") {

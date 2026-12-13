@@ -33,9 +33,17 @@ type Flow struct {
 	DstPort uint16
 	Proto   uint8 // IP protocol number (TCP=6, UDP=17, ICMP=1, ...)
 
-	// Volume — what crossed the link.
+	// Volume — what crossed the link. For a sampled source these are
+	// estimates: the parser has already multiplied what the exporter
+	// saw by SamplingRate, so every consumer can sum them as they are.
 	Bytes   uint64
 	Packets uint64
+
+	// SamplingRate is the 1-in-N packet sampling rate the parser
+	// applied to Bytes and Packets. 1 = the exporter reported that it
+	// does not sample. 0 = the parser applied none, because the format
+	// does not carry a rate here (NetFlow v5 / v9 / IPFIX today).
+	SamplingRate uint32
 
 	// Interface context (ifIndex on the exporter).
 	InputIfIndex  uint32

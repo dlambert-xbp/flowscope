@@ -155,7 +155,7 @@ func buildFlowSampleBody(seq, sourceID, inIf, outIf uint32, records [][]byte) []
 	body := make([]byte, 0, 32)
 	body = appendU32(body, seq)      // sequence_number
 	body = appendU32(body, sourceID) // source_id
-	body = appendU32(body, 1024)     // sampling_rate
+	body = appendU32(body, 1)        // sampling_rate: unsampled, so ingest stores these frames as they are
 	body = appendU32(body, 0)        // sample_pool
 	body = appendU32(body, 0)        // drops
 	body = appendU32(body, inIf)     // input

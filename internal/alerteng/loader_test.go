@@ -35,8 +35,8 @@ func TestLoadRules_DefaultsWhenNoOverrides(t *testing.T) {
 			}
 		}
 		if ht, ok := r.(HeavyTalker); ok {
-			if ht.BytesThreshold != 1<<30 {
-				t.Errorf("default bytes_threshold = %d; want %d", ht.BytesThreshold, uint64(1<<30))
+			if ht.BytesThreshold != 100<<30 {
+				t.Errorf("default bytes_threshold = %d; want %d", ht.BytesThreshold, uint64(100<<30))
 			}
 		}
 	}

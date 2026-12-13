@@ -643,7 +643,7 @@ func availableRules() any {
 			"description": "Fires when a (src, dst) pair moves more than threshold bytes in the trailing window.",
 			"params": []map[string]any{
 				{"name": "window_seconds", "kind": "int", "default": 300, "min": 60, "max": 3600},
-				{"name": "bytes_threshold", "kind": "int", "default": 1073741824, "min": 1048576, "max": 1099511627776},
+				{"name": "bytes_threshold", "kind": "int", "default": 107374182400, "min": 1048576, "max": 109951162777600},
 			},
 			"default_severity": "warning",
 		},

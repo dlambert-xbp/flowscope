@@ -14,7 +14,7 @@ import { recordConsoleErrors } from './helpers'
 
 const HEADER =
   'observed,exporter,exporter_name,src_addr,src_port,dst_addr,dst_port,proto,' +
-  'bytes,packets,input_ifindex,output_ifindex,src_as,dst_as,tcp_flags,source'
+  'bytes,packets,input_ifindex,output_ifindex,src_as,dst_as,tcp_flags,source,sampling_rate'
 
 const EXPORT = '**/api/flows/export.csv**'
 
@@ -86,9 +86,9 @@ test('investigate exports the filtered flows as CSV', async ({ page }) => {
   // Every row is complete, and the proto chip narrows the export as it
   // narrows the table.
   const bad = rows.flatMap((r, i) =>
-    r.length === 16 && r[7] === '6' ? [] : [`row ${i + 1}: ${JSON.stringify(r)}`],
+    r.length === 17 && r[7] === '6' ? [] : [`row ${i + 1}: ${JSON.stringify(r)}`],
   )
-  expect(bad.slice(0, 5), `${bad.length} of ${rows.length} rows are not 16-field TCP rows`).toEqual(
+  expect(bad.slice(0, 5), `${bad.length} of ${rows.length} rows are not 17-field TCP rows`).toEqual(
     [],
   )
 
@@ -116,8 +116,8 @@ function fulfilTruncated(route: Route) {
     },
     body:
       `${HEADER}\n` +
-      '2026-12-11T17:59:58.000Z,192.0.2.10,edge-01,198.51.100.7,51515,203.0.113.9,443,6,1500,3,1,2,0,0,24,sflow.v5\n' +
-      '2026-12-11T17:59:59.000Z,192.0.2.10,edge-01,198.51.100.8,51516,203.0.113.9,443,6,900,2,1,2,0,0,24,sflow.v5\n',
+      '2026-12-11T17:59:58.000Z,192.0.2.10,edge-01,198.51.100.7,51515,203.0.113.9,443,6,1536000,1024,1,2,0,0,24,sflow.v5,1024\n' +
+      '2026-12-11T17:59:59.000Z,192.0.2.10,edge-01,198.51.100.8,51516,203.0.113.9,443,6,921600,1024,1,2,0,0,24,sflow.v5,1024\n',
   })
 }
 
