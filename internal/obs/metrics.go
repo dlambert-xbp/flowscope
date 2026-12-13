@@ -332,6 +332,19 @@ var (
 		},
 		[]string{"exporter", "stage"},
 	)
+
+	// SNMPDiscoveryReadFailuresTotal counts failed reads of the list of
+	// exporters SNMP discovery takes from flows, by source:
+	// "last_seen" = the exporter_last_seen read failed and discovery
+	// scanned a day of raw flows instead; "flows" = that scan failed too,
+	// and the tick walked nothing.
+	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_snmp_discovery_read_failures_total",
+			Help: "SNMP discovery reads of the exporter list that failed, by source. 'last_seen' fell back to scanning flows; 'flows' skipped the tick.",
+		},
+		[]string{"source"},
+	)
 )
 
 // Alert leader-election metrics. The lease is ClickHouse-backed (see

@@ -59,19 +59,26 @@ type Scheduler struct {
 	// (N = discovery profiles) every dispatch tick forever.
 	autoBindNextAttempt map[string]time.Time
 
-	// flowExporters caches the exporters found by the 24 h scan of the
-	// flows table; flowExportersAt is when that scan ran. Guarded by mu.
-	flowExporters   []string
-	flowExportersAt time.Time
+	// flowExporters caches the exporters discovery found in flows (see
+	// flowExportersCached); flowExportersExpires is when that list must
+	// be read again. Guarded by mu.
+	flowExporters        []string
+	flowExportersExpires time.Time
 }
 
-// flowExportersTTL bounds how often discovery re-scans a day of raw
-// flows for distinct exporters. That scan cost ~8 s of ClickHouse time
-// on the production appliance and ran on every dispatch tick. A brand
-// new flow-only exporter is now picked up within this TTL; exporters
-// with a credential binding or an operator walk-request are still
-// picked up on the next tick, because those sources are not cached.
-const flowExportersTTL = 15 * time.Minute
+// flowExportersTTL is how long discovery keeps the exporter list read
+// from exporter_last_seen. The read is a few rows per exporter, so it
+// is repeated every minute: a new flow-only exporter is walked within
+// about a minute of its first flows reaching ClickHouse. Exporters with
+// a credential binding or an operator walk-request are picked up on the
+// next tick either way, because those sources are not cached.
+const flowExportersTTL = 1 * time.Minute
+
+// flowExportersFallbackTTL is how long discovery keeps a list it had to
+// build by scanning a day of raw flows, after the exporter_last_seen
+// read failed. That scan cost ~8 s of ClickHouse time on the production
+// appliance, so it runs at most this often.
+const flowExportersFallbackTTL = 15 * time.Minute
 
 // autoBindRetryAfter is how long to wait before re-attempting auto-bind
 // for an exporter whose every discovery-flagged profile failed. 10 min
@@ -653,8 +660,8 @@ func stringsContains(s, substr string) bool {
 }
 
 // discoverExporters returns the union of:
-//   - exporters seen in the flows table over the last 24 hours
-//     (cached for flowExportersTTL; see flowExportersCached)
+//   - exporters whose flows reached ClickHouse in the last 24 hours
+//     (cached; see flowExportersCached)
 //   - exporters configured in the credential store (so a brand-new
 //     binding gets walked on the next tick rather than waiting for
 //     the device to also start sending flows)
@@ -694,32 +701,68 @@ func (s *Scheduler) discoverExporters(ctx context.Context, forced map[string]tim
 	return out, nil
 }
 
-// flowExportersCached returns the distinct exporters seen in flows over
-// the last 24 h, re-running the scan at most once per flowExportersTTL.
-// A failed scan is returned as an error and is not cached, so the next
-// tick retries it (the behaviour before caching). The returned slice is
-// shared with the cache and must be treated as read-only.
+// flowExportersCached returns the distinct exporters that reached the
+// flows table in the last 24 h, re-reading at most once per cache period.
 //
-// Why not exporter_health (a much smaller table)? It does not record
-// NetFlow v5 exporters, and it keys sFlow by UDP source rather than the
-// agent address the flows table uses, so switching would change which
-// addresses get walked.
+// The list comes from exporter_last_seen (migration 000022), which a
+// materialized view on flows fills with one row per exporter per insert,
+// keyed by the same address the flows table uses (the sFlow agent
+// address, not the UDP source). It is a few rows per exporter, so the
+// read is cheap and is repeated every flowExportersTTL. Its rows carry
+// the insert time rather than the exporter's clock, so an exporter whose
+// clock runs behind is still found.
+//
+// If that read fails, the old scan of a day of raw flows runs instead,
+// and its result is kept for flowExportersFallbackTTL because the scan
+// is expensive (~8 s of ClickHouse time on a large install). Each failed
+// read is counted in flowscope_snmp_discovery_read_failures_total. When
+// both fail the error is returned and nothing is cached, so the next
+// tick retries. The returned slice is shared with the cache and must be
+// treated as read-only.
 func (s *Scheduler) flowExportersCached(ctx context.Context) ([]string, error) {
+	now := time.Now()
 	s.mu.Lock()
-	if !s.flowExportersAt.IsZero() && time.Since(s.flowExportersAt) < flowExportersTTL {
+	if !s.flowExportersExpires.IsZero() && now.Before(s.flowExportersExpires) {
 		cached := s.flowExporters
 		s.mu.Unlock()
 		return cached, nil
 	}
 	s.mu.Unlock()
 
-	const q = `
+	const lastSeenQ = `
+SELECT DISTINCT IPv6NumToString(exporter)
+FROM exporter_last_seen
+WHERE source = 'flows' AND last_seen >= now64(3, 'UTC') - INTERVAL 1 DAY`
+	ttl := flowExportersTTL
+	out, err := s.queryExporterList(ctx, lastSeenQ)
+	if err != nil {
+		obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("last_seen").Inc()
+		slog.Warn("snmp: discovery read of exporter_last_seen failed; scanning flows instead", "err", err)
+		const flowsQ = `
 SELECT DISTINCT IPv6NumToString(exporter)
 FROM flows
 WHERE observed >= now() - INTERVAL 1 DAY`
+		out, err = s.queryExporterList(ctx, flowsQ)
+		if err != nil {
+			obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("flows").Inc()
+			return nil, fmt.Errorf("snmp: discover query: %w", err)
+		}
+		ttl = flowExportersFallbackTTL
+	}
+
+	s.mu.Lock()
+	s.flowExporters = out
+	s.flowExportersExpires = now.Add(ttl)
+	s.mu.Unlock()
+	return out, nil
+}
+
+// queryExporterList runs q, which must return one IPv6NumToString
+// column, and returns the addresses with IPv4-mapped ones unmapped.
+func (s *Scheduler) queryExporterList(ctx context.Context, q string) ([]string, error) {
 	rows, err := s.conn.Query(ctx, q)
 	if err != nil {
-		return nil, fmt.Errorf("snmp: discover query: %w", err)
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var out []string
@@ -733,11 +776,6 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-
-	s.mu.Lock()
-	s.flowExporters = out
-	s.flowExportersAt = time.Now()
-	s.mu.Unlock()
 	return out, nil
 }
 
