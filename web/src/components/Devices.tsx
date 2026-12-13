@@ -1048,7 +1048,7 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
           credential for it.
         </>
       ),
-      confirmLabel: 'Forget device',
+      confirmLabel: 'Forget this device',
       tone: 'crit',
     })
     if (!ok) return
@@ -1089,7 +1089,7 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
         title="Remove this device from FlowScope: delete its SNMP credential and hide it until it reports again"
         className="ml-auto font-mono text-[10px] uppercase tracking-[0.1em] px-2 py-0.5 border border-line text-dim hover:border-crit hover:text-crit disabled:cursor-wait"
       >
-        {busy ? 'forgetting…' : 'forget device'}
+        {busy ? 'forgetting…' : 'forget this device'}
       </button>
       {err && (
         <span
