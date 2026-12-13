@@ -440,6 +440,7 @@ function FilterBar({
             (lockedExporter ? lockedNote?.value : undefined)
           }
           existing={filters}
+          range={toApi(range)}
           onSubmit={onAdd}
           onClear={(k) => onRemove(k)}
         />
@@ -629,6 +630,55 @@ const IFACE_KEY_LABELS: Record<IfaceKey, string> = {
   output_ifindex: 'out iface',
 }
 
+const IFACE_DIR_WORD: Record<IfaceKey, string> = {
+  input_ifindex: 'in',
+  output_ifindex: 'out',
+}
+
+// IFACE_FLOWS_LIMIT is the most interfaces /api/top/interfaces returns.
+// A reply this long may have left quieter interfaces out, so only a
+// shorter one proves an interface it does not list had no flows.
+const IFACE_FLOWS_LIMIT = 200
+
+const SFLOW_INTERNAL_IFINDEX = 0x3fffffff
+
+// useExporterIfaceFlows is one exporter's flow totals per interface and
+// direction over the range, busiest first. The picker uses it to put
+// the interfaces that carry flows first and to mark the ones that
+// carry none; the empty Investigate table uses it to say why. A device
+// reports a LAG member's traffic under its port-channel, and sub-
+// interfaces and SVIs under their own ifindex, so the physical port an
+// operator reaches for often has no flows of its own.
+function useExporterIfaceFlows(exporter: string | undefined, range: TimeRangeArg, enabled: boolean) {
+  const rangeKey =
+    typeof range === 'object' ? `${range.from.toISOString()}/${range.to.toISOString()}` : String(range)
+  const q = useQuery({
+    queryKey: ['exporter-iface-flows', exporter ?? '', rangeKey],
+    queryFn: () =>
+      api.topInterfaces(new URLSearchParams({ exporter: exporter! }), range, IFACE_FLOWS_LIMIT, 'bytes'),
+    enabled: !!exporter && enabled,
+    staleTime: 30_000,
+    refetchInterval: false,
+  })
+  const rows = q.error ? undefined : q.data?.rows
+  return {
+    rows,
+    byIfindex: new Map((rows ?? []).map((r) => [r.ifindex, r])),
+    // complete: an interface missing from rows had no flows at all.
+    complete: rows !== undefined && rows.length < IFACE_FLOWS_LIMIT,
+  }
+}
+
+function ifaceDirBytes(r: TopInterface | undefined, dir: IfaceKey): number {
+  if (!r) return 0
+  return dir === 'input_ifindex' ? r.in_bytes : r.out_bytes
+}
+
+function ifaceDirFlows(r: TopInterface | undefined, dir: IfaceKey): number {
+  if (!r) return 0
+  return dir === 'input_ifindex' ? r.in_flows : r.out_flows
+}
+
 // InterfacePicker is the prominent Interface field. It resolves an
 // interface name (if_descr or if_alias substring match) against the
 // SNMP-walked inventory of the selected exporter and chips the
@@ -637,16 +687,23 @@ const IFACE_KEY_LABELS: Record<IfaceKey, string> = {
 // after a hard refresh. Disabled until an exporter is selected —
 // interfaces are not globally addressable; "Gi1/0/24" is meaningful
 // only in the context of a specific device.
+//
+// The list puts the interfaces that carried flows in the chosen
+// direction first, busiest first, and marks the ones that carried
+// none, so the first pick is not a port whose traffic the device
+// reports under another interface.
 function InterfacePicker({
   exporter,
   exporterName,
   existing,
+  range,
   onSubmit,
   onClear,
 }: {
   exporter?: string
   exporterName?: string
   existing: Filter[]
+  range: TimeRangeArg
   onSubmit: (f: Filter) => void
   onClear: (k: FilterKey) => void
 }) {
@@ -664,17 +721,8 @@ function InterfacePicker({
     refetchInterval: false,
   })
   const ifaces = inv.data?.interfaces ?? []
+  const seen = useExporterIfaceFlows(exporter, range, open)
   const t = text.trim().toLowerCase()
-  const matches = t
-    ? ifaces
-        .filter(
-          (i) =>
-            (i.if_descr && i.if_descr.toLowerCase().includes(t)) ||
-            (i.if_alias && i.if_alias.toLowerCase().includes(t)) ||
-            String(i.ifindex) === t,
-        )
-        .slice(0, 12)
-    : ifaces.slice(0, 12)
   // The in/out toggle shows the direction of the interface chip when
   // exactly one is set, and flipping it moves that chip to the other
   // direction: the same interface, matched as ingress instead of
@@ -688,6 +736,29 @@ function InterfacePicker({
     inChip && !outChip ? 'input_ifindex' : outChip && !inChip ? 'output_ifindex' : null
   const direction: IfaceKey = chipped ?? pickDirection
   const directionChip = direction === 'input_ifindex' ? inChip : outChip
+  // An interface named exactly comes first, so Enter on a typed name
+  // picks that interface whatever its traffic. Then the interfaces with
+  // flows in this direction, busiest first; the rest keep SNMP order
+  // (the sort is stable).
+  const isExact = (i: { ifindex: number; if_descr: string }) =>
+    t !== '' && (i.if_descr.toLowerCase() === t || String(i.ifindex) === t)
+  const matches = (
+    t
+      ? ifaces.filter(
+          (i) =>
+            (i.if_descr && i.if_descr.toLowerCase().includes(t)) ||
+            (i.if_alias && i.if_alias.toLowerCase().includes(t)) ||
+            String(i.ifindex) === t,
+        )
+      : [...ifaces]
+  )
+    .sort(
+      (a, b) =>
+        Number(isExact(b)) - Number(isExact(a)) ||
+        ifaceDirBytes(seen.byIfindex.get(b.ifindex), direction) -
+          ifaceDirBytes(seen.byIfindex.get(a.ifindex), direction),
+    )
+    .slice(0, 12)
   const chooseDirection = (next: IfaceKey) => {
     setPickDirection(next)
     if (chipped && chipped !== next && directionChip) {
@@ -797,6 +868,13 @@ function InterfacePicker({
                   <span className="text-faint text-[10.5px]">
                     ifindex {i.ifindex}
                   </span>
+                  <IfaceFlowsNote
+                    row={seen.byIfindex.get(i.ifindex)}
+                    direction={direction}
+                    known={seen.rows !== undefined}
+                    complete={seen.complete}
+                    ifindex={i.ifindex}
+                  />
                 </div>
                 {i.if_alias && (
                   <div className="text-faint text-[10.5px] italic truncate">
@@ -807,6 +885,133 @@ function InterfacePicker({
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  )
+}
+
+// IfaceFlowsNote is the right-hand note on a picker row: the bytes the
+// interface carried in the chosen direction, or that it carried no
+// flows that way (and what it carried the other way, if anything).
+// Nothing while the totals load or fail, and nothing for an interface
+// a full-length reply may simply have left out.
+function IfaceFlowsNote({
+  row,
+  direction,
+  known,
+  complete,
+  ifindex,
+}: {
+  row: TopInterface | undefined
+  direction: IfaceKey
+  known: boolean
+  complete: boolean
+  ifindex: number
+}) {
+  if (!known) return null
+  const word = IFACE_DIR_WORD[direction]
+  const here = ifaceDirFlows(row, direction)
+  if (here > 0) {
+    return (
+      <span className="ml-auto text-dim text-[10.5px] whitespace-nowrap" data-testid={`iface-option-flows-${ifindex}`}>
+        {fmt.bytes(ifaceDirBytes(row, direction))} {word}
+      </span>
+    )
+  }
+  if (!row && !complete) return null
+  const other: IfaceKey = direction === 'input_ifindex' ? 'output_ifindex' : 'input_ifindex'
+  const there = ifaceDirFlows(row, other)
+  return (
+    <span className="ml-auto text-faint text-[10.5px] whitespace-nowrap" data-testid={`iface-option-noflows-${ifindex}`}>
+      no flows {word}
+      {there > 0 && ` · ${fmt.bytes(ifaceDirBytes(row, other))} ${IFACE_DIR_WORD[other]}`}
+    </span>
+  )
+}
+
+// NoFlowsForInterface explains an empty Investigate table when an
+// interface chip is the reason: the device reported no flows on that
+// interface in that direction. It offers the interfaces that did carry
+// flows that way. It renders nothing when the interface has flows (so
+// another chip emptied the table) or the totals are unknown.
+function NoFlowsForInterface({
+  qs,
+  range,
+  onAdd,
+}: {
+  qs: URLSearchParams
+  range: TimeRangeArg
+  onAdd: (f: Filter) => void
+}) {
+  const exporter = qs.get('exporter') ?? undefined
+  const inIf = qs.get('input_ifindex')
+  const outIf = qs.get('output_ifindex')
+  // With both chips set there is no single interface to blame.
+  const direction: IfaceKey | null = outIf && !inIf ? 'output_ifindex' : inIf && !outIf ? 'input_ifindex' : null
+  const ifindex = Number(direction === 'output_ifindex' ? outIf : inIf)
+  const active = !!exporter && direction !== null && Number.isInteger(ifindex)
+  const seen = useExporterIfaceFlows(exporter, range, active)
+  const inv = useQuery({
+    queryKey: ['device-inventory', exporter ?? ''],
+    queryFn: () => api.deviceInventory(exporter!),
+    enabled: active,
+    staleTime: 60_000,
+    refetchInterval: false,
+  })
+  if (!active || direction === null || seen.rows === undefined) return null
+  const row = seen.byIfindex.get(ifindex)
+  if (ifaceDirFlows(row, direction) > 0) return null
+  if (!row && !seen.complete) return null
+  const names = new Map((inv.data?.interfaces ?? []).map((i) => [i.ifindex, i.if_descr]))
+  const name = names.get(ifindex) || row?.if_descr || `ifindex ${ifindex}`
+  const word = IFACE_DIR_WORD[direction]
+  const other: IfaceKey = direction === 'input_ifindex' ? 'output_ifindex' : 'input_ifindex'
+  const there = ifaceDirFlows(row, other)
+  // 0x3FFFFFFF is sFlow's "internal interface" (the device's own CPU),
+  // not a port to offer.
+  const busy = seen.rows
+    .filter((r) => r.ifindex !== SFLOW_INTERNAL_IFINDEX && ifaceDirFlows(r, direction) > 0)
+    .slice(0, 6)
+  return (
+    <div className="mt-3 text-[12px] font-mono text-dim" data-testid="investigate-noflows-iface">
+      <div>
+        This device reported no flows going <span className="text-text">{word}</span> of{' '}
+        <span className="text-text">{name}</span> in the window
+        {there > 0 && (
+          <>
+            {' '}
+            (it has {fmt.num(there)} going {IFACE_DIR_WORD[other]}: flip the in/out toggle)
+          </>
+        )}
+        .
+      </div>
+      <div className="mt-1 text-faint">
+        A port in a port-channel is usually reported under the port-channel, and routed traffic under
+        its VLAN or sub-interface.
+      </div>
+      {busy.length > 0 && (
+        <div className="mt-3 flex items-center justify-center gap-2 flex-wrap">
+          <span className="text-faint">interfaces with flows {word}:</span>
+          {busy.map((r) => (
+            <button
+              key={r.ifindex}
+              type="button"
+              data-testid={`investigate-noflows-pick-${r.ifindex}`}
+              onClick={() =>
+                onAdd({
+                  key: direction,
+                  value: String(r.ifindex),
+                  label: r.if_descr || names.get(r.ifindex) || `ifindex ${r.ifindex}`,
+                  keyLabel: IFACE_KEY_LABELS[direction],
+                })
+              }
+              className="px-2 py-1 border border-line hover:border-accent hover:text-text"
+            >
+              {r.if_descr || names.get(r.ifindex) || `ifindex ${r.ifindex}`}
+              <span className="text-faint"> · {fmt.bytes(ifaceDirBytes(r, direction))}</span>
+            </button>
+          ))}
+        </div>
       )}
     </div>
   )
@@ -2283,6 +2488,7 @@ function Investigate({
           ) : flows.length === 0 ? (
             <div className="px-4 py-8 text-center text-[12px] font-mono text-dim">
               no flows match these filters in the window
+              <NoFlowsForInterface qs={qs} range={range} onAdd={onAdd} />
             </div>
           ) : (
             <DataTable id="flows-investigate" className="w-full table-fixed">

@@ -71,6 +71,9 @@ notice immediately if broken:
 12. The top strip shows every interface with counter samples (not the
     capped list length) and exporters heard / devices known; a failed
     exporter read shows "error".
+13. Flows → Investigate interface picker: interfaces without flows in
+    the chosen direction are marked, and an empty result for such an
+    interface names it and offers the interfaces that carried flows.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
