@@ -283,7 +283,7 @@ function Strip() {
         ? `exporters: ${heard.error.message}`
         : undefined
       : `${heardN} exporters heard from in the last 60 s (flow records, sFlow counter samples or NetFlow/IPFIX templates)` +
-        (known === undefined ? '' : `, of ${known} devices known (the Devices tab: flows in the last 5 min or an SNMP walk in the last 7 days)`)
+        (known === undefined ? '' : `, of ${known} devices known (the Devices tab: heard from in the last 30 days, flows in the last 5 min, or an SNMP walk in the last 7 days)`)
   // Status dot reflects live-vs-fixed mode plus connection health.
   // The mode part is what's actionable: in fixed mode the page is a
   // frozen snapshot and the operator should know nothing is moving

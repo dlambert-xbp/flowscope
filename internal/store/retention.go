@@ -78,9 +78,17 @@ func CurrentTTLDays(ctx context.Context, conn driver.Conn, table string) (int, b
 	if err := conn.QueryRow(ctx, q, table).Scan(&engineFull); err != nil {
 		return 0, false, fmt.Errorf("retention: lookup %s: %w", table, err)
 	}
+	n, ok := ttlDays(engineFull)
+	return n, ok, nil
+}
+
+// ttlDays parses the TTL day count out of a table's engine_full
+// string. ok is false when no TTL expression of the canonical shape is
+// in it.
+func ttlDays(engineFull string) (days int, ok bool) {
 	m := ttlIntervalRE.FindStringSubmatch(engineFull)
 	if m == nil {
-		return 0, false, nil
+		return 0, false
 	}
 	// One of the two capture groups will be non-empty.
 	raw := m[1]
@@ -89,9 +97,9 @@ func CurrentTTLDays(ctx context.Context, conn driver.Conn, table string) (int, b
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, false, nil
+		return 0, false
 	}
-	return n, true, nil
+	return n, true
 }
 
 // ReadRetentionDays pulls a numeric retention value from the

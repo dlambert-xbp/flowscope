@@ -88,6 +88,12 @@ func TestQueryStorageHealth(t *testing.T) {
 		if got.InsertLagSeconds < 2 || got.InsertLagSeconds > 30 {
 			t.Errorf("insert_lag_seconds=%v, want ~2.1", got.InsertLagSeconds)
 		}
+		if d := got.ServerTime.Sub(now); d < -time.Minute || d > time.Minute {
+			t.Errorf("server_time=%v, want about %v", got.ServerTime, now)
+		}
+		if got.FlowsTTLDays != 7 {
+			t.Errorf("flows_ttl_days=%d, want 7 (the migration's TTL)", got.FlowsTTLDays)
+		}
 	})
 
 	t.Run("a feed that stopped days ago reads as lag from part metadata", func(t *testing.T) {

@@ -151,6 +151,20 @@ func TestTTLIntervalRegex_PostAlter(t *testing.T) {
 	}
 }
 
+func TestTTLDays(t *testing.T) {
+	for in, want := range map[string]int{
+		"MergeTree PARTITION BY toYYYYMMDD(observed) ORDER BY (a) TTL toDateTime(observed) + INTERVAL 7 DAY SETTINGS index_granularity = 8192": 7,
+		"MergeTree ORDER BY (a) TTL toDateTime(observed) + toIntervalDay(30) SETTINGS index_granularity = 8192":                                30,
+		"MergeTree ORDER BY (a) SETTINGS index_granularity = 8192":                                                                             0,
+		"": 0,
+	} {
+		got, ok := ttlDays(in)
+		if got != want || ok != (want > 0) {
+			t.Errorf("ttlDays(%q) = %d, %v; want %d, %v", in, got, ok, want, want > 0)
+		}
+	}
+}
+
 func TestTTLIntervalRegex_NoMatch(t *testing.T) {
 	in := "MergeTree ORDER BY (a) SETTINGS index_granularity = 8192"
 	if m := ttlIntervalRE.FindStringSubmatch(in); m != nil {

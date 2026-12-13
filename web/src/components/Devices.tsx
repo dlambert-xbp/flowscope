@@ -27,6 +27,7 @@ import {
 } from '../timeRange'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { formatModel } from '../lib/oidModels'
+import { DEVICE_STATE_LABEL, deviceState } from '../lib/deviceState'
 import { useAppConfirm } from './ui/appConfirm'
 import {
   UNCATEGORIZED_LABEL,
@@ -217,6 +218,10 @@ export function Devices({
     placeholderData: keepPreviousData,
   })
   const devices = list.data?.devices ?? []
+  // Device state is aged against the server's clock, from the same
+  // response as the last_heard times.
+  const serverTime = list.data?.server_time
+  const serverNowMs = serverTime ? new Date(serverTime).getTime() : Date.now()
   const healthRows = health.data?.rows ?? []
   // Selected exporter lives in the URL (?device=<ip>) so a refresh or
   // a shared link restores the same detail view. The local mirror is
@@ -266,6 +271,7 @@ export function Devices({
         error={list.error}
         healthError={health.error}
         range={range}
+        serverNowMs={serverNowMs}
         onResizeStart={rail.onMouseDown}
         railCollapsed={railCollapsed}
         onRailCollapsedChange={setRailCollapsed}
@@ -274,6 +280,7 @@ export function Devices({
         exporter={selected}
         range={range}
         rangeKey={rangeKey}
+        serverNowMs={serverNowMs}
         onInvestigate={onInvestigate}
       />
     </div>
@@ -383,6 +390,7 @@ function Directory({
   error,
   healthError,
   range,
+  serverNowMs,
   onResizeStart,
   railCollapsed,
   onRailCollapsedChange,
@@ -395,6 +403,7 @@ function Directory({
   error: Error | null
   healthError: Error | null
   range: TimeRange
+  serverNowMs: number
   onResizeStart: (e: React.MouseEvent) => void
   // railCollapsed folds the rail to a strip holding only the button
   // that unfolds it.
@@ -583,6 +592,7 @@ function Directory({
                 seconds={rangeSeconds(range)}
                 health={health}
                 refMs={refMs}
+                serverNowMs={serverNowMs}
               />
             )
           })}
@@ -618,6 +628,7 @@ function DirectoryGroup({
   seconds,
   health,
   refMs,
+  serverNowMs,
 }: {
   group: DeviceGroup
   collapsed: boolean
@@ -627,6 +638,7 @@ function DirectoryGroup({
   seconds: number
   health: ExporterHealthRow[]
   refMs: number
+  serverNowMs: number
 }) {
   return (
     <div data-testid={`devices-group-${group.slug}`}>
@@ -665,6 +677,7 @@ function DirectoryGroup({
             seconds={seconds}
             health={health}
             refMs={refMs}
+            serverNowMs={serverNowMs}
           />
         ))}
     </div>
@@ -678,6 +691,7 @@ function DirectoryRow({
   seconds,
   health,
   refMs,
+  serverNowMs,
 }: {
   d: Device
   active: boolean
@@ -685,6 +699,7 @@ function DirectoryRow({
   seconds: number
   health: ExporterHealthRow[]
   refMs: number
+  serverNowMs: number
 }) {
   // sources is the set of fresh data-collection sources for this
   // device (SNMP and per-flow-source). The green dot lights up when
@@ -694,13 +709,15 @@ function DirectoryRow({
   // so the operator can tell at a glance what we're collecting.
   const sources = activeSourcesFor(d, health, refMs)
   const anyActive = sources.size > 0
-  const discovered = isEpoch(d.last_seen) && !sources.has('snmp')
-  const sinceFlow = isEpoch(d.last_seen) ? Infinity : secondsSince(d.last_seen, refMs)
+  // With no fresh source the dot follows the shared device state: down
+  // is red, never heard from is neutral, and heard from within the
+  // reporting window but past the sources' freshness is amber.
+  const state = deviceState(d.last_heard, serverNowMs)
   const dot = anyActive
     ? 'bg-ok'
-    : discovered
+    : state.kind === 'snmp_only'
       ? 'bg-faint'
-      : sinceFlow < 300
+      : state.kind === 'reporting'
         ? 'bg-warn'
         : 'bg-crit'
   const lbl = labelExporter(d)
@@ -717,9 +734,11 @@ function DirectoryRow({
         title={
           anyActive
             ? `active · ${[...sources].map((s) => s.toUpperCase()).join(' · ')}`
-            : discovered
-              ? 'SNMP walked · no flows in window'
-              : undefined
+            : state.kind === 'down' && d.last_heard
+              ? `${DEVICE_STATE_LABEL.down} · last heard ${fmt.time(d.last_heard)}`
+              : state.kind === 'snmp_only'
+                ? `${DEVICE_STATE_LABEL.snmp_only} · never heard from`
+                : undefined
         }
       />
       <div className="min-w-0 flex-1">
@@ -744,11 +763,13 @@ function Feature({
   exporter,
   range,
   rangeKey,
+  serverNowMs,
   onInvestigate,
 }: {
   exporter: string | null
   range: TimeRange
   rangeKey: unknown
+  serverNowMs: number
   onInvestigate?: (chips: Filter[]) => void
 }) {
   const [sub, setSub] = useState<SubTab>('summary')
@@ -773,7 +794,7 @@ function Feature({
   const exporterLabel = inv.data?.sys_name || exporter
   return (
     <article className="overflow-auto">
-      <FeatureHeader exporter={exporter} range={range} rangeKey={rangeKey} />
+      <FeatureHeader exporter={exporter} range={range} rangeKey={rangeKey} serverNowMs={serverNowMs} />
       <SubTabs active={sub} onChange={setSub} />
       <div>
         {sub === 'summary' && <SummaryTab exporter={exporter} range={range} rangeKey={rangeKey} />}
@@ -805,10 +826,12 @@ function FeatureHeader({
   exporter,
   range,
   rangeKey,
+  serverNowMs,
 }: {
   exporter: string
   range: TimeRange
   rangeKey: unknown
+  serverNowMs: number
 }) {
   const apiRange = toApi(range)
   const q = useQuery({
@@ -830,44 +853,31 @@ function FeatureHeader({
   })
   const d = q.data
   const i = inv.data ?? undefined
-  // discovered = SNMP knows the device but there are no flow records
-  // inside the active time window. Show it as "discovered" (neutral)
-  // rather than misleading "offline" — see [[snmp-only-devices]].
+  // discovered = no flow records inside the active time window, so
+  // the flow-derived first/last seen times have nothing to show.
   const discovered = d ? isEpoch(d.last_seen) : false
-  // last_seen is windowed: judge it against the range end when the
-  // range is pinned, so a past window doesn't read as "offline".
-  const since = d && !discovered ? secondsSince(d.last_seen, freshnessRefMs(range)) : Infinity
-  // A failed or in-flight fetch is never "offline". 404 = the api has
-  // neither flows in the window nor SNMP inventory for this address.
+  // The status is the shared device state (lib/deviceState), the same
+  // as on Overview: from last_heard, whatever the selected range.
+  const state = d ? deviceState(d.last_heard, serverNowMs) : undefined
+  // A failed or in-flight fetch is never "down". 404 = the api has no
+  // record of this address.
   const notFound = q.error instanceof HttpError && q.error.status === 404
-  const status:
-    | 'online'
-    | 'silent'
-    | 'offline'
-    | 'discovered'
-    | 'loading'
-    | 'not found'
-    | 'fetch error' = q.error
+  const status = q.error
     ? notFound
       ? 'not found'
       : 'fetch error'
-    : !d
+    : !state
       ? 'loading'
-      : discovered
-        ? 'discovered'
-        : since < 60
-          ? 'online'
-          : since < 300
-            ? 'silent'
-            : 'offline'
-  const tone =
-    status === 'online'
+      : DEVICE_STATE_LABEL[state.kind]
+  const tone = q.error
+    ? notFound
+      ? 'text-faint'
+      : 'text-crit'
+    : state?.kind === 'reporting'
       ? 'text-ok'
-      : status === 'silent'
-        ? 'text-warn'
-        : status === 'discovered' || status === 'loading' || status === 'not found'
-          ? 'text-faint'
-          : 'text-crit'
+      : state?.kind === 'down'
+        ? 'text-crit'
+        : 'text-faint'
   const headline = i?.sys_name || exporter
   return (
     <header className="px-6 pt-6 pb-4 border-b border-line bg-surface">

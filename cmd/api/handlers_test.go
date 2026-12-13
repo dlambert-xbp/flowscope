@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -92,5 +94,45 @@ func TestWriteAlertActionError(t *testing.T) {
 				t.Fatalf("status = %d, want %d", rec.Code, c.want)
 			}
 		})
+	}
+}
+
+// /api/devices carries the server's clock, and a device's last_heard
+// only when it has been heard from: the Overview reads a missing
+// last_heard as "never heard".
+func TestDevicesResponse_ServerTimeAndLastHeard(t *testing.T) {
+	now := time.Date(2026, 12, 13, 16, 0, 0, 0, time.FixedZone("x", 3600))
+	heard := now.Add(-10 * time.Second).UTC()
+	body := devicesResponse([]store.Device{
+		{Exporter: "192.0.2.1", LastHeard: &heard},
+		{Exporter: "192.0.2.2"},
+	}, store.TimeRange{Window: 5 * time.Minute}, now)
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got struct {
+		Count      int               `json:"count"`
+		Window     string            `json:"window"`
+		ServerTime string            `json:"server_time"`
+		Devices    []json.RawMessage `json:"devices"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode: %v\n%s", err, raw)
+	}
+	if got.Count != 2 || got.Window != "5m0s" || got.ServerTime != "2026-12-13T15:00:00Z" {
+		t.Errorf("count=%d window=%q server_time=%q, want 2 / 5m0s / 2026-12-13T15:00:00Z", got.Count, got.Window, got.ServerTime)
+	}
+	if len(got.Devices) != 2 {
+		t.Fatalf("devices = %s, want 2", raw)
+	}
+	var d1, d2 map[string]any
+	_ = json.Unmarshal(got.Devices[0], &d1)
+	_ = json.Unmarshal(got.Devices[1], &d2)
+	if d1["last_heard"] != "2026-12-13T14:59:50Z" {
+		t.Errorf("heard device last_heard = %v, want 2026-12-13T14:59:50Z", d1["last_heard"])
+	}
+	if _, ok := d2["last_heard"]; ok {
+		t.Errorf("never-heard device has last_heard = %v, want it omitted", d2["last_heard"])
 	}
 }
