@@ -16,6 +16,8 @@ package alerteng
 
 import (
 	"context"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -459,6 +461,52 @@ func TestEvaluator_DeviceUnreachable_FiresOnStaleness(t *testing.T) {
 	// the poll status itself.
 	if violations[0].Labels["status"] != "ok" {
 		t.Errorf("status label = %q; want ok (stale path)", violations[0].Labels["status"])
+	}
+}
+
+// TestEvaluator_DeviceUnreachable_SkipsForgottenDevices: forgetting a
+// device stops its walks, so its inventory goes stale by design and
+// must not alert. A credential bound after the forget brings the device
+// back, and the alert with it.
+func TestEvaluator_DeviceUnreachable_SkipsForgottenDevices(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC()
+	insertInventory(ctx, t, h.Conn, []fixtureInventory{
+		// All three: last walked 90 minutes ago, stale at 30 minutes.
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.0.1", SysName: "forgotten-sw", PollStatus: "ok"},
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.0.2", SysName: "rebound-sw", PollStatus: "ok"},
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.0.3", SysName: "plain-sw", PollStatus: "ok"},
+		// Forgotten while failing: its error status must not alert either.
+		{PolledAt: now.Add(-5 * time.Minute), Exporter: "10.0.0.4", SysName: "dead-sw", PollStatus: "error"},
+	})
+	forgetAt := func(ip string, at time.Time) {
+		insertOne(ctx, t, h.Conn, `INSERT INTO device_forgotten (exporter, forgotten_at, forgotten_by)`,
+			toIPv6Bytes(ip), at, "tester")
+	}
+	forgetAt("10.0.0.1", now.Add(-80*time.Minute))
+	forgetAt("10.0.0.4", now.Add(-time.Minute))
+	// .2 forgotten 80 minutes ago, bound again 10 minutes ago: back.
+	forgetAt("10.0.0.2", now.Add(-80*time.Minute))
+	insertOne(ctx, t, h.Conn, `INSERT INTO snmp_credentials (exporter, version, updated_at)`,
+		toIPv6Bytes("10.0.0.2"), "v2c", now.Add(-10*time.Minute))
+
+	violations, err := DeviceUnreachable{StaleSeconds: 1800, LookbackHours: 24}.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	got := make([]string, 0, len(violations))
+	for _, v := range violations {
+		got = append(got, v.Labels["exporter"])
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "10.0.0.2,10.0.0.3" {
+		t.Fatalf("unreachable = %v, want [10.0.0.2 10.0.0.3]", got)
 	}
 }
 

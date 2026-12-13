@@ -611,6 +611,9 @@ type Device struct {
 // populated only for sFlow / gNMI-capable exporters; zero otherwise.
 // last_walked is the latest polled_at from device_inventory; epoch
 // when SNMP has not walked this exporter yet.
+//
+// Devices an operator has forgotten, and that have not been heard from
+// or re-bound since, are left out (SQLForgottenExporters).
 func QueryDevices(ctx context.Context, conn driver.Conn, tr TimeRange) ([]Device, error) {
 	obsPred, obsArgs := tr.Predicate("observed")
 	tsPred, tsArgs := tr.Predicate("ts")
@@ -649,6 +652,7 @@ WITH
         UNION ALL
         SELECT exporter FROM inv
     )
+    WHERE exporter NOT IN (` + SQLForgottenExporters + `)
     GROUP BY exporter
   )
 SELECT
@@ -703,6 +707,15 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 // zeroed flow stats and a populated last_walked — the api maps this
 // to 200 so the UI can render the device detail without a hard 404.
 func QueryDevice(ctx context.Context, conn driver.Conn, exporter netip.Addr, tr TimeRange) (*Device, error) {
+	// A forgotten device is not listed, so its detail is not found
+	// either, even while its old flows are still inside the window.
+	forgotten, err := IsDeviceForgotten(ctx, conn, exporter)
+	if err != nil {
+		return nil, err
+	}
+	if forgotten {
+		return nil, ErrNotFound
+	}
 	obsPred, obsArgs := tr.Predicate("observed")
 	q := `
 SELECT

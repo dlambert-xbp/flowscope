@@ -337,11 +337,12 @@ var (
 	// exporters SNMP discovery takes from flows, by source:
 	// "last_seen" = the exporter_last_seen read failed and discovery
 	// scanned a day of raw flows instead; "flows" = that scan failed too,
-	// and the tick walked nothing.
+	// and the tick walked nothing; "forgotten" = the forgotten-devices
+	// read failed and the tick walked the full list.
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",
-			Help: "SNMP discovery reads of the exporter list that failed, by source. 'last_seen' fell back to scanning flows; 'flows' skipped the tick.",
+			Help: "SNMP discovery reads of the exporter list that failed, by source. 'last_seen' fell back to scanning flows; 'flows' skipped the tick; 'forgotten' walked forgotten devices too.",
 		},
 		[]string{"source"},
 	)

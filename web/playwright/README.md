@@ -74,6 +74,9 @@ notice immediately if broken:
 13. Flows → Investigate interface picker: interfaces without flows in
     the chosen direction are marked, and an empty result for such an
     interface names it and offers the interfaces that carried flows.
+14. Devices → forget device: asks first, shows the refusal for a device
+    that is still reporting, and on success drops it from the rail and
+    selects the next one (every request stubbed).
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
