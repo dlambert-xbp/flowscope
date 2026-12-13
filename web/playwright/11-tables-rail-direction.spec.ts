@@ -310,6 +310,12 @@ test('a dragged column keeps its width across a reload; double-click restores it
   const errors = recordConsoleErrors(page)
   const table = await openAllowlist(page)
   await expect(table).toHaveText(API_ORDER)
+  // The web fonts swap in after first paint and change the columns'
+  // natural widths, so measure only once they have loaded: a width
+  // taken in the fallback font is not the one a reset returns to.
+  await page.evaluate(async () => {
+    await document.fonts.ready
+  })
   const before = await exporterColWidth(page)
 
   const handle = table.getByTestId('col-resize').first()

@@ -975,6 +975,10 @@ function presetToSeconds(p: string): number {
 export const api = {
   summary: (range?: TimeRangeArg) =>
     getJSON<Summary>(`/api/summary?${timeQuery(range)}`),
+  // Exporters heard from in the last `seconds` by any means: flows,
+  // sFlow counter samples, NetFlow v9 / IPFIX templates.
+  exportersHeard: (seconds: number) =>
+    getJSON<{ heard: number; window: string }>(`/api/exporters/heard?seconds=${seconds}`),
   healthStreams: (range?: TimeRangeArg) =>
     getJSON<{ count: number; rows: StreamRow[]; window: string }>(
       `/api/health/streams?${timeQuery(range)}`,
@@ -1078,8 +1082,10 @@ export const api = {
         filters,
       ),
     ),
+  // count is the rows returned (capped across all exporters); total is
+  // every interface with counter samples in the range.
   interfaces: (range?: TimeRangeArg, exporter?: string) =>
-    getJSON<{ count: number; interfaces: InterfaceRow[]; source: string; window: string }>(
+    getJSON<{ count: number; total: number; interfaces: InterfaceRow[]; source: string; window: string }>(
       exporter
         ? `/api/interfaces?${timeQuery(range)}&exporter=${encodeURIComponent(exporter)}`
         : `/api/interfaces?${timeQuery(range)}`,

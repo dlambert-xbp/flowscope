@@ -398,17 +398,24 @@ WHERE ` + pred
 // diffs — see comment in QueryInterfaceTimeseries.
 //
 // If exporter is non-empty, the result is filtered to that single
-// exporter.
-func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) ([]InterfaceRow, error) {
+// exporter and every one of its interfaces is returned. Across all
+// exporters only the busiest interfacesListLimit are returned. total
+// is the number of pairs before that limit, so a caller that only
+// wants the count (the top strip) gets the real one.
+func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
 	tsPred, args := tr.Predicate("ts")
 	exporterPredicate := ""
 	if exporter != "" {
 		addr, err := netip.ParseAddr(exporter)
 		if err != nil {
-			return nil, fmt.Errorf("store: invalid exporter address: %w", err)
+			return nil, 0, fmt.Errorf("store: invalid exporter address: %w", err)
 		}
 		exporterPredicate = " AND exporter = ?"
 		args = append(args, toIPv6(addr))
+	}
+	limit := ""
+	if exporter == "" {
+		limit = fmt.Sprintf("\nLIMIT %d", interfacesListLimit)
 	}
 	q := `
 WITH
@@ -445,34 +452,61 @@ SELECT
     a.ifindex,
     ifNull(sif.if_descr, '') AS if_descr,
     ifNull(sif.if_alias, '') AS if_alias,
-    a.last_seen, a.in_latest, a.out_latest, a.in_peak, a.out_peak
+    a.last_seen, a.in_latest, a.out_latest, a.in_peak, a.out_peak,
+    count() OVER () AS a_total
 FROM agg AS a
 LEFT JOIN inv ON a.exporter = inv.exporter
 LEFT JOIN sif ON a.exporter = sif.exporter AND a.ifindex = sif.ifindex
-ORDER BY (a.in_peak + a.out_peak) DESC
-LIMIT 50`
-	rows, err := conn.Query(ctx, q, args...)
+ORDER BY (a.in_peak + a.out_peak) DESC` + limit
+	res, err := conn.Query(ctx, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: query interfaces: %w", err)
+		return nil, 0, fmt.Errorf("store: query interfaces: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = res.Close() }()
 	out := make([]InterfaceRow, 0, 16)
-	for rows.Next() {
+	for res.Next() {
 		var (
 			r        InterfaceRow
 			exporter netip.Addr
 		)
-		if err := rows.Scan(
+		if err := res.Scan(
 			&exporter, &r.SysName, &r.IfIndex, &r.IfDescr, &r.IfAlias,
 			&r.LastSeen, &r.InBpsLatest, &r.OutBpsLatest, &r.InBpsPeak, &r.OutBpsPeak,
+			&total,
 		); err != nil {
-			return nil, fmt.Errorf("store: scan interface: %w", err)
+			return nil, 0, fmt.Errorf("store: scan interface: %w", err)
 		}
 		r.Exporter = exporter.Unmap().String()
 		r.Source = "counters"
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := res.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// interfacesListLimit caps /api/interfaces across all exporters. With
+// one exporter named, all of its interfaces are listed.
+const interfacesListLimit = 50
+
+// QueryExportersHeard counts the exporters heard from in the last
+// `within`: any flow record, sFlow counter sample, or NetFlow v9 / IPFIX
+// datagram, per exporter_last_seen (migration 000022). An sFlow agent on
+// a quiet link can go minutes without a flow sample while sending
+// counter samples every few seconds, so counting flows alone undercounts
+// what is reporting. The table holds only each exporter's newest time,
+// so the window always ends now.
+func QueryExportersHeard(ctx context.Context, conn driver.Conn, within time.Duration) (uint64, error) {
+	var n uint64
+	err := conn.QueryRow(ctx, `
+SELECT uniqExact(exporter)
+FROM exporter_last_seen
+WHERE last_seen >= now64(3, 'UTC') - toIntervalMillisecond(?)`, uint64(within.Milliseconds())).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: query exporters heard: %w", err)
+	}
+	return n, nil
 }
 
 // QueryInterfaceTimeseries returns successive-sample bytes/sec rates

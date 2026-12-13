@@ -68,6 +68,9 @@ notice immediately if broken:
     a dragged column width survives a reload and a double-click resets
     it, the Devices rail folds and stays folded across a reload, and
     saving the first allowlist row asks before turning deny-by-default on.
+12. The top strip shows every interface with counter samples (not the
+    capped list length) and exporters heard / devices known; a failed
+    exporter read shows "error".
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

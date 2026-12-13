@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -938,23 +939,55 @@ func (h *handlers) device(w http.ResponseWriter, r *http.Request) {
 }
 
 // interfaces returns one row per (exporter, ifindex) seen in the
-// time range, ranked by peak bandwidth.
+// time range, ranked by peak bandwidth. Across all exporters the list
+// is capped (count is the rows returned); total is every interface
+// with counter samples in the range. With exporter, all of its
+// interfaces are returned.
 //
 //	GET /api/interfaces?window=300s&exporter=10.2.0.11
 //	GET /api/interfaces?from=...&to=...&exporter=10.2.0.11
 func (h *handlers) interfaces(w http.ResponseWriter, r *http.Request) {
 	tr := parseTimeRange(r, 5*time.Minute)
 	exporter := r.URL.Query().Get("exporter")
-	rows, err := store.QueryInterfaces(r.Context(), h.conn, tr, exporter)
+	rows, total, err := store.QueryInterfaces(r.Context(), h.conn, tr, exporter)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":      len(rows),
+		"total":      total,
 		"interfaces": rows,
 		"source":     "counters",
 		"window":     tr.WindowDuration().String(),
+	})
+}
+
+// maxExportersHeardSeconds is exporter_last_seen's TTL: an exporter not
+// heard from for longer has aged out of the table.
+const maxExportersHeardSeconds = 30 * 24 * 3600
+
+// exportersHeard counts the exporters heard from in the last N seconds
+// by any means (flows, sFlow counter samples, NetFlow v9 / IPFIX
+// datagrams). Powers the top strip's exporter count. The window always
+// ends now: the table keeps only each exporter's newest time.
+//
+//	GET /api/exporters/heard?seconds=60
+func (h *handlers) exportersHeard(w http.ResponseWriter, r *http.Request) {
+	secs := parseInt(r.URL.Query().Get("seconds"), 60)
+	if secs < 1 || secs > maxExportersHeardSeconds {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("seconds must be between 1 and %d", maxExportersHeardSeconds))
+		return
+	}
+	within := time.Duration(secs) * time.Second
+	n, err := store.QueryExportersHeard(r.Context(), h.conn, within)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"heard":  n,
+		"window": within.String(),
 	})
 }
 
