@@ -4,6 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>FlowScope</title>
+    <!-- The FlowScope square from the header (App.tsx Bar): a 16 px box with a
+         1.5 px accent border and a filled 7 px square inset 3 px inside it.
+         Inline, so it needs no file in the web container and no extra request;
+         without it the browser asked for /favicon.ico and got index.html. -->
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='.75' y='.75' width='14.5' height='14.5' fill='none' stroke='%23ff5b1f' stroke-width='1.5'/%3E%3Crect x='4.5' y='4.5' width='7' height='7' fill='%23ff5b1f'/%3E%3C/svg%3E" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
