@@ -244,6 +244,18 @@ function Strip() {
     queryFn: () => api.interfaces(60),
     refetchInterval: useLiveInterval(5000),
   })
+  // Exporters heard from by any means, not only those with a flow
+  // record in the minute: an sFlow agent on a quiet link can go minutes
+  // between flow samples while its counter samples arrive every few
+  // seconds, and it is still reporting.
+  const heard = useQuery({
+    queryKey: ['exporters', 'heard', 60],
+    queryFn: () => api.exportersHeard(60),
+    refetchInterval: useLiveInterval(5000),
+  })
+  // Same key and fetch as the tab bar's device count, so the two share
+  // one cache entry and the strip's "known" always matches the badge.
+  const devices = useDevicesBar()
   const [now, setNow] = useState<string>(() => new Date().toUTCString())
   useEffect(() => {
     const id = setInterval(() => setNow(new Date().toUTCString()), 1000)
@@ -261,7 +273,17 @@ function Strip() {
   // as real data; on failure the status pill says "error".
   const headline = summary.error ? undefined : summary.data
   const flows = headline ? fmt.num(headline.flows) : '—'
-  const exporters = headline ? fmt.num(headline.exporters) : '—'
+  const known = devices.isError ? undefined : devices.data?.count
+  const heardN = heard.isError ? undefined : heard.data?.heard
+  const exporters =
+    heardN === undefined ? '—' : known === undefined ? fmt.num(heardN) : `${fmt.num(heardN)}/${fmt.num(known)}`
+  const exportersTitle =
+    heardN === undefined
+      ? heard.error
+        ? `exporters: ${heard.error.message}`
+        : undefined
+      : `${heardN} exporters heard from in the last 60 s (flow records, sFlow counter samples or NetFlow/IPFIX templates)` +
+        (known === undefined ? '' : `, of ${known} devices known (the Devices tab: flows in the last 5 min or an SNMP walk in the last 7 days)`)
   // Status dot reflects live-vs-fixed mode plus connection health.
   // The mode part is what's actionable: in fixed mode the page is a
   // frozen snapshot and the operator should know nothing is moving
@@ -299,16 +321,26 @@ function Strip() {
         <span className={`${statusText} text-[10.5px] uppercase tracking-[0.08em]`}>{status}</span>
       </span>
       <Pair label="flows · 60s" value={flows} />
-      <Pair label="exporters" value={exporters} />
+      {heard.error ? (
+        <Pair label="exporters" value="error" tone="text-crit" title={exportersTitle} testid="strip-exporters" />
+      ) : (
+        <Pair label="exporters" value={exporters} title={exportersTitle} testid="strip-exporters" />
+      )}
       {ifaces.error ? (
         <Pair
           label="interfaces"
           value="error"
           tone="text-crit"
           title={`interfaces: ${ifaces.error.message}`}
+          testid="strip-interfaces"
         />
       ) : (
-        <Pair label="interfaces" value={ifaces.data ? fmt.num(ifaces.data.count) : '—'} />
+        <Pair
+          label="interfaces"
+          value={ifaces.data ? fmt.num(ifaces.data.total) : '—'}
+          title="Interfaces with sFlow counter samples in the last 60 s. NetFlow-only exporters send none."
+          testid="strip-interfaces"
+        />
       )}
       <Pair label="ch lag" {...chLag} />
       <div className="ml-auto flex items-center gap-6">
@@ -347,14 +379,16 @@ function Pair({
   value,
   tone,
   title,
+  testid,
 }: {
   label: string
   value: string
   tone?: string
   title?: string
+  testid?: string
 }) {
   return (
-    <span className="flex items-baseline gap-2" title={title}>
+    <span className="flex items-baseline gap-2" title={title} data-testid={testid}>
       <span className="text-faint text-[10px] uppercase tracking-[0.08em]">{label}</span>
       <span className={tone ?? 'text-text'}>{value}</span>
     </span>
@@ -363,13 +397,20 @@ function Pair({
 
 /* ----------------------------- Brand + tabs ----------------------------- */
 
-function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
-  const summary = useHeadlineSummary()
-  const devices = useQuery({
+// useDevicesBar is the /api/devices?seconds=300 query behind the tab
+// bar's device count and the top strip's "known" exporters. One key,
+// one fetch.
+function useDevicesBar() {
+  return useQuery({
     queryKey: ['devices', 'bar'],
     queryFn: () => api.devices(300),
     refetchInterval: useLiveInterval(10_000),
   })
+}
+
+function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
+  const summary = useHeadlineSummary()
+  const devices = useDevicesBar()
   // Alerts are not time-windowed: the badge keeps updating even when
   // a fixed range is pinned, so a plain interval rather than
   // useLiveInterval. Shares its key with the Alerts tab and Overview

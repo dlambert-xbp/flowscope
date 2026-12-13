@@ -58,6 +58,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		r.Get("/api/devices/{exporter}/inventory", mark("device-inventory"))
 		r.Get("/api/devices/{exporter}/resources", mark("device-resources"))
 		r.Get("/api/interfaces", mark("interfaces"))
+		r.Get("/api/exporters/heard", mark("exporters-heard"))
 		r.Get("/api/interfaces/{exporter}/{ifindex}/timeseries", mark("interface-timeseries"))
 		r.Get("/api/top/talkers", mark("top-talkers"))
 		r.Get("/api/top/services", mark("top-services"))
@@ -103,6 +104,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		{"GET", "/api/devices/192.0.2.1/inventory"},
 		{"GET", "/api/devices/192.0.2.1/resources"},
 		{"GET", "/api/interfaces"},
+		{"GET", "/api/exporters/heard"},
 		{"GET", "/api/interfaces/192.0.2.1/42/timeseries"},
 		{"GET", "/api/top/talkers"},
 		{"GET", "/api/top/services"},
