@@ -27,6 +27,7 @@ import {
 } from '../timeRange'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { formatModel } from '../lib/oidModels'
+import { useAppConfirm } from './ui/appConfirm'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -870,7 +871,7 @@ function FeatureHeader({
   const headline = i?.sys_name || exporter
   return (
     <header className="px-6 pt-6 pb-4 border-b border-line bg-surface">
-      <div className="flex items-center gap-3 text-[10.5px] uppercase tracking-[0.1em] font-semibold text-dim mb-1">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] uppercase tracking-[0.1em] font-semibold text-dim mb-1">
         <span className={tone} title={q.error?.message}>● {status}</span>
         {q.error && !notFound && (
           <span className="font-mono text-[10.5px] text-crit normal-case tracking-[0.02em] truncate max-w-[60ch]">
@@ -889,6 +890,9 @@ function FeatureHeader({
             snmp {fmt.time(i.polled_at).slice(11, 19)}Z
           </span>
         )}
+        {/* Keyed by exporter so a refusal shown for one device does not
+            follow the operator to the next. */}
+        {!notFound && <ForgetDeviceButton key={exporter} exporter={exporter} name={headline} />}
       </div>
       <h1 className="font-mono text-[26px] font-semibold tracking-tight text-text leading-[1.1]">
         {headline}
@@ -1013,6 +1017,90 @@ function WalkNowButton({ exporter }: { exporter: string }) {
     >
       {label}
     </button>
+  )
+}
+
+// ForgetDeviceButton removes a device that is gone for good: the api
+// deletes its SNMP credential (so walks stop), and hides it from the
+// Devices list until it is heard from again or a credential is bound
+// to it. Flow history is kept. It asks first, in the app's own dialog.
+//
+// On success the device leaves the cached lists at once and the
+// selection clears, so the rail picks the next device without waiting
+// for a refetch. A refusal (409: the device is still reporting) or a
+// failure is shown beside the button in the server's words.
+function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string }) {
+  const qc = useQueryClient()
+  const confirm = useAppConfirm()
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const run = async () => {
+    setErr('')
+    const ok = await confirm({
+      title: `Forget ${name}?`,
+      body: (
+        <>
+          FlowScope deletes this device's SNMP credential, stops walking it, and removes it from the
+          Devices list. Its flow history is kept.
+          <br />
+          <br />
+          It comes back by itself if it sends flows or counters again, or when you add an SNMP
+          credential for it.
+        </>
+      ),
+      confirmLabel: 'Forget this device',
+      tone: 'crit',
+    })
+    if (!ok) return
+    setBusy(true)
+    try {
+      await api.forgetDevice(exporter)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+      setBusy(false)
+      return
+    }
+    // A list fetched before the forget must not put the device back.
+    await qc.cancelQueries({ queryKey: ['devices'] })
+    qc.setQueriesData<{ count: number; devices: Device[]; window: string }>(
+      { queryKey: ['devices'] },
+      (old) => {
+        if (!old || !Array.isArray(old.devices)) return old
+        const devices = old.devices.filter((d) => d.exporter !== exporter)
+        return { ...old, devices, count: devices.length }
+      },
+    )
+    // Clear ?device= and tell the page, which then selects the first
+    // device left. Only if this device is still the one selected: the
+    // operator may have clicked another while the request was out.
+    if (readDeviceFromURL() === exporter) {
+      writeDeviceToURL(null)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    }
+    void qc.invalidateQueries({ queryKey: ['devices'] })
+  }
+  return (
+    <>
+      <button
+        type="button"
+        onClick={run}
+        disabled={busy}
+        data-testid="forget-device-button"
+        title="Remove this device from FlowScope: delete its SNMP credential and hide it until it reports again"
+        className="ml-auto font-mono text-[10px] uppercase tracking-[0.1em] px-2 py-0.5 border border-line text-dim hover:border-crit hover:text-crit disabled:cursor-wait"
+      >
+        {busy ? 'forgetting…' : 'forget this device'}
+      </button>
+      {err && (
+        <span
+          role="alert"
+          data-testid="forget-device-error"
+          className="basis-full font-mono text-[11px] text-crit normal-case tracking-[0.02em] font-normal"
+        >
+          {err}
+        </span>
+      )}
+    </>
   )
 }
 

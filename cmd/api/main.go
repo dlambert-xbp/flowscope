@@ -280,6 +280,7 @@ func run() error {
 		r.Post("/api/snmp/scan/{id}/commit", h.commitScan)
 		r.Delete("/api/snmp/scan/{id}", h.cancelScan)
 		r.Post("/api/devices/{exporter}/snmp/walk", h.requestSnmpWalk)
+		r.Delete("/api/devices/{exporter}", h.forgetDevice)
 	})
 
 	mountSettingsRoutes(r, authCfg, h)

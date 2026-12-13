@@ -41,6 +41,8 @@ const (
 	ResourceWebhook           = "webhook"
 	ResourceOIDCConfig        = "oidc_config"
 	ResourceSNMPCredential    = "snmp_credential"
+	// ResourceDevice with ActionDelete is a "forget device".
+	ResourceDevice = "device"
 )
 
 // Event is one ledger row. Before / After are arbitrary structs the

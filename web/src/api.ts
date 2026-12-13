@@ -1098,6 +1098,29 @@ export const api = {
     getJSON<{ count: number; devices: Device[]; window: string }>(
       `/api/devices?${timeQuery(range)}`,
     ),
+  // forgetDevice removes a device from the Devices list and deletes its
+  // SNMP credential. 409 = it is still reporting; the error's message is
+  // the server's explanation, ready to show.
+  forgetDevice: async (exporter: string) => {
+    const r = await fetch(`/api/devices/${encodeURIComponent(exporter)}`, {
+      method: 'DELETE',
+      headers: authHeaders(false),
+    })
+    if (!r.ok) {
+      const txt = await r.text()
+      let msg = txt
+      try {
+        const parsed: unknown = JSON.parse(txt)
+        if (parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string') {
+          msg = parsed.error
+        }
+      } catch {
+        // not JSON: show the body as it is
+      }
+      throw new HttpError(msg || `forget ${exporter} → ${r.status}`, r.status)
+    }
+    return r.json() as Promise<{ ok: boolean; exporter: string; forgotten_at: string }>
+  },
   device: (exporter: string, range?: TimeRangeArg) =>
     getJSON<Device>(
       `/api/devices/${encodeURIComponent(exporter)}?${timeQuery(range)}`,

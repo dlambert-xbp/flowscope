@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/obs"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // Scheduler walks every observed exporter on a configurable cadence
@@ -550,6 +552,22 @@ func (s *Scheduler) autoBind(ctx context.Context, target string) Client {
 	if s.creds == nil {
 		return nil
 	}
+	// Never bind a forgotten device: the binding would be newer than
+	// the forget and bring the device back. discoverExporters already
+	// leaves forgotten devices out, but a walk queued before the forget
+	// landed, or dispatched on a tick whose forgotten read failed, gets
+	// here with the binding just deleted. If this read fails, do not
+	// bind either: skipping one auto-bind costs a tick, a wrong bind
+	// undoes the operator's forget for good.
+	forgotten, err := s.forgottenExporters(ctx)
+	if err != nil {
+		obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("forgotten").Inc()
+		slog.Warn("snmp: read forgotten devices; not auto-binding", "exporter", target, "err", err)
+		return nil
+	}
+	if slices.Contains(forgotten, target) {
+		return nil
+	}
 	s.mu.Lock()
 	if next, ok := s.autoBindNextAttempt[target]; ok && time.Now().Before(next) {
 		s.mu.Unlock()
@@ -694,6 +712,21 @@ func (s *Scheduler) discoverExporters(ctx context.Context, forced map[string]tim
 		seen[exp] = struct{}{}
 	}
 
+	// Devices an operator has forgotten are not walked, whatever found
+	// them. If the read fails, discovery carries on with the full list
+	// and counts the failure: walking nothing would be worse. A
+	// forgotten device has no binding, so the most that tick does is one
+	// walk with the fallback client; autoBind checks for itself and
+	// never binds one.
+	forgotten, err := s.forgottenExporters(ctx)
+	if err != nil {
+		obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("forgotten").Inc()
+		slog.Warn("snmp: read forgotten devices; walking the full list", "err", err)
+	}
+	for _, exp := range forgotten {
+		delete(seen, exp)
+	}
+
 	out := make([]string, 0, len(seen))
 	for exp := range seen {
 		out = append(out, exp)
@@ -755,6 +788,14 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	s.flowExportersExpires = now.Add(ttl)
 	s.mu.Unlock()
 	return out, nil
+}
+
+// forgottenExporters returns the devices currently forgotten
+// (store.SQLForgottenExporters). Read on every tick: the three tables
+// behind it are a few rows per device, and a forget should stop walks
+// at once.
+func (s *Scheduler) forgottenExporters(ctx context.Context) ([]string, error) {
+	return s.queryExporterList(ctx, "SELECT IPv6NumToString(exporter) FROM ("+store.SQLForgottenExporters+")")
 }
 
 // queryExporterList runs q, which must return one IPv6NumToString

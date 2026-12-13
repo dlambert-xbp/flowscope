@@ -290,6 +290,32 @@ func TestEvaluator_ExporterSilent_SkipsMutedExporters(t *testing.T) {
 	wantSilent(t, violations, "10.0.0.2", "10.0.0.4", "10.0.0.6", "10.0.0.8")
 }
 
+// TestEvaluator_ExporterSilent_SkipsForgottenDevices: a device an
+// operator has forgotten does not alert for being silent; one that was
+// forgotten, came back and went silent again does.
+func TestEvaluator_ExporterSilent_SkipsForgottenDevices(t *testing.T) {
+	ctx, h := startSilentCH(t)
+	now := time.Now().UTC()
+	// All three were last heard from 5 minutes ago.
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		insertLastSeen(ctx, t, h.Conn, ip, "counters", now.Add(-5*time.Minute))
+	}
+	// .1 forgotten a minute ago, after it went silent: skipped.
+	insertOne(ctx, t, h.Conn, `INSERT INTO device_forgotten (exporter, forgotten_at, forgotten_by)`,
+		toIPv6Bytes("10.0.0.1"), now.Add(-time.Minute), "tester")
+	// .2 forgotten an hour ago, heard from since (5 minutes ago), silent
+	// again: it is back, so it alerts.
+	insertOne(ctx, t, h.Conn, `INSERT INTO device_forgotten (exporter, forgotten_at, forgotten_by)`,
+		toIPv6Bytes("10.0.0.2"), now.Add(-time.Hour), "tester")
+	// .3 never forgotten.
+
+	violations, err := ExporterSilent{SilentSeconds: 60, ActiveSeconds: 600}.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	wantSilent(t, violations, "10.0.0.2", "10.0.0.3")
+}
+
 // TestEvaluator_ExporterSilent_EmptyDataPlane — no exporter has ever
 // been heard from, so nothing is silent. The production engine sees this
 // on a fresh install.

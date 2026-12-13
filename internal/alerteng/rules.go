@@ -8,6 +8,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/settings"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // DefaultRules returns the v0 built-in rule set. The four extra rules
@@ -169,6 +170,12 @@ func (r ExporterSilent) EvaluateScoped(ctx context.Context, conn driver.Conn, sc
 	// data but leaves its alert, until a muted row for the agent address
 	// is added too.
 	//
+	// Forgotten devices (store.SQLForgottenExporters) are skipped too:
+	// the operator has said this one is gone, so its silence is not
+	// news. It is forgotten only until it is heard from again, and an
+	// exporter heard from again is not silent, so this never hides a
+	// live exporter's alert.
+	//
 	// Only explicit mutes are skipped. In deny-by-default mode an
 	// exporter with no row is dropped at ingest too, but skipping those
 	// would also skip any sFlow agent whose agent address differs from
@@ -181,6 +188,7 @@ WHERE last_seen >= now64(3, 'UTC') - INTERVAL ? SECOND` + scopeFrag + `
   AND exporter NOT IN (
       SELECT exporter FROM exporter_allowlist FINAL
       WHERE enabled = 0 OR enabled_changed_at >= now64(3, 'UTC') - INTERVAL ? SECOND)
+  AND exporter NOT IN (` + store.SQLForgottenExporters + `)
 GROUP BY exporter
 HAVING max(last_seen) < now64(3, 'UTC') - INTERVAL ? SECOND`
 	args := []any{uint64(active)}

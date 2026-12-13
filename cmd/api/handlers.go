@@ -8,12 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/dlambert-xbp/flowscope/internal/audit"
+	"github.com/dlambert-xbp/flowscope/internal/authz"
 	"github.com/dlambert-xbp/flowscope/internal/notifier"
 	"github.com/dlambert-xbp/flowscope/internal/rdns"
 	"github.com/dlambert-xbp/flowscope/internal/snmpx"
@@ -692,6 +695,78 @@ func (h *handlers) requestSnmpWalk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "exporter": exporter})
+}
+
+// forgetStillReporting is how recently a device must have been heard
+// from for a forget to be refused: forgetting lasts only until the
+// device is heard from again, so forgetting one that is still sending
+// would be undone within seconds and look like the button did nothing.
+const forgetStillReporting = 5 * time.Minute
+
+// forgetDevice removes a device from the Devices list: it deletes the
+// device's SNMP credential binding, so walks stop, and records the
+// forget (store.ForgetDevice). Flow history and past SNMP data are
+// kept. The device comes back by itself when it sends flows, counter
+// samples or templates again, or when a credential is bound to it.
+//
+// A device heard from in the last forgetStillReporting is refused with
+// 409: to stop ingesting a live exporter, mute it on the allowlist.
+// Forgetting an address FlowScope never saw succeeds and changes
+// nothing visible.
+//
+//	DELETE /api/devices/{exporter}
+func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
+	// The web client percent-encodes the address, and chi hands back
+	// the path segment still encoded when it holds an escape: an IPv6
+	// address arrives as 2001%3Adb8%3A%3A1.
+	raw, err := url.PathUnescape(chi.URLParam(r, "exporter"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid exporter address")
+		return
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid exporter address")
+		return
+	}
+	exporter := addr.Unmap().String()
+	now := time.Now().UTC()
+	heard, ok, err := store.ExporterLastHeard(r.Context(), h.conn, addr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if ok && now.Sub(heard) < forgetStillReporting {
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"%s is still reporting (last heard from %s ago), so it would come straight back. "+
+				"To stop ingesting it, mute it in Settings → Exporters.",
+			exporter, now.Sub(heard).Round(time.Second)))
+		return
+	}
+	// The binding goes first: if the forget row then fails, the device
+	// is merely unbound and the operator can retry, whereas a forget
+	// row with the binding still in place would be undone by nothing
+	// and leave a credential behind for a device that is hidden.
+	if h.creds != nil {
+		if err := h.creds.Delete(r.Context(), exporter); err != nil {
+			writeError(w, http.StatusInternalServerError, "delete SNMP credential: "+err.Error())
+			return
+		}
+	}
+	// A moment later than now, so the forget is newer than a binding or
+	// last-seen row stamped in this same millisecond.
+	at := time.Now().UTC().Add(time.Millisecond)
+	subj := authz.SubjectFrom(r.Context())
+	actor := subj.Actor
+	if actor == "" {
+		actor = actorFromRequest(r)
+	}
+	if err := store.ForgetDevice(r.Context(), h.conn, addr, at, actor); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.recordAudit(r, audit.ActionDelete, audit.ResourceDevice, exporter, nil, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter, "forgotten_at": at})
 }
 
 // alerts lists alerts in the supplied state bucket.

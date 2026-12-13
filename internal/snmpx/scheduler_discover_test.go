@@ -3,6 +3,7 @@ package snmpx
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,19 +14,27 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
-// countingConn is a driver.Conn stub that answers the two discovery
-// reads: one from exporter_last_seen and the fallback scan of flows.
-// Each returns a fixed list of exporter strings or an error, and each is
-// counted. Any other method panics via the nil embedded interface.
+// countingConn is a driver.Conn stub that answers discovery's reads:
+// the forgotten devices, the exporters in exporter_last_seen, and the
+// fallback scan of flows. Each returns a fixed list of exporter strings
+// or an error, and each is counted. Any other method panics via the nil
+// embedded interface.
 type countingConn struct {
 	driver.Conn
-	lastSeen, flows       []string
-	lastSeenErr, flowsErr error
-	lastSeenQ, flowsQ     int
+	lastSeen, flows, forgotten          []string
+	lastSeenErr, flowsErr, forgottenErr error
+	lastSeenQ, flowsQ, forgottenQ       int
 }
 
 func (c *countingConn) Query(_ context.Context, q string, _ ...any) (driver.Rows, error) {
 	switch {
+	// First: the forgotten-devices query reads exporter_last_seen too.
+	case strings.Contains(q, "FROM device_forgotten"):
+		c.forgottenQ++
+		if c.forgottenErr != nil {
+			return nil, c.forgottenErr
+		}
+		return &listRows{vals: c.forgotten, i: -1}, nil
 	case strings.Contains(q, "FROM exporter_last_seen"):
 		c.lastSeenQ++
 		if c.lastSeenErr != nil {
@@ -187,5 +196,92 @@ func TestDiscoverExporters_ErrorNotCached(t *testing.T) {
 	}
 	if conn.lastSeenQ != 2 {
 		t.Fatalf("last_seen reads = %d, want 2 (failure must not be cached)", conn.lastSeenQ)
+	}
+}
+
+// A forgotten device is dropped whatever found it (flows or a forced
+// walk request), on every call: the forgotten list is not cached.
+func TestDiscoverExporters_SkipsForgotten(t *testing.T) {
+	conn := &countingConn{
+		lastSeen:  []string{"10.0.0.1", "::ffff:10.0.0.2"},
+		forgotten: []string{"::ffff:10.0.0.2", "10.9.9.9"},
+	}
+	s := NewScheduler(conn, nil, nil, time.Minute, 1)
+	ctx := context.Background()
+
+	got, err := s.discoverExporters(ctx, map[string]time.Time{"10.9.9.9": time.Now(), "10.8.8.8": time.Now()})
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	slices.Sort(got)
+	if want := []string{"10.0.0.1", "10.8.8.8"}; !slices.Equal(got, want) {
+		t.Fatalf("discover = %v, want %v (forgotten 10.0.0.2 and 10.9.9.9 dropped)", got, want)
+	}
+
+	// Un-forgotten on the next tick, with the flows list still cached.
+	conn.forgotten = nil
+	got, err = s.discoverExporters(ctx, nil)
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if len(got) != 2 || conn.forgottenQ != 2 || conn.lastSeenQ != 1 {
+		t.Fatalf("after un-forget: got %v, forgotten reads %d, last_seen reads %d; want 2 exporters / 2 / 1",
+			got, conn.forgottenQ, conn.lastSeenQ)
+	}
+}
+
+// A failed forgotten-devices read does not stop discovery: the full
+// list is walked and the failure is counted.
+func TestDiscoverExporters_ForgottenReadFailureFailsOpen(t *testing.T) {
+	conn := &countingConn{lastSeen: []string{"10.0.0.1"}, forgottenErr: errors.New("clickhouse down")}
+	s := NewScheduler(conn, nil, nil, time.Minute, 1)
+	before := failures("forgotten")
+
+	got, err := s.discoverExporters(context.Background(), nil)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("discover: got %v err %v, want the 1 exporter", got, err)
+	}
+	if d := failures("forgotten") - before; d != 1 {
+		t.Fatalf("forgotten failures rose by %v, want 1", d)
+	}
+}
+
+// profileCountingCreds is a CredentialStore that only answers
+// DiscoveryProfiles, counting the calls and offering no profiles. Any
+// other method panics via the nil embedded interface.
+type profileCountingCreds struct {
+	CredentialStore
+	calls int
+}
+
+func (c *profileCountingCreds) DiscoveryProfiles(context.Context) ([]Profile, error) {
+	c.calls++
+	return nil, nil
+}
+
+// autoBind never probes or binds a forgotten device, however the walk
+// reached it: a binding newer than the forget would bring the device
+// back. A failed forgotten read is treated the same and is counted.
+func TestAutoBind_SkipsForgottenDevices(t *testing.T) {
+	conn := &countingConn{forgotten: []string{"::ffff:10.0.0.2"}}
+	creds := &profileCountingCreds{}
+	s := NewScheduler(conn, creds, nil, time.Minute, 1)
+	ctx := context.Background()
+
+	if c := s.autoBind(ctx, "10.0.0.2"); c != nil || creds.calls != 0 {
+		t.Fatalf("forgotten device: client=%v, profile reads=%d; want nil and 0", c, creds.calls)
+	}
+	// A device that is not forgotten gets as far as the profile list.
+	if c := s.autoBind(ctx, "10.0.0.1"); c != nil || creds.calls != 1 {
+		t.Fatalf("known device: client=%v, profile reads=%d; want nil (no profiles) and 1", c, creds.calls)
+	}
+
+	conn.forgottenErr = errors.New("clickhouse down")
+	before := failures("forgotten")
+	if c := s.autoBind(ctx, "10.0.0.3"); c != nil || creds.calls != 1 {
+		t.Fatalf("failed forgotten read: client=%v, profile reads=%d; want nil and still 1", c, creds.calls)
+	}
+	if d := failures("forgotten") - before; d != 1 {
+		t.Fatalf("forgotten failures rose by %v, want 1", d)
 	}
 }

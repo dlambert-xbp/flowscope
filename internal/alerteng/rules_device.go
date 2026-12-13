@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 /* ----------------------------- DeviceCPUHigh ----------------------------- */
@@ -259,13 +261,17 @@ func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn,
 		lookbackHours = 24
 	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "", scope)
+	// A forgotten device (store.SQLForgottenExporters) is skipped:
+	// forgetting it is what stopped its walks, so its inventory going
+	// stale is the operator's doing, not an outage.
 	q := `
 SELECT IPv6NumToString(exporter)      AS exporter_ip,
        argMax(poll_status, polled_at) AS status,
        argMax(sys_name, polled_at)    AS sys_name,
        max(polled_at)                 AS latest
 FROM device_inventory
-WHERE polled_at >= now() - INTERVAL ? HOUR` + scopeFrag + `
+WHERE polled_at >= now() - INTERVAL ? HOUR
+  AND exporter NOT IN (` + store.SQLForgottenExporters + `)` + scopeFrag + `
 GROUP BY exporter
 HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
     OR latest < now() - INTERVAL ? SECOND`

@@ -125,6 +125,11 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// with them so an exporter can't outlive its fixture rows.
 		"exporter_health",
 		"exporter_last_seen",
+		// Devices an operator forgot (000025), and the SNMP credential
+		// bindings that un-forget them; both are judged against
+		// exporter_last_seen, so they are cleared with it.
+		"device_forgotten",
+		"snmp_credentials",
 		// Exporters muted or admitted on the Exporters page (000005);
 		// exporter_silent skips muted ones, so its tests seed rows here.
 		"exporter_allowlist",
