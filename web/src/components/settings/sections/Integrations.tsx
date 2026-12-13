@@ -1,12 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useState } from 'react'
 import { api, type Webhook } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
 import { Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
 
 const KINDS: Webhook['kind'][] = ['slack', 'teams', 'pagerduty', 'http']
 const SEVERITIES = ['critical', 'warning', 'info']
+
+// filterLabel is the filter column's text, which it also sorts by.
+const filterLabel = (w: Webhook) => (w.severity_filter ?? []).join(' · ') || 'all'
+
+const WEBHOOK_COLS: SortColumns<Webhook> = {
+  name: (w) => w.name,
+  kind: (w) => w.kind,
+  url: (w) => w.url,
+  filter: filterLabel,
+  state: (w) => (w.enabled ? 'enabled' : 'disabled'),
+}
+
+const NO_WEBHOOKS: Webhook[] = []
 
 export function Integrations() {
   const list = useQuery({
@@ -18,6 +32,8 @@ export function Integrations() {
   // (their URLs embed secrets), so a read-only token gets a 403 here,
   // which must not read as "no integrations".
   const rows = list.error ? undefined : list.data?.rows
+  // In the API's order until the operator sorts by a column.
+  const { sortedRows, thProps } = useTableSort(rows ?? NO_WEBHOOKS, WEBHOOK_COLS)
 
   return (
     <div>
@@ -49,35 +65,28 @@ export function Integrations() {
         )}
         {rows && rows.length > 0 && (
           <div className="border border-line">
-            <table className="w-full">
+            <DataTable id="settings-webhooks" className="w-full">
               <thead>
-                <tr className="border-b border-line bg-raise">
-                  <Th>name</Th>
-                  <Th>kind</Th>
-                  <Th>url</Th>
-                  <Th>filter</Th>
-                  <Th>state</Th>
+                {/* font-mono here: the header cells inherit it. */}
+                <tr className="border-b border-line bg-raise font-mono">
+                  <Th {...thProps('name')}>name</Th>
+                  <Th {...thProps('kind')}>kind</Th>
+                  <Th {...thProps('url')}>url</Th>
+                  <Th {...thProps('filter')}>filter</Th>
+                  <Th {...thProps('state')}>state</Th>
                   <Th />
                 </tr>
               </thead>
               <tbody>
-                {rows.map((w) => (
+                {sortedRows.map((w) => (
                   <Row key={w.id} w={w} onEdit={() => setEditing(w)} />
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </Section>
     </div>
-  )
-}
-
-function Th({ children }: { children?: React.ReactNode }) {
-  return (
-    <th className="text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2">
-      {children}
-    </th>
   )
 }
 
@@ -95,7 +104,7 @@ function Row({ w, onEdit }: { w: Webhook; onEdit: () => void }) {
         <td className="px-3 py-1.5"><Tag tone="accent">{w.kind}</Tag></td>
         <td className="px-3 py-1.5 text-[12px] font-mono text-dim truncate max-w-[40ch]" title={w.url}>{w.url}</td>
         <td className="px-3 py-1.5 text-[12px] font-mono text-faint">
-          {(w.severity_filter ?? []).join(' · ') || 'all'}
+          {filterLabel(w)}
         </td>
         <td className="px-3 py-1.5">
           {w.enabled ? <Tag tone="ok">enabled</Tag> : <Tag tone="warn">disabled</Tag>}

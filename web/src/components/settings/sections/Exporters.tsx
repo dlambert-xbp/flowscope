@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useState } from 'react'
 import { api, type ExporterAllowlistEntry } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
 import { Banner, Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
@@ -9,6 +10,22 @@ import { Banner, Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Ta
 // every source. Adding any row flips the service to deny-by-default
 // — the UI surfaces that flip explicitly so an operator doesn't
 // silently break a working setup.
+
+// Sort values for the allowlist, each the value its column shows.
+const ALLOWLIST_COLS: SortColumns<ExporterAllowlistEntry> = {
+  exporter: (e) => e.exporter,
+  label: (e) => e.label || null,
+  state: (e) => (e.enabled ? 'enabled' : 'disabled'),
+  notes: (e) => e.notes || null,
+  updated: (e) => epochMs(e.updated_at),
+}
+
+// epochMs is an api timestamp as a sort value; a missing or
+// unparseable one is null, which sorts last.
+function epochMs(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(ms) ? null : ms
+}
 
 export function Exporters() {
   const list = useQuery({
@@ -24,6 +41,7 @@ export function Exporters() {
   const rows = list.error ? undefined : list.data?.rows
   const acceptAll = rows !== undefined && rows.length === 0
   const denyByDefault = rows !== undefined && rows.length > 0
+  const { sortedRows, thProps } = useTableSort(rows ?? [], ALLOWLIST_COLS)
 
   return (
     <div>
@@ -38,7 +56,7 @@ export function Exporters() {
               : 'Controls which sources the ingest service accepts. Empty list = accept all; any entry switches to deny-by-default.'
         }
         actions={
-          <Btn tone="accent" size="md" onClick={() => setEditing('new')}>
+          <Btn tone="accent" size="md" onClick={() => setEditing('new')} data-testid="allowlist-add">
             + exporter
           </Btn>
         }
@@ -77,6 +95,7 @@ export function Exporters() {
         {editing && (
           <AllowlistForm
             initial={editing === 'new' ? null : editing}
+            firstRow={editing === 'new' && acceptAll}
             onClose={() => setEditing(null)}
           />
         )}
@@ -87,35 +106,28 @@ export function Exporters() {
         )}
         {rows && rows.length > 0 && (
           <div className="border border-line">
-            <table className="w-full">
+            <DataTable id="settings-exporters" className="w-full">
               <thead>
-                <tr className="border-b border-line bg-raise">
-                  <Th>exporter</Th>
-                  <Th>label</Th>
-                  <Th>state</Th>
-                  <Th>notes</Th>
-                  <Th>updated</Th>
+                {/* font-mono here: the header cells inherit it. */}
+                <tr className="border-b border-line bg-raise font-mono">
+                  <Th {...thProps('exporter')}>exporter</Th>
+                  <Th {...thProps('label')}>label</Th>
+                  <Th {...thProps('state')}>state</Th>
+                  <Th {...thProps('notes')}>notes</Th>
+                  <Th {...thProps('updated')}>updated</Th>
                   <Th />
                 </tr>
               </thead>
               <tbody>
-                {rows.map((e) => (
+                {sortedRows.map((e) => (
                   <Row key={e.exporter} e={e} onEdit={() => setEditing(e)} />
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </Section>
     </div>
-  )
-}
-
-function Th({ children }: { children?: React.ReactNode }) {
-  return (
-    <th className="text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2">
-      {children}
-    </th>
   )
 }
 
@@ -169,8 +181,20 @@ function Row({ e, onEdit }: { e: ExporterAllowlistEntry; onEdit: () => void }) {
   )
 }
 
-function AllowlistForm({ initial, onClose }: { initial: ExporterAllowlistEntry | null; onClose: () => void }) {
+// AllowlistForm adds or edits one row. firstRow is set when the list is
+// empty: saving then switches ingest to deny-by-default, so the operator
+// confirms that first, more sternly when the first row is a muted one.
+function AllowlistForm({
+  initial,
+  firstRow,
+  onClose,
+}: {
+  initial: ExporterAllowlistEntry | null
+  firstRow: boolean
+  onClose: () => void
+}) {
   const isEdit = !!initial
+  const confirm = useAppConfirm()
   const [e, setE] = useState<ExporterAllowlistEntry>(
     initial ?? { exporter: '', label: '', enabled: true, notes: '' },
   )
@@ -200,6 +224,7 @@ function AllowlistForm({ initial, onClose }: { initial: ExporterAllowlistEntry |
             onChange={(ev) => setE({ ...e, exporter: ev.target.value })}
             placeholder="10.2.0.11"
             className="s-input"
+            data-testid="allowlist-exporter"
           />
         </Field>
         <Field label="label">
@@ -215,6 +240,7 @@ function AllowlistForm({ initial, onClose }: { initial: ExporterAllowlistEntry |
             value={e.enabled ? 'on' : 'off'}
             onChange={(ev) => setE({ ...e, enabled: ev.target.value === 'on' })}
             className="s-input"
+            data-testid="allowlist-state"
           >
             <option value="on">enabled</option>
             <option value="off">disabled (mute)</option>
@@ -231,7 +257,30 @@ function AllowlistForm({ initial, onClose }: { initial: ExporterAllowlistEntry |
       </div>
       {error && <div className="mt-3 text-crit font-mono text-[12px]">{error}</div>}
       <div className="flex items-center gap-3 mt-4">
-        <Btn tone="accent" size="md" disabled={save.isPending || !e.exporter} onClick={() => { setError(null); save.mutate() }}>
+        <Btn tone="accent" size="md" disabled={save.isPending || !e.exporter} onClick={async () => {
+            setError(null)
+            if (firstRow) {
+              const ok = await confirm(
+                e.enabled
+                  ? {
+                      title: 'Switch ingest to deny-by-default?',
+                      body: `This is the first allowlist entry. Once it is saved, ingest accepts flows only from ${e.exporter} and drops every other exporter until you add them too.`,
+                      confirmLabel: 'Save and enforce',
+                      tone: 'warn',
+                    }
+                  : {
+                      title: 'Stop ingesting from every exporter?',
+                      body: `This first entry is disabled. Once it is saved, the allowlist is on and has no enabled entry, so ingest drops flows from every exporter, ${e.exporter} included. To mute one device, first add the exporters you want to keep as enabled entries.`,
+                      confirmLabel: 'Save and drop everything',
+                      tone: 'crit',
+                    },
+              )
+              if (!ok) return
+            }
+            save.mutate()
+          }}
+          data-testid="allowlist-save"
+        >
           {save.isPending ? 'saving…' : 'save'}
         </Btn>
         <Btn size="md" onClick={onClose}>cancel</Btn>

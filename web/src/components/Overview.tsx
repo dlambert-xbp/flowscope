@@ -19,6 +19,7 @@ import {
   useLiveInterval,
   type TimeRange,
 } from '../timeRange'
+import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 /* --------------------------- Storage health --------------------------- */
 
@@ -839,6 +840,29 @@ function prettySource(s: string): string {
 
 /* ---------------------------- Exporters panel --------------------------- */
 
+type ExporterPanelRow = {
+  exporter: string
+  sys_name: string
+  source: string | null
+  datagrams: number
+  seq_gaps: number
+  loss_pct: number
+  last_seen: string
+}
+
+// EXPORTER_COLS sorts the Exporters panel by what each column shows. A
+// row without a source shows "—" for its datagram stats, and a
+// discovered exporter shows "no flows" for last seen: no value, so
+// those sort last either way.
+const EXPORTER_COLS: SortColumns<ExporterPanelRow> = {
+  exporter: (r) => r.sys_name || r.exporter,
+  source: (r) => r.source || null,
+  datagrams: (r) => (r.source ? r.datagrams : null),
+  seq_gaps: (r) => (r.source ? r.seq_gaps : null),
+  loss: (r) => (r.source ? r.loss_pct : null),
+  last_seen: (r) => (isEpoch(r.last_seen) ? null : new Date(r.last_seen).getTime()),
+}
+
 // ExportersPanel unifies last-seen freshness (one row per exporter) with
 // per-(exporter, source) datagram-loss stats from the ingest tracker.
 // Each row in the body keys on (exporter, source). Exporters seen in
@@ -895,16 +919,7 @@ function ExportersPanel({
   const byExporter = new Map<string, Device>()
   for (const d of devices) byExporter.set(d.exporter, d)
   const covered = new Set<string>()
-  type Row = {
-    exporter: string
-    sys_name: string
-    source: string | null
-    datagrams: number
-    seq_gaps: number
-    loss_pct: number
-    last_seen: string
-  }
-  const rows: Row[] = []
+  const rows: ExporterPanelRow[] = []
   for (const a of accuracy) {
     covered.add(a.exporter)
     const d = byExporter.get(a.exporter)
@@ -933,13 +948,15 @@ function ExportersPanel({
   // Sort: offline first, then silent, then online, then discovered
   // (walked but no flows in window — they go to the bottom because they
   // aren't actively reporting). Within each tier sort by worst loss
-  // desc so the noisy ingest gets attention.
+  // desc so the noisy ingest gets attention. That is the order until
+  // the operator sorts by a column.
   rows.sort((a, b) => {
     const aTier = tierFor(a.last_seen, refMs)
     const bTier = tierFor(b.last_seen, refMs)
     if (aTier !== bTier) return aTier - bTier
     return b.loss_pct - a.loss_pct
   })
+  const { sortedRows, thProps } = useTableSort(rows, EXPORTER_COLS)
   return (
     <PanelShell
       title="Exporters"
@@ -970,7 +987,7 @@ function ExportersPanel({
           {rows.length === 0 ? (
             <Empty>no exporters seen in window</Empty>
           ) : (
-            <table className="w-full">
+            <DataTable id="overview-exporters" className="w-full">
               <colgroup>
                 <col />
                 <col style={{ width: '110px' }} />
@@ -981,16 +998,16 @@ function ExportersPanel({
               </colgroup>
               <thead>
                 <tr>
-                  <th>exporter</th>
-                  <th>source</th>
-                  <th className="r">datagrams</th>
-                  <th className="r">seq gaps</th>
-                  <th className="r">loss</th>
-                  <th className="r">last seen</th>
+                  <Th {...thProps('exporter')}>exporter</Th>
+                  <Th {...thProps('source')}>source</Th>
+                  <Th {...thProps('datagrams')} align="r">datagrams</Th>
+                  <Th {...thProps('seq_gaps')} align="r">seq gaps</Th>
+                  <Th {...thProps('loss')} align="r">loss</Th>
+                  <Th {...thProps('last_seen')} align="r">last seen</Th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r, i) => {
+                {sortedRows.map((r) => {
                   const discovered = isEpoch(r.last_seen)
                   const since = secondsSince(r.last_seen, refMs)
                   const fresh = freshnessTone(since, discovered)
@@ -1002,8 +1019,11 @@ function ExportersPanel({
                         : r.source
                           ? 'text-ok'
                           : 'text-faint'
+                  // (exporter, source) is unique: the loss rows are one
+                  // per pair, and an exporter only gets a source-less
+                  // row when it has none.
                   return (
-                    <tr key={i} className="hover:bg-surface">
+                    <tr key={`${r.exporter}|${r.source ?? ''}`} className="hover:bg-surface">
                       <td>
                         <div className="flex items-center gap-2 min-w-0">
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fresh.dot}`} />
@@ -1041,7 +1061,7 @@ function ExportersPanel({
                   )
                 })}
               </tbody>
-            </table>
+            </DataTable>
           )}
         </>
       )}

@@ -287,9 +287,10 @@ func autoBucket(tr store.TimeRange) int {
 //	     &exporter=...&src_addr=...&dst_addr=...&src_port=...&dst_port=...&proto=...
 //
 // Limit defaults to 50 (max 500); offset defaults to 0 (max 100,000).
-// sort ∈ {observed, bytes, packets}, dir ∈ {asc, desc}. All filter
-// keys mirror /api/top/* exactly, so the same filter chip set narrows
-// both surfaces.
+// sort ∈ {observed, bytes, packets, exporter, src, dst, proto, service}
+// (one per column of the table; see store.FlowsListSort) and dir ∈
+// {asc, desc}. All filter keys mirror /api/top/* exactly, so the same
+// filter chip set narrows both surfaces.
 func (h *handlers) flowsList(w http.ResponseWriter, r *http.Request) {
 	tr := parseTimeRange(r, 5*time.Minute)
 	q := r.URL.Query()

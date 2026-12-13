@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Fragment, useState } from 'react'
 import { api, type CustomService, type LibraryRow, type ServiceLookup } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
 import { Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag, errorText } from '../shared'
@@ -233,12 +234,18 @@ function Library() {
         <LoadError what="service library" error={lib.error} need="read" />
       ) : (
         <div className="border border-line">
-          <table className="w-full">
+          {/* Resizable but not sortable: the api pages this list (by
+              port, then proto) and takes no sort, and sorting one page
+              of it here would pass for sorting the whole library. */}
+          <DataTable id="settings-services-library" className="w-full">
             <thead>
-              <tr className="border-b border-line bg-raise">
+              {/* font-mono here: the header cells inherit it. Numeric headers
+                  stay left like their cells (index.css's th/td rule beats
+                  text-right). */}
+              <tr className="border-b border-line bg-raise font-mono">
                 <Th>name</Th>
                 <Th>proto</Th>
-                <Th className="r">port</Th>
+                <Th>port</Th>
                 <Th>source</Th>
                 <Th>description</Th>
               </tr>
@@ -255,7 +262,7 @@ function Library() {
                 </tr>
               )}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
 
@@ -274,16 +281,6 @@ function Library() {
         </span>
       </div>
     </Section>
-  )
-}
-
-function Th({ children, className }: { children?: React.ReactNode; className?: string }) {
-  return (
-    <th
-      className={`text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2 ${className === 'r' ? 'text-right' : ''}`}
-    >
-      {children}
-    </th>
   )
 }
 
@@ -313,6 +310,23 @@ function LibraryRow_({ r }: { r: LibraryRow }) {
 
 /* ----------------------------- Custom ----------------------------- */
 
+// epochMs is an api timestamp as a sort value; a missing or
+// unparseable one is null, which sorts last.
+function epochMs(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(ms) ? null : ms
+}
+
+// Sort values, each the value its column shows. A port range sorts by
+// its low port, then its high one: 80, 80–90, 81.
+const CUSTOM_COLS: SortColumns<CustomService> = {
+  name: (c) => c.name,
+  proto: (c) => c.proto,
+  port: (c) => c.port_lo * 65536 + c.port_hi,
+  group: (c) => c.group || null,
+  updated: (c) => epochMs(c.updated_at),
+}
+
 function Custom() {
   const list = useQuery({
     queryKey: ['custom-services'],
@@ -320,6 +334,7 @@ function Custom() {
   })
   const [editing, setEditing] = useState<CustomService | 'new' | null>(null)
   const rows = list.error ? undefined : list.data?.rows
+  const { sortedRows, thProps } = useTableSort(rows ?? [], CUSTOM_COLS)
 
   return (
     <Section
@@ -352,23 +367,26 @@ function Custom() {
 
       {rows && rows.length > 0 && (
         <div className="border border-line">
-          <table className="w-full">
+          <DataTable id="settings-services-custom" className="w-full">
             <thead>
-              <tr className="border-b border-line bg-raise">
-                <Th>name</Th>
-                <Th>proto</Th>
-                <Th className="r">port(s)</Th>
-                <Th>group</Th>
-                <Th>updated</Th>
+              {/* font-mono here: the header cells inherit it. Numeric headers
+                  stay left like their cells (index.css's th/td rule beats
+                  text-right). */}
+              <tr className="border-b border-line bg-raise font-mono">
+                <Th {...thProps('name')}>name</Th>
+                <Th {...thProps('proto')}>proto</Th>
+                <Th {...thProps('port')}>port(s)</Th>
+                <Th {...thProps('group')}>group</Th>
+                <Th {...thProps('updated')}>updated</Th>
                 <Th />
               </tr>
             </thead>
             <tbody>
-              {rows.map((c) => (
+              {sortedRows.map((c) => (
                 <CustomRow key={c.id} c={c} onEdit={() => setEditing(c)} />
               ))}
             </tbody>
-          </table>
+          </DataTable>
         </div>
       )}
     </Section>

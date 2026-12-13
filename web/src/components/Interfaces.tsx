@@ -3,7 +3,7 @@ import { fmt, labelExporter, labelInterface } from '../api'
 import type { InterfaceRow } from '../api'
 import { InterfaceChart } from './InterfaceChart'
 import { rangeLabel, type TimeRange, DEFAULT_TIME_RANGE } from '../timeRange'
-import { Th, useTableSort, type SortColumns } from './sortable'
+import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 function TwoLine({
   primary,
@@ -45,15 +45,9 @@ export function Interfaces({
 }) {
   const [active, setActive] = useState<{ exporter: string; ifindex: number } | null>(null)
   const winLabel = rangeLabel(range)
-  const { sortedRows, sortKey, sortDir, toggle } = useTableSort(rows, IFACE_COLS, {
+  const { sortedRows, thProps } = useTableSort(rows, IFACE_COLS, {
     key: 'in_latest',
     dir: 'desc',
-  })
-  const thProps = (k: string) => ({
-    sortKey: k,
-    active: sortKey === k,
-    dir: sortDir,
-    onToggle: toggle,
   })
 
   return (
@@ -69,7 +63,7 @@ export function Interfaces({
         </div>
       )}
       {rows.length > 0 && (
-        <table className="w-full table-fixed">
+        <DataTable id="interfaces-top" className="w-full table-fixed">
           <colgroup>
             <col style={{ width: '24%' }} />
             <col style={{ width: '24%' }} />
@@ -89,7 +83,7 @@ export function Interfaces({
               <Th {...thProps('in_peak')} align="r">in peak</Th>
               <Th {...thProps('out_peak')} align="r">out peak</Th>
               <Th {...thProps('last_seen')} align="r">last seen</Th>
-              <th />
+              <Th />
             </tr>
           </thead>
           <tbody>
@@ -135,7 +129,7 @@ export function Interfaces({
               )
             })}
           </tbody>
-        </table>
+        </DataTable>
       )}
     </section>
   )

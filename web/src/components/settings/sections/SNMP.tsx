@@ -6,8 +6,10 @@ import {
   type SNMPCredential,
   type SNMPProfile,
   type SNMPScan,
+  type SNMPScanResult,
   type SNMPTestResult,
 } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
 import { Banner, Btn, Empty, Field, LoadError, RowError, Section, StyleScope, Tag } from '../shared'
@@ -201,6 +203,21 @@ export function SNMP() {
 
 /* --------------------------- Profile library --------------------------- */
 
+// Sort values for the profile library, each the value its column
+// shows. "bound" needs the binding counts, so ProfileList adds it.
+const PROFILE_COLS: SortColumns<SNMPProfile> = {
+  name: (p) => p.name,
+  version: (p) => p.version,
+  identity: (p) =>
+    p.version === 'v3'
+      ? `${p.v3_username || '—'} · ${p.v3_auth_proto || 'noAuth'} · ${p.v3_priv_proto || 'noPriv'}`
+      : p.has_community
+        ? '✓ community set'
+        : 'community not set',
+  discovery: (p) => (p.use_for_discovery ? p.discovery_priority || 0 : null),
+  updated: (p) => epochMs(p.updated_at),
+}
+
 function ProfileList({
   rows,
   bindingsPerProfile,
@@ -210,22 +227,30 @@ function ProfileList({
   bindingsPerProfile: Record<string, number>
   onEdit: (p: SNMPProfile) => void
 }) {
+  const columns = useMemo<SortColumns<SNMPProfile>>(
+    () => ({ ...PROFILE_COLS, bound: (p) => bindingsPerProfile[p.id] || 0 }),
+    [bindingsPerProfile],
+  )
+  const { sortedRows, thProps } = useTableSort(rows, columns)
   return (
     <div className="border border-line">
-      <table className="w-full">
+      <DataTable id="settings-snmp-profiles" className="w-full">
         <thead>
-          <tr className="border-b border-line bg-raise">
-            <Th>name</Th>
-            <Th>version</Th>
-            <Th>identity</Th>
-            <Th>discovery</Th>
-            <Th align="r">bound</Th>
-            <Th>updated</Th>
+          {/* font-mono here: the header cells inherit it. Numeric headers
+              stay left like their cells (index.css's th/td rule beats
+              text-right). */}
+          <tr className="border-b border-line bg-raise font-mono">
+            <Th {...thProps('name')}>name</Th>
+            <Th {...thProps('version')}>version</Th>
+            <Th {...thProps('identity')}>identity</Th>
+            <Th {...thProps('discovery')}>discovery</Th>
+            <Th {...thProps('bound')}>bound</Th>
+            <Th {...thProps('updated')}>updated</Th>
             <Th />
           </tr>
         </thead>
         <tbody>
-          {rows.map((p) => (
+          {sortedRows.map((p) => (
             <ProfileRow
               key={p.id}
               p={p}
@@ -234,7 +259,7 @@ function ProfileList({
             />
           ))}
         </tbody>
-      </table>
+      </DataTable>
     </div>
   )
 }
@@ -578,6 +603,12 @@ function AutoBindOrder({ profiles }: { profiles: SNMPProfile[] }) {
 
 /* --------------------------- Bulk discovery --------------------------- */
 
+const SCAN_COLS: SortColumns<SNMPScanResult> = {
+  ip: (r) => r.ip,
+  sys_name: (r) => r.sys_name || null,
+  sys_descr: (r) => r.sys_descr || null,
+}
+
 function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
   const qc = useQueryClient()
   const [range, setRange] = useState('')
@@ -637,6 +668,8 @@ function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
   const matched = scan?.results?.filter((r) => r.matched) ?? []
   const rejected = scan?.results?.filter((r) => !r.matched && !r.silent) ?? []
   const selectedProfile = profiles.find((p) => p.id === profileId)
+  // Selection is by ip, so it follows a row wherever the sort puts it.
+  const { sortedRows: sortedMatched, thProps } = useTableSort(matched, SCAN_COLS)
 
   const allMatchedSelected = matched.length > 0 && matched.every((r) => selected.has(r.ip))
   const toggleAll = () => {
@@ -806,9 +839,10 @@ function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
           )}
 
           {matched.length > 0 && (
-            <table className="w-full">
+            <DataTable id="settings-snmp-scan-results" className="w-full">
               <thead>
-                <tr className="border-b border-line bg-surface">
+                {/* font-mono here: the header cells inherit it. */}
+                <tr className="border-b border-line bg-surface font-mono">
                   <Th>
                     <input
                       type="checkbox"
@@ -816,13 +850,13 @@ function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
                       onChange={toggleAll}
                     />
                   </Th>
-                  <Th>ip</Th>
-                  <Th>sys_name</Th>
-                  <Th>sys_descr</Th>
+                  <Th {...thProps('ip')}>ip</Th>
+                  <Th {...thProps('sys_name')}>sys_name</Th>
+                  <Th {...thProps('sys_descr')}>sys_descr</Th>
                 </tr>
               </thead>
               <tbody>
-                {matched.map((r) => (
+                {sortedMatched.map((r) => (
                   <tr key={r.ip} className="border-b border-line/60 hover:bg-surface">
                     <td className="px-3 py-1.5">
                       <input
@@ -843,7 +877,7 @@ function BulkDiscovery({ profiles }: { profiles: SNMPProfile[] }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           )}
 
           {rejected.length > 0 && (
@@ -901,26 +935,43 @@ function CredentialList({
   profilesById: Record<string, SNMPProfile>
   onEdit: (c: SNMPCredential) => void
 }) {
-  const sorted = useMemo(
-    () => [...rows].sort((a, b) => a.exporter.localeCompare(b.exporter)),
-    [rows],
-  )
+  // Sort values, each the value its column shows; profile and version
+  // come from the library profile a binding references, as in
+  // CredentialRow.
+  const columns = useMemo<SortColumns<SNMPCredential>>(() => {
+    const profileOf = (c: SNMPCredential) =>
+      c.profile_id ? profilesById[c.profile_id] : undefined
+    return {
+      exporter: (c) => c.exporter,
+      profile: (c) =>
+        c.profile_id ? (profileOf(c)?.name ?? 'missing profile') : '(custom inline)',
+      version: (c) => (c.profile_id ? profileOf(c)?.version || c.version : c.version) || null,
+      port: (c) => c.port,
+      interval: (c) => c.interval_sec,
+      updated: (c) => epochMs(c.updated_at),
+    }
+  }, [profilesById])
+  // Listed by exporter until the operator picks another column.
+  const { sortedRows, thProps } = useTableSort(rows, columns, { key: 'exporter', dir: 'asc' })
   return (
     <div className="border border-line">
-      <table className="w-full">
+      <DataTable id="settings-snmp-bindings" className="w-full">
         <thead>
-          <tr className="border-b border-line bg-raise">
-            <Th>exporter</Th>
-            <Th>profile</Th>
-            <Th>version</Th>
-            <Th align="r">port</Th>
-            <Th align="r">interval</Th>
-            <Th>updated</Th>
+          {/* font-mono here: the header cells inherit it. Numeric headers
+              stay left like their cells (index.css's th/td rule beats
+              text-right). */}
+          <tr className="border-b border-line bg-raise font-mono">
+            <Th {...thProps('exporter')}>exporter</Th>
+            <Th {...thProps('profile')}>profile</Th>
+            <Th {...thProps('version')}>version</Th>
+            <Th {...thProps('port')}>port</Th>
+            <Th {...thProps('interval')}>interval</Th>
+            <Th {...thProps('updated')}>updated</Th>
             <Th />
           </tr>
         </thead>
         <tbody>
-          {sorted.map((c) => (
+          {sortedRows.map((c) => (
             <CredentialRow
               key={c.exporter}
               c={c}
@@ -929,7 +980,7 @@ function CredentialList({
             />
           ))}
         </tbody>
-      </table>
+      </DataTable>
     </div>
   )
 }
@@ -1289,22 +1340,11 @@ function CredentialForm({
 
 /* --------------------------- Shared bits --------------------------- */
 
-function Th({
-  children,
-  align,
-}: {
-  children?: React.ReactNode
-  align?: 'r'
-}) {
-  return (
-    <th
-      className={`text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2 ${
-        align === 'r' ? 'text-right' : ''
-      }`}
-    >
-      {children}
-    </th>
-  )
+// epochMs is an api timestamp as a sort value; a missing or
+// unparseable one is null, which sorts last.
+function epochMs(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(ms) ? null : ms
 }
 
 function ModeRadio({

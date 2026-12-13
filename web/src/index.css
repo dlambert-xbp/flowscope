@@ -153,6 +153,38 @@ td.n, th.n { font-family: var(--font-mono); font-variant-numeric: tabular-nums; 
 .th-sort:hover .th-arrow { color: var(--color-dim); }
 .th-sort.is-active .th-arrow { color: var(--color-accent); }
 
+/* Column resizing (DataTable in components/sortable.tsx). The handle
+   straddles the header cell's right edge and shows on hover or focus.
+   One column takes up whatever width the others leave. The last
+   column's handle would sit on the table's edge, so it is hidden. */
+.th-resizable { position: relative; }
+.th-resize {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.th-resize::after {
+  content: '';
+  position: absolute;
+  top: 20%;
+  bottom: 20%;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+}
+.th-resizable:hover .th-resize::after { background: var(--color-line); }
+.th-resize:hover::after,
+.th-resize:focus-visible::after { background: var(--color-accent); }
+.th-resize:focus-visible { outline: none; }
+.th-resizable:last-child .th-resize { display: none; }
+body.col-resizing,
+body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
+
 /* uPlot drag-select rectangle — make it visible against the dark theme. */
 /* uPlot's default .u-select is barely visible on a dark background (it's */
 /* rgba(0,0,0,0.07)); paint with the accent token so the brush range reads */

@@ -1,6 +1,28 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { api, type Neighbor } from '../api'
+import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
+
+// epochMs reads an API timestamp as epoch milliseconds, null when it
+// doesn't parse. The API drops trailing zeros from fractional seconds,
+// so as text these don't sort in time order within a second.
+function epochMs(iso: string): number | null {
+  const t = Date.parse(iso)
+  return Number.isNaN(t) ? null : t
+}
+
+// NEIGHBOR_COLS sorts by what each column shows; a cell showing "—" (or
+// nothing) has no value and sorts last either way.
+const NEIGHBOR_COLS: SortColumns<Neighbor> = {
+  local_port: (n) => n.local_port_name || `ifindex ${n.local_ifindex}`,
+  via: (n) => n.discovery_proto,
+  remote_chassis: (n) => n.remote_chassis_id || null,
+  remote_sys_name: (n) => n.remote_sys_name || null,
+  remote_port: (n) => n.remote_port_id || null,
+  capabilities: (n) => n.remote_capabilities || null,
+  mgmt_addr: (n) => n.remote_management_addr || null,
+  last_seen: (n) => epochMs(n.last_seen),
+}
 
 // NeighborsTable renders the per-device LLDP/CDP adjacency list from
 // /api/devices/{exporter}/neighbors: one row per neighbor, in a layout
@@ -12,6 +34,10 @@ export function NeighborsTable({ exporter }: { exporter: string }) {
     queryFn: () => api.deviceNeighbors(exporter),
     refetchInterval: 60_000,
   })
+  // In the API's order until the operator sorts by a column. The hook
+  // runs before the early returns below.
+  const rows = q.data?.neighbors ?? []
+  const { sortedRows, thProps } = useTableSort(rows, NEIGHBOR_COLS)
   if (q.isLoading) {
     return <div className="font-mono text-[12px] text-dim p-4">loading neighbors…</div>
   }
@@ -22,7 +48,6 @@ export function NeighborsTable({ exporter }: { exporter: string }) {
       </div>
     )
   }
-  const rows = q.data?.neighbors ?? []
   if (rows.length === 0) {
     return (
       <div data-testid="neighbors-empty" className="font-mono text-[12px] text-dim p-4">
@@ -32,30 +57,30 @@ export function NeighborsTable({ exporter }: { exporter: string }) {
     )
   }
   return (
-    <table data-testid="neighbors-table" className="w-full text-[12px] font-mono border-t border-line">
+    <DataTable
+      id="devices-neighbors"
+      data-testid="neighbors-table"
+      className="w-full text-[12px] font-mono border-t border-line"
+    >
       <thead className="text-[10.5px] uppercase tracking-[0.1em] text-faint">
         <tr className="border-b border-line bg-surface">
-          <Th>local port</Th>
-          <Th>via</Th>
-          <Th>remote chassis</Th>
-          <Th>remote sys_name</Th>
-          <Th>remote port</Th>
-          <Th>capabilities</Th>
-          <Th>mgmt addr</Th>
-          <Th>last seen</Th>
+          <Th {...thProps('local_port')}>local port</Th>
+          <Th {...thProps('via')}>via</Th>
+          <Th {...thProps('remote_chassis')}>remote chassis</Th>
+          <Th {...thProps('remote_sys_name')}>remote sys_name</Th>
+          <Th {...thProps('remote_port')}>remote port</Th>
+          <Th {...thProps('capabilities')}>capabilities</Th>
+          <Th {...thProps('mgmt_addr')}>mgmt addr</Th>
+          <Th {...thProps('last_seen')}>last seen</Th>
         </tr>
       </thead>
       <tbody>
-        {rows.map((n) => (
+        {sortedRows.map((n) => (
           <NeighborRow key={`${n.local_ifindex}-${n.discovery_proto}-${n.remote_chassis_id}-${n.remote_port_id}`} n={n} />
         ))}
       </tbody>
-    </table>
+    </DataTable>
   )
-}
-
-function Th({ children }: { children: React.ReactNode }) {
-  return <th className="text-left px-3 py-2">{children}</th>
 }
 
 function NeighborRow({ n }: { n: Neighbor }) {

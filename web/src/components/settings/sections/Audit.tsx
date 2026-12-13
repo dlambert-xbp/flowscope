@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { api, type AuditEntry } from '../../../api'
+import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { SectionHeader } from '../Shell'
 import { Empty, Field, LoadError, Section, StyleScope, Tag } from '../shared'
 
@@ -18,6 +19,40 @@ const RESOURCES = [
 
 const ACTIONS = ['', 'create', 'update', 'delete'] as const
 
+// An event with the id its row is keyed and expanded by. Events carry
+// no id of their own, so it is built from the fields that tell them
+// apart, with a count for exact repeats. Unlike the row's position, it
+// stays with the event through sorting and through the refetch that
+// puts newer events on top.
+type AuditItem = { id: string; e: AuditEntry }
+
+function auditItems(rows: AuditEntry[]): AuditItem[] {
+  const seen = new Map<string, number>()
+  return rows.map((e) => {
+    const base = [e.ts, e.action, e.resource, e.target, e.actor, e.request_id ?? '', e.source_ip ?? ''].join('\u0001')
+    const n = seen.get(base) ?? 0
+    seen.set(base, n + 1)
+    return { id: n === 0 ? base : `${base}\u0001${n}`, e }
+  })
+}
+
+// epochMs is an api timestamp as a sort value; a missing or
+// unparseable one is null, which sorts last.
+function epochMs(iso: string | null | undefined): number | null {
+  const ms = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(ms) ? null : ms
+}
+
+// Sort values for the event list, each the value its column shows.
+const AUDIT_COLS: SortColumns<AuditItem> = {
+  when: ({ e }) => epochMs(e.ts),
+  action: ({ e }) => e.action,
+  resource: ({ e }) => e.resource,
+  target: ({ e }) => e.target,
+  actor: ({ e }) => e.actor,
+  source: ({ e }) => e.source_ip || null,
+}
+
 export function Audit() {
   const [resource, setResource] = useState<typeof RESOURCES[number]>('')
   const [action, setAction] = useState<typeof ACTIONS[number]>('')
@@ -29,10 +64,13 @@ export function Audit() {
     refetchInterval: 15_000,
   })
 
+  // The id (see auditItems) of the expanded event, if any.
   const [expanded, setExpanded] = useState<string | null>(null)
   // Rows only from a successful fetch: a 403 (non-admin token) must not
   // read as "Events · 0 · no audit events match".
   const rows = data.error ? undefined : data.data?.rows
+  const items = useMemo(() => auditItems(rows ?? []), [rows])
+  const { sortedRows, thProps } = useTableSort(items, AUDIT_COLS)
 
   return (
     <div>
@@ -86,41 +124,34 @@ export function Audit() {
         )}
         {rows && rows.length > 0 && (
           <div className="border border-line">
-            <table className="w-full">
+            <DataTable id="settings-audit" className="w-full">
               <thead>
-                <tr className="border-b border-line bg-raise">
+                {/* font-mono here: the header cells inherit it. */}
+                <tr className="border-b border-line bg-raise font-mono">
                   <Th />
-                  <Th>when</Th>
-                  <Th>action</Th>
-                  <Th>resource</Th>
-                  <Th>target</Th>
-                  <Th>actor</Th>
-                  <Th>source</Th>
+                  <Th {...thProps('when')}>when</Th>
+                  <Th {...thProps('action')}>action</Th>
+                  <Th {...thProps('resource')}>resource</Th>
+                  <Th {...thProps('target')}>target</Th>
+                  <Th {...thProps('actor')}>actor</Th>
+                  <Th {...thProps('source')}>source</Th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((e, i) => (
+                {sortedRows.map(({ id, e }) => (
                   <Row
-                    key={i}
+                    key={id}
                     e={e}
-                    expanded={expanded === `${i}`}
-                    onToggle={() => setExpanded(expanded === `${i}` ? null : `${i}`)}
+                    expanded={expanded === id}
+                    onToggle={() => setExpanded(expanded === id ? null : id)}
                   />
                 ))}
               </tbody>
-            </table>
+            </DataTable>
           </div>
         )}
       </Section>
     </div>
-  )
-}
-
-function Th({ children }: { children?: React.ReactNode }) {
-  return (
-    <th className="text-left text-[10.5px] uppercase tracking-[0.1em] text-faint font-mono font-semibold px-3 py-2">
-      {children}
-    </th>
   )
 }
 
