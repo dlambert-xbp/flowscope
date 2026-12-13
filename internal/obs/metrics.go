@@ -339,6 +339,16 @@ var (
 	// scanned a day of raw flows instead; "flows" = that scan failed too,
 	// and the tick walked nothing; "forgotten" = the forgotten-devices
 	// read failed and the tick walked the full list.
+	// AuditWriteFailuresTotal counts audit_events rows that could not
+	// be written. The change being audited still went through; this is
+	// the only trace that its ledger entry is missing.
+	AuditWriteFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_audit_write_failures_total",
+			Help: "Audit ledger rows that could not be written. The audited change itself was applied.",
+		},
+	)
+
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",
