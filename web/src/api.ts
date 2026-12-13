@@ -74,11 +74,15 @@ export type Device = {
   bytes: number
   packets: number
   first_seen: string
-  // last_seen is at the unix epoch (1970-01-01) when the device is
-  // SNMP-walked but has produced no flow records inside the time
-  // window — the UI uses isEpoch() to render that as "discovered"
-  // instead of "offline".
+  // last_seen is the newest flow record inside the time window; the
+  // unix epoch (1970-01-01) when there is none. It says nothing about
+  // whether the device is reporting: see last_heard.
   last_seen: string
+  // last_heard is when anything was last received from the device
+  // (flow records, counter samples, NetFlow v9 / IPFIX datagrams),
+  // whatever the time window. Absent when it was never heard from.
+  // lib/deviceState.ts turns it into reporting / down / SNMP only.
+  last_heard?: string
   iface_count: number
   // last_walked is the most recent SNMP poll timestamp from
   // device_inventory; epoch when SNMP has not walked yet.
@@ -208,7 +212,13 @@ export type Alert = {
   body: string
   runbook: string
   actor: string
+  // opened_at is the newest open. first_opened_at is the first open
+  // since the alert was last closed, by the engine or an operator:
+  // earlier than opened_at only when it opened more than once with no
+  // close in between.
+  // Absent from an api older than the field.
   opened_at: string
+  first_opened_at?: string
   last_active_at: string
   labels: Record<string, string>
 }
@@ -278,6 +288,9 @@ export type IngestHealth = {
   parse_records_total: { protocol: string; label: string; value: number }[]
   parse_errors_total: { protocol: string; label: string; value: number }[]
   emit_errors_total: Record<string, number>
+  // Datagrams the exporter allowlist refused, all sources together.
+  // Absent from an ingest older than the field.
+  dropped_unauthorized_total?: number
   template_cache: { hits: number; misses: number; size: number }
   ring_size: number
   // Fields below are newer than the endpoint itself: an older ingest
@@ -315,7 +328,14 @@ export type StorageHealth = {
   rows_per_sec_recent: number
   rows_last_60s: number
   newest_observed: string
+  // oldest_observed comes from part metadata and can be up to a day
+  // earlier than the oldest flow row still kept; the epoch when the
+  // table is empty or the metadata could not be read.
   oldest_observed: string
+  // The server's clock when the figures were read.
+  server_time?: string
+  // The flows table's configured TTL; absent when it could not be read.
+  flows_ttl_days?: number
   flows_rows_estimate: number
   iface_counter_samples_rows_estimate: number
   device_inventory_rows_estimate: number
@@ -1095,7 +1115,9 @@ export const api = {
       `/api/interfaces/${exporter}/${ifindex}/timeseries?${timeQuerySeconds(range)}`,
     ),
   devices: (range?: TimeRangeArg) =>
-    getJSON<{ count: number; devices: Device[]; window: string }>(
+    // server_time is the server's clock at the time of the answer: age
+    // each device's last_heard against it, not against Date.now().
+    getJSON<{ count: number; devices: Device[]; window: string; server_time?: string }>(
       `/api/devices?${timeQuery(range)}`,
     ),
   // forgetDevice removes a device from the Devices list and deletes its

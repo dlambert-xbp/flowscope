@@ -187,6 +187,12 @@ type StorageHealth struct {
 	FlowsRows          uint64    `json:"flows_rows_estimate"`
 	IfaceCounterRows   uint64    `json:"iface_counter_samples_rows_estimate"`
 	DeviceInventoryRows uint64   `json:"device_inventory_rows_estimate"`
+	// ServerTime is ClickHouse's clock when the figures were read, so a
+	// reader can age NewestObserved / OldestObserved without its own.
+	ServerTime time.Time `json:"server_time"`
+	// FlowsTTLDays is the flows table's configured TTL in days; 0
+	// (omitted) when its TTL expression could not be read.
+	FlowsTTLDays int `json:"flows_ttl_days,omitempty"`
 }
 
 // QueryStorageHealth returns first-class write/lag indicators read
@@ -213,13 +219,17 @@ WHERE observed >= now() - INTERVAL 60 SECOND`).Scan(
 	); err != nil {
 		return h, fmt.Errorf("store: query storage health flows: %w", err)
 	}
+	h.ServerTime = serverNow
 	h.RowsPerSecRecent = float64(h.RowsLast60s) / 60
 	// Part metadata: the retention floor, and the newest timestamp when
 	// nothing arrived in the last minute. Every active part records the
 	// min/max of the partition column (PARTITION BY toYYYYMMDD(observed)),
-	// so both are exact to the second, cost nothing to read, and cover
-	// all retained history: a feed that stopped three days ago reads as
-	// three days of lag, not as an empty table. Active parts only, so
+	// so both cost nothing to read and cover all retained history: a
+	// feed that stopped three days ago reads as three days of lag, not
+	// as an empty table. The floor is approximate: a part keeps the
+	// minimum it was written with until it is rewritten, so once the
+	// TTL has removed the start of the oldest day, min_time can be up
+	// to a day earlier than the oldest row left. Active parts only, so
 	// detached / merged-away parts don't skew the answer.
 	var partsNewest time.Time
 	partsErr := conn.QueryRow(ctx, `
@@ -246,9 +256,10 @@ WHERE database = currentDatabase()
 	h.InsertLagSeconds = serverNow.Sub(h.NewestObserved).Seconds()
 	// Per-table row count estimates. system.tables.total_rows is an
 	// estimate (replicated/sharded clusters report partial values),
-	// fine for the Storage panel.
+	// fine for the Storage panel. engine_full carries the table's TTL
+	// expression, read for flows only.
 	rows, err := conn.Query(ctx, `
-SELECT name, ifNull(total_rows, 0) AS total_rows
+SELECT name, ifNull(total_rows, 0) AS total_rows, engine_full
 FROM system.tables
 WHERE database = currentDatabase()
   AND name IN ('flows', 'iface_counter_samples', 'device_inventory')`)
@@ -257,14 +268,15 @@ WHERE database = currentDatabase()
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var name string
+		var name, engineFull string
 		var total uint64
-		if err := rows.Scan(&name, &total); err != nil {
+		if err := rows.Scan(&name, &total, &engineFull); err != nil {
 			return h, fmt.Errorf("store: scan storage table: %w", err)
 		}
 		switch name {
 		case "flows":
 			h.FlowsRows = total
+			h.FlowsTTLDays, _ = ttlDays(engineFull)
 		case "iface_counter_samples":
 			h.IfaceCounterRows = total
 		case "device_inventory":
@@ -595,6 +607,24 @@ type Device struct {
 	LastSeen    time.Time `json:"last_seen"`   // epoch when SNMP knows the device but no flow records in window
 	IfaceCount  uint64    `json:"iface_count"`
 	LastWalked  time.Time `json:"last_walked"` // latest polled_at from device_inventory; epoch when never walked
+	// LastHeard is when anything was last received from the exporter
+	// (flow records, counter samples, NetFlow v9 / IPFIX datagrams), per
+	// exporter_last_seen. Unlike LastSeen it does not depend on the
+	// query's time range, with one fallback: an exporter that has no row
+	// in that table (30-day TTL) but has flow records in the range gets
+	// the newest of those, capped at ClickHouse's clock. Nil (omitted)
+	// when never heard from.
+	LastHeard *time.Time `json:"last_heard,omitempty"`
+}
+
+// ServerNow is the ClickHouse server's clock: the clock that stamps
+// exporter_last_seen, so the one to age a device's last_heard against.
+func ServerNow(ctx context.Context, conn driver.Conn) (time.Time, error) {
+	var now time.Time
+	if err := conn.QueryRow(ctx, `SELECT now64(3, 'UTC')`).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("store: server now: %w", err)
+	}
+	return now, nil
 }
 
 // QueryDevices lists every exporter known to FlowScope, ranked by
@@ -603,10 +633,16 @@ type Device struct {
 //   - exporters that produced flow records in the trailing window
 //   - exporters present in device_inventory (SNMP has walked them
 //     within the 7-day retention) regardless of recent flow activity
+//   - exporters in exporter_last_seen (anything was heard from them
+//     within its 30-day TTL), so which devices are listed does not
+//     depend on the window
 //
-// SNMP-only rows have flow stats of zero and last_seen at epoch — the
-// UI uses that to render them as "discovered" (walked but silent)
-// instead of dropping them. iface_count is the number of unique
+// Rows without flow records in the window have flow stats of zero and
+// last_seen at epoch. last_heard is the newest exporter_last_seen time
+// over all sources, nil when there is none: whether a device is
+// reporting is judged from it, not from last_seen.
+//
+// iface_count is the number of unique
 // ifindex values that produced counter samples in the same window —
 // populated only for sFlow / gNMI-capable exporters; zero otherwise.
 // last_walked is the latest polled_at from device_inventory; epoch
@@ -646,11 +682,18 @@ WITH
     WHERE ` + tsPred + `
     GROUP BY exporter
   ),
+  heard AS (
+    SELECT exporter, max(last_seen) AS a_last_heard
+    FROM exporter_last_seen
+    GROUP BY exporter
+  ),
   all_exporters AS (
     SELECT exporter FROM (
         SELECT exporter FROM flow_agg
         UNION ALL
         SELECT exporter FROM inv
+        UNION ALL
+        SELECT exporter FROM heard
     )
     WHERE exporter NOT IN (` + SQLForgottenExporters + `)
     GROUP BY exporter
@@ -665,11 +708,14 @@ SELECT
     ifNull(f.first_seen, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS first_seen,
     ifNull(f.last_seen,  toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS last_seen,
     ifNull(i.iface_count, toUInt64(0)) AS iface_count,
-    ifNull(inv.last_polled, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS last_walked
+    ifNull(inv.last_polled, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS last_walked,
+    if(h.a_last_heard > toDateTime64(0, 3, 'UTC'), h.a_last_heard,
+       least(ifNull(f.last_seen, toDateTime64(0, 3, 'UTC')), now64(3, 'UTC'))) AS last_heard
 FROM all_exporters AS a
 LEFT JOIN flow_agg  AS f ON a.exporter = f.exporter
 LEFT JOIN iface_agg AS i ON a.exporter = i.exporter
 LEFT JOIN inv             ON a.exporter = inv.exporter
+LEFT JOIN heard     AS h ON a.exporter = h.exporter
 ORDER BY bytes DESC, sys_name, a.exporter`
 	args := append([]any{}, obsArgs...)
 	args = append(args, tsArgs...)
@@ -681,8 +727,9 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 	out := make([]Device, 0, 16)
 	for rows.Next() {
 		var (
-			d        Device
-			exporter netip.Addr
+			d         Device
+			exporter  netip.Addr
+			lastHeard time.Time
 		)
 		if err := rows.Scan(
 			&exporter,
@@ -691,8 +738,13 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 			&d.FirstSeen, &d.LastSeen,
 			&d.IfaceCount,
 			&d.LastWalked,
+			&lastHeard,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan device: %w", err)
+		}
+		// The epoch: no exporter_last_seen row and no flows in the range.
+		if lastHeard.Unix() > 0 {
+			d.LastHeard = &lastHeard
 		}
 		d.Exporter = exporter.Unmap().String()
 		out = append(out, d)
@@ -702,10 +754,10 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 
 // QueryDevice returns the same shape as one row of QueryDevices,
 // scoped to the supplied exporter address. Returns ErrNotFound only
-// when both the flows table AND device_inventory have no record of
-// the exporter within retention. SNMP-only devices return a row with
-// zeroed flow stats and a populated last_walked — the api maps this
-// to 200 so the UI can render the device detail without a hard 404.
+// when the flows table, device_inventory AND exporter_last_seen have
+// no record of the exporter within retention. A device without flows
+// in the range returns a row with zeroed flow stats — the api maps
+// this to 200 so the UI can render the device detail without a hard 404.
 func QueryDevice(ctx context.Context, conn driver.Conn, exporter netip.Addr, tr TimeRange) (*Device, error) {
 	// A forgotten device is not listed, so its detail is not found
 	// either, even while its old flows are still inside the window.
@@ -723,7 +775,8 @@ SELECT
     sum(bytes)   AS bytes,
     sum(packets) AS packets,
     min(observed) AS first_seen,
-    max(observed) AS last_seen
+    max(observed) AS last_seen,
+    least(max(observed), now64(3, 'UTC')) AS a_flow_heard
 FROM flows
 WHERE ` + obsPred + ` AND exporter = ?
 GROUP BY exporter`
@@ -734,8 +787,9 @@ GROUP BY exporter`
 	var (
 		d           Device
 		hasFlowRow  bool
+		flowHeard   time.Time
 	)
-	if err := row.Scan(&d.Flows, &d.Bytes, &d.Packets, &d.FirstSeen, &d.LastSeen); err != nil {
+	if err := row.Scan(&d.Flows, &d.Bytes, &d.Packets, &d.FirstSeen, &d.LastSeen, &flowHeard); err != nil {
 		if !isNoRows(err) {
 			return nil, fmt.Errorf("store: query device: %w", err)
 		}
@@ -764,8 +818,20 @@ GROUP BY exporter`
 		d.SysLocation = ""
 	}
 
-	// Neither flows nor inventory knew about this exporter — 404.
-	if !hasFlowRow && !hasInvRow {
+	heard, hasHeardRow, err := ExporterLastHeard(ctx, conn, exporter)
+	if err != nil {
+		return nil, err
+	}
+	if hasHeardRow {
+		d.LastHeard = &heard
+	} else if hasFlowRow {
+		// The same fallback as QueryDevices: the newest flow in the range.
+		d.LastHeard = &flowHeard
+	}
+
+	// Flows, inventory and exporter_last_seen all have no record of
+	// this exporter — 404.
+	if !hasFlowRow && !hasInvRow && !hasHeardRow {
 		return nil, ErrNotFound
 	}
 

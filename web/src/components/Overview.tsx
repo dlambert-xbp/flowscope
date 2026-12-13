@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { api, fmt, isEpoch } from '../api'
 import type {
   Alert,
@@ -12,13 +12,27 @@ import type {
   Summary,
 } from '../api'
 import {
-  freshnessRefMs,
   rangeLabel,
   rangeSeconds,
   toApi,
   useLiveInterval,
   type TimeRange,
 } from '../timeRange'
+import {
+  countDeviceStates,
+  deviceState,
+  DEVICE_STATE_LABEL,
+  type DeviceState,
+  type DeviceStateCounts,
+} from '../lib/deviceState'
+import {
+  ingestRecent,
+  ingestTotals,
+  pushSample,
+  recentParseErrorPct,
+  type IngestRecent,
+  type IngestSample,
+} from '../lib/ingestRecent'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 /* --------------------------- Storage health --------------------------- */
@@ -86,25 +100,29 @@ function ingestNotConfigured(error: Error | null | undefined): boolean {
   return error?.message.includes('503') ?? false
 }
 
-// parseErrorRate is parse errors as a % of all parse attempts since
-// the ingest process started (same figure the Ingest panel shows).
-// Guarded on attempts, not on successes: a listener that has only ever
-// received garbage is 100% errors, not 0%.
-function parseErrorRate(health: IngestHealth): number {
-  const errors = health.parse_errors_total.reduce((a, p) => a + p.value, 0)
-  const records = health.parse_records_total.reduce((a, p) => a + p.value, 0)
-  const attempts = errors + records
-  return attempts > 0 ? (errors / attempts) * 100 : 0
+// useIngestRecent holds the last minute of /api/health/ingest polls and
+// returns the change in the counters over them: what ingest is doing
+// now, where the counters themselves are totals since it started. Null
+// until two polls of one ingest process are in. `at` identifies the
+// poll (the query's dataUpdatedAt).
+function useIngestRecent(health: IngestHealth | undefined, at: number): IngestRecent | null {
+  const [samples, setSamples] = useState<IngestSample[]>([])
+  const last = samples[samples.length - 1]
+  if (health && at > 0 && last?.at !== at) {
+    setSamples(pushSample(samples, { at, health }))
+  }
+  return ingestRecent(samples)
 }
 
 // pipelineHealth is the standfirst's closing verdict. It only claims
 // "nominal" when ClickHouse insert lag is low AND ingest reports every
-// listener up and a low parse-error rate; unknown or failed inputs are
-// said out loud.
+// listener up and a low parse-error rate over the last minute; unknown
+// or failed inputs are said out loud.
 function pipelineHealth(
   storage: StorageStatus,
   ingest: IngestHealth | undefined,
   ingestError: Error | null,
+  recent: IngestRecent | null,
 ): { text: string; tone: Tone } {
   switch (storage.kind) {
     case 'error':
@@ -134,7 +152,8 @@ function pipelineHealth(
   if (down.length > 0) {
     return { text: `Storage nominal; ingest listener down (${down.join(', ')}).`, tone: 'crit' }
   }
-  const rate = parseErrorRate(ingest)
+  if (!recent) return { text: 'Storage nominal; checking ingest…', tone: 'dim' }
+  const rate = recentParseErrorPct(recent)
   if (rate >= 5) return { text: 'Storage nominal; parse errors elevated.', tone: 'crit' }
   if (rate >= 0.5) return { text: 'Storage nominal; some parse errors.', tone: 'warn' }
   return { text: 'Pipeline nominal.', tone: 'ok' }
@@ -144,10 +163,10 @@ function pipelineHealth(
 //
 // Five rails, in priority order for an operator's eye:
 //   1. Ingest pipeline (flow rate, volume, lag).
-//   2. Exporter freshness (online / silent / offline counts).
+//   2. Exporter state (reporting / down / SNMP only counts).
 //   3. Streams (per-source breakdown — NetFlow / sFlow / gNMI).
 //   4. Alerts (open by severity + most recent).
-//   5. Storage / retention span (oldest / newest / window size).
+//   5. Storage / retention (insert lag, flow history kept).
 //
 // No flow rows here — that's deliberate. Live tail and per-flow
 // inspection live on the Flows tab. This view answers "is my
@@ -185,9 +204,10 @@ export function Overview({
     // Alerts aren't time-windowed; keep polling under a pinned range.
     refetchInterval: 5000,
   })
+  // Opened and acknowledged: an acknowledged alert is still firing.
   const openAlerts = useQuery({
-    queryKey: ['alerts', 'list', 'open'],
-    queryFn: () => api.alerts('open'),
+    queryKey: ['alerts', 'list', 'unresolved'],
+    queryFn: () => api.alerts(),
     refetchInterval: 5000,
   })
   const storage = useStorageHealth()
@@ -200,23 +220,29 @@ export function Overview({
   // The ingest health endpoint returns 503 when the api service
   // isn't configured with FLOWSCOPE_INGEST_HEALTH_URL. Catch the
   // error so the panel can render a "not configured" empty state
-  // instead of erroring at the page level.
+  // instead of erroring at the page level. It describes ingest now,
+  // not the selected range, and the panel shows the change between
+  // polls, so it keeps polling under a pinned range.
   const ingestHealth = useQuery({
     queryKey: ['health-ingest'],
     queryFn: () =>
       api.healthIngest().catch((e: Error) => Promise.reject(e)),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: 5000,
     retry: false,
   })
+  const recent = useIngestRecent(ingestHealth.data, ingestHealth.dataUpdatedAt)
 
   const deviceList = devices.data?.devices ?? []
-  // Freshness is measured against the range end when the range is
-  // pinned, so a past window doesn't read as all-offline.
-  const refMs = freshnessRefMs(range)
-  const exporterStatus = classifyExporters(deviceList, refMs)
+  // Device state is aged against the server's clock, from the same
+  // response as the last_heard times.
+  const serverTime = devices.data?.server_time
+  const nowMs = serverTime ? new Date(serverTime).getTime() : Date.now()
+  const exporterStatus = countDeviceStates(deviceList, nowMs)
   const enriched = deviceList.filter((d) => d.sys_name).length
   const storageStatus = classifyStorage(storage.data, storage.error)
-  const health = pipelineHealth(storageStatus, ingestHealth.data, ingestHealth.error)
+  // On a failed refetch the last good figures would read as current.
+  const storageData = storageStatus.kind === 'error' ? undefined : storage.data
+  const health = pipelineHealth(storageStatus, ingestHealth.data, ingestHealth.error, recent)
   // A failed summary refetch keeps the last good data in the cache;
   // don't present it as current next to the error.
   const summaryData = summary.error ? undefined : summary.data
@@ -246,6 +272,7 @@ export function Overview({
         alertSummary={alertSummary.data}
         alertsError={alertSummary.error}
         storage={storageStatus}
+        storageData={storageData}
       />
       <div className="border-b border-line">
         <StreamsPanel
@@ -264,12 +291,13 @@ export function Overview({
           accuracyError={exporterHealth.error}
           status={exporterStatus}
           range={range}
-          refMs={refMs}
+          nowMs={nowMs}
         />
       </div>
       <div className="border-b border-line">
         <IngestPanel
           health={ingestHealth.data}
+          recent={recent}
           loading={ingestHealth.isLoading}
           error={ingestHealth.error}
         />
@@ -282,12 +310,7 @@ export function Overview({
           error={openAlerts.error}
           summaryError={alertSummary.error}
         />
-        <StoragePanel
-          summary={summaryData}
-          range={range}
-          storage={storage.data}
-          status={storageStatus}
-        />
+        <StoragePanel storage={storageData} status={storageStatus} />
       </div>
     </div>
   )
@@ -333,19 +356,19 @@ function Banner({
       </div>
       <div className="flex">
         <BannerCol label="window" value={winLabel} mono />
-        <BannerCol
-          label="newest"
-          value={summary ? fmt.time(summary.newest).slice(11, 19) + 'Z' : '—'}
-          mono
-        />
-        <BannerCol
-          label="oldest"
-          value={summary ? fmt.time(summary.oldest).slice(11, 19) + 'Z' : '—'}
-          mono
-        />
+        <BannerCol label="newest" value={bannerTime(summary, summary?.newest)} mono />
+        <BannerCol label="oldest" value={bannerTime(summary, summary?.oldest)} mono />
       </div>
     </div>
   )
+}
+
+// bannerTime is the time of day of the newest / oldest flow in the
+// range; a dash when the range holds no flows (the api then answers
+// with the 1970 epoch).
+function bannerTime(summary: Summary | undefined, iso: string | undefined): string {
+  if (!summary || summary.flows === 0 || !iso || isEpoch(iso)) return '—'
+  return fmt.time(iso).slice(11, 19) + 'Z'
 }
 
 function Standfirst({
@@ -436,23 +459,13 @@ function BannerCol({
 /* ------------------------------ KPI grid ------------------------------ */
 
 type Tile = {
+  id: string
   label: string
   value: string
   unit?: string
   state?: 'crit' | 'warn' | 'ok' | 'accent'
   micro?: string[]
   status?: { text: string; tone: 'crit' | 'warn' | 'ok' | 'dim' }
-}
-
-// ExporterStatus buckets exporters by their flow freshness. A
-// "discovered" exporter is one that SNMP has walked but that hasn't
-// produced flow records inside the active time window — distinct from
-// "offline" (sent flows before but not lately).
-type ExporterStatus = {
-  online: number
-  silent: number
-  offline: number
-  discovered: number
 }
 
 // FETCH_ERROR is what a tile shows when the query behind it failed —
@@ -493,6 +506,7 @@ function KpiGrid({
   alertSummary,
   alertsError,
   storage,
+  storageData,
 }: {
   summary?: Summary
   summaryError: Error | null
@@ -500,7 +514,7 @@ function KpiGrid({
   streams: StreamRow[]
   streamsLoading: boolean
   streamsError: Error | null
-  exporters: ExporterStatus
+  exporters: DeviceStateCounts
   enriched: number
   totalDevices: number
   devicesLoading: boolean
@@ -508,46 +522,54 @@ function KpiGrid({
   alertSummary?: AlertSummary
   alertsError: Error | null
   storage: StorageStatus
+  storageData?: StorageHealth
 }) {
   // A failed summary fetch blanks the summary-derived tiles instead of
   // presenting the last good numbers as current.
   const sum = summaryError ? undefined : summary
-  const empty = !sum || sum.flows === 0
   const seconds = Math.max(1, rangeSeconds(range))
-  const flowRate = sum ? sum.flows / seconds : 0
-  const ingestState =
-    empty
-      ? undefined
-      : flowRate > 1
-        ? 'accent'
-        : 'warn'
-  // A pinned (absolute) range is a frozen snapshot — the value is the
-  // window average, not a live reading — so it never says "live".
-  const ingestStatus: Tile['status'] = summaryError
-    ? FETCH_ERROR
-    : !sum
-      ? undefined
-      : range.kind === 'absolute'
+  const rangeRate = sum ? sum.flows / seconds : 0
+  // Under a trailing range the tile is the rate over the last 60
+  // seconds, from storage health. A pinned (absolute) range is a
+  // frozen snapshot, so there it is the range's average and never
+  // says "live".
+  const pinned = range.kind === 'absolute'
+  const liveRate = storageData?.rows_per_sec_recent
+  const flowRate = pinned ? (sum ? rangeRate : undefined) : liveRate
+  const ingestState: Tile['state'] =
+    flowRate === undefined || flowRate === 0 ? undefined : flowRate > 1 ? 'accent' : 'warn'
+  const ingestStatus: Tile['status'] = pinned
+    ? summaryError
+      ? FETCH_ERROR
+      : sum
         ? { text: 'fixed range', tone: 'dim' }
-        : empty
-          ? { text: 'idle', tone: 'dim' }
-          : { text: 'live', tone: 'ok' }
+        : undefined
+    : storage.kind === 'error'
+      ? FETCH_ERROR
+      : liveRate === undefined
+        ? undefined
+        : liveRate > 0
+          ? { text: 'live', tone: 'ok' }
+          : { text: 'idle', tone: 'dim' }
   // Device-derived tiles (exporters, snmp enrichment) have nothing
   // trustworthy to show until /api/devices has answered.
   const devicesUnknown = !!devicesError || devicesLoading
   const streamsUnknown = !!streamsError || streamsLoading
   const exporterTone: Tile['status'] =
-    exporters.offline > 0
-      ? { text: `${exporters.offline} offline`, tone: 'crit' }
-      : exporters.silent > 0
-        ? { text: `${exporters.silent} silent`, tone: 'warn' }
-        : exporters.online > 0
-          ? { text: 'all reporting', tone: 'ok' }
-          : exporters.discovered > 0
-            ? { text: `${exporters.discovered} no flows`, tone: 'dim' }
-            : { text: 'none seen', tone: 'dim' }
-  const exporterState: Tile['state'] =
-    exporters.offline > 0 ? 'crit' : exporters.silent > 0 ? 'warn' : undefined
+    exporters.down > 0
+      ? { text: `${exporters.down} ${DEVICE_STATE_LABEL.down}`, tone: 'crit' }
+      : exporters.reporting > 0
+        ? {
+            text:
+              exporters.snmp_only === 0
+                ? `all ${DEVICE_STATE_LABEL.reporting}`
+                : `${exporters.reporting} ${DEVICE_STATE_LABEL.reporting}`,
+            tone: 'ok',
+          }
+        : exporters.snmp_only > 0
+          ? { text: `${exporters.snmp_only} ${DEVICE_STATE_LABEL.snmp_only}`, tone: 'dim' }
+          : { text: 'none known', tone: 'dim' }
+  const exporterState: Tile['state'] = exporters.down > 0 ? 'crit' : undefined
   const enrichedPct =
     totalDevices > 0 ? Math.round((enriched / totalDevices) * 100) : 0
   const snmpStatus: Tile['status'] =
@@ -561,7 +583,9 @@ function KpiGrid({
   const openCrit = alertSummary?.open_critical ?? 0
   const openWarn = alertSummary?.open_warning ?? 0
   const openInfo = alertSummary?.open_info ?? 0
-  const alertOpen = openCrit + openWarn + openInfo
+  const acked = alertSummary?.acknowledged ?? 0
+  // An acknowledged alert is still firing: it counts as unresolved.
+  const unresolved = openCrit + openWarn + openInfo + acked
   // Until /api/alerts/summary answers, "0 · all clear" would be a lie.
   const alertsKnown = !alertsError && !!alertSummary
   const alertState: Tile['state'] = !alertsKnown
@@ -570,54 +594,60 @@ function KpiGrid({
       ? 'crit'
       : openWarn > 0
         ? 'warn'
-        : 'ok'
+        : unresolved === 0
+          ? 'ok'
+          : undefined
   const alertStatus: Tile['status'] = alertsError
     ? FETCH_ERROR
     : !alertSummary
       ? undefined
-      : alertOpen === 0
+      : unresolved === 0
         ? { text: 'all clear', tone: 'ok' }
         : openCrit > 0
           ? { text: `${openCrit} critical`, tone: 'crit' }
           : openWarn > 0
             ? { text: `${openWarn} warning`, tone: 'warn' }
-            : { text: `${openInfo} info`, tone: 'dim' }
+            : openInfo > 0
+              ? { text: `${openInfo} info`, tone: 'dim' }
+              : { text: 'all acknowledged', tone: 'dim' }
   const retention = storageTile(storage)
+  const history = flowHistory(storageData)
 
   const tiles: Tile[] = [
     {
+      id: 'ingest',
       label: 'ingest rate',
-      value: sum ? fmt.num(Math.round(flowRate)) : '—',
-      unit: 'flows / sec',
+      value: flowRate === undefined ? '—' : fmt.num(Math.round(flowRate)),
+      unit: pinned ? 'flows / sec · range avg' : 'flows / sec · last 60s',
       state: ingestState,
       status: ingestStatus,
       micro: sum
         ? [
+            ...(pinned ? [] : [`avg ${fmt.num(Math.round(rangeRate))}/s over ${rangeLabel(range)}`]),
             `${fmt.bytes(sum.bytes)} bytes`,
             `${fmt.num(sum.packets)} packets`,
           ]
         : [],
     },
     {
+      id: 'exporters',
       label: 'exporters',
-      value: devicesUnknown
-        ? '—'
-        : fmt.num(
-            exporters.online + exporters.silent + exporters.offline + exporters.discovered,
-          ),
+      value: devicesUnknown ? '—' : fmt.num(totalDevices),
       unit: 'known',
       state: devicesUnknown ? undefined : exporterState,
       status: devicesError ? FETCH_ERROR : devicesLoading ? undefined : exporterTone,
       micro: devicesUnknown
         ? []
         : [
-            `${exporters.online} online`,
-            ...(exporters.silent ? [`${exporters.silent} silent`] : []),
-            ...(exporters.offline ? [`${exporters.offline} offline`] : []),
-            ...(exporters.discovered ? [`${exporters.discovered} no flows`] : []),
+            `${exporters.reporting} ${DEVICE_STATE_LABEL.reporting}`,
+            ...(exporters.down ? [`${exporters.down} ${DEVICE_STATE_LABEL.down}`] : []),
+            ...(exporters.snmp_only
+              ? [`${exporters.snmp_only} ${DEVICE_STATE_LABEL.snmp_only}`]
+              : []),
           ],
     },
     {
+      id: 'sources',
       label: 'sources',
       value: streamsUnknown ? '—' : fmt.num(streams.length),
       unit: 'active',
@@ -632,6 +662,7 @@ function KpiGrid({
       micro: streamsUnknown ? [] : streams.slice(0, 3).map((s) => s.source),
     },
     {
+      id: 'snmp',
       label: 'snmp enrichment',
       value: !devicesUnknown && totalDevices > 0 ? `${enrichedPct}%` : '—',
       unit: 'walked',
@@ -642,8 +673,9 @@ function KpiGrid({
         !devicesUnknown && totalDevices > 0 ? [`${enriched}/${totalDevices} devices`] : [],
     },
     {
+      id: 'alerts',
       label: 'open alerts',
-      value: alertsKnown ? fmt.num(alertOpen) : '—',
+      value: alertsKnown ? fmt.num(unresolved) : '—',
       unit: 'unresolved',
       state: alertState,
       status: alertStatus,
@@ -659,17 +691,20 @@ function KpiGrid({
               ? [`${alertSummary.open_info} info`]
               : []),
             ...(alertSummary.acknowledged
-              ? [`${alertSummary.acknowledged} ack'd`]
+              ? [`${alertSummary.acknowledged} acknowledged`]
               : []),
           ]
         : [],
     },
     {
+      // How much flow history is kept, not the selected range.
+      id: 'retention',
       label: 'retention',
-      value: sum ? rangeSpan(sum) : '—',
-      unit: 'flow span in window',
+      value: history ? `about ${fmtSpan(history.seconds)}` : '—',
+      unit: 'of flow history kept',
       state: retention.state,
       status: retention.status,
+      micro: history?.ttlDays ? [`TTL ${history.ttlDays}d`] : [],
     },
   ]
   return (
@@ -702,6 +737,7 @@ function Kpi({ tile }: { tile: Tile }) {
             : 'text-text'
   return (
     <div
+      data-testid={`overview-kpi-${tile.id}`}
       className={`relative px-4 py-3.5 border-r border-line last:border-r-0 flex flex-col gap-1.5 min-h-[110px] ${wash}`}
     >
       <div className="flex items-center gap-2">
@@ -847,28 +883,53 @@ type ExporterPanelRow = {
   datagrams: number
   seq_gaps: number
   loss_pct: number
-  last_seen: string
+  last_heard?: string
 }
 
 // EXPORTER_COLS sorts the Exporters panel by what each column shows. A
-// row without a source shows "—" for its datagram stats, and a
-// discovered exporter shows "no flows" for last seen: no value, so
-// those sort last either way.
+// row without a source shows "—" for its datagram stats, and a device
+// never heard from has no last-heard time: no value, so those sort
+// last either way.
 const EXPORTER_COLS: SortColumns<ExporterPanelRow> = {
   exporter: (r) => r.sys_name || r.exporter,
   source: (r) => r.source || null,
   datagrams: (r) => (r.source ? r.datagrams : null),
   seq_gaps: (r) => (r.source ? r.seq_gaps : null),
   loss: (r) => (r.source ? r.loss_pct : null),
-  last_seen: (r) => (isEpoch(r.last_seen) ? null : new Date(r.last_seen).getTime()),
+  last_heard: (r) => (r.last_heard ? new Date(r.last_heard).getTime() : null),
 }
 
-// ExportersPanel unifies last-seen freshness (one row per exporter) with
-// per-(exporter, source) datagram-loss stats from the ingest tracker.
-// Each row in the body keys on (exporter, source). Exporters seen in
-// flows but without any ingest-tracker snapshots yet get a single row
-// with "—" in the source/datagrams/gaps/loss columns so the operator
-// still sees they exist and how long since last seen.
+// STATE_ORDER is the Exporters panel's default order: down first
+// (loudest), then reporting, then SNMP only.
+const STATE_ORDER: Record<DeviceState['kind'], number> = { down: 0, reporting: 1, snmp_only: 2 }
+
+const STATE_TONE: Record<DeviceState['kind'], { dot: string; text: string }> = {
+  reporting: { dot: 'bg-ok', text: 'text-faint' },
+  down: { dot: 'bg-crit', text: 'text-crit' },
+  snmp_only: { dot: 'bg-faint', text: 'text-faint' },
+}
+
+// exporterStateText names a row's state and when the device was last
+// heard from. A pinned range does not refetch, so "Ns ago" would go
+// stale there: it shows the time itself.
+function exporterStateText(
+  state: DeviceState,
+  lastHeard: string | undefined,
+  pinned: boolean,
+): string {
+  const label = DEVICE_STATE_LABEL[state.kind]
+  if (state.kind === 'snmp_only' || !lastHeard) return label
+  if (!pinned) return `${label} · ${formatSince(state.since)}`
+  const at = fmt.time(lastHeard)
+  return `${label} · ${state.kind === 'down' ? at.slice(5, 16) : at.slice(11, 19)}Z`
+}
+
+// ExportersPanel unifies device state (one per exporter, from
+// lib/deviceState) with per-(exporter, source) datagram-loss stats
+// from the ingest tracker. Each row in the body keys on (exporter,
+// source). A device without ingest-tracker snapshots in the range gets
+// a single row with "—" in the source/datagrams/gaps/loss columns, so
+// the operator still sees it and its state.
 function ExportersPanel({
   devices,
   accuracy: accuracyRows,
@@ -877,45 +938,46 @@ function ExportersPanel({
   accuracyError,
   status,
   range,
-  refMs,
+  nowMs,
 }: {
   devices: Device[]
   accuracy: ExporterHealthRow[]
   loading: boolean
   devicesError: Error | null
   accuracyError: Error | null
-  status: ExporterStatus
+  status: DeviceStateCounts
   range: TimeRange
-  refMs: number
+  nowMs: number
 }) {
   const winLabel = rangeLabel(range)
   // A failed /api/health/exporters fetch must not leave the last good
   // loss figures on screen as if current: drop them and say so.
   const accuracy = accuracyError ? [] : accuracyRows
   const worstLoss = accuracy.reduce((m, r) => (r.loss_pct > m ? r.loss_pct : m), 0)
+  // "no loss" only when no row shows a sequence gap: a loss % averaged
+  // over the range rounds short bursts away.
+  const gapExporters = new Set(accuracy.filter((r) => r.seq_gaps > 0).map((r) => r.exporter)).size
   const lossTone = accuracyError
     ? 'text-crit'
-    : worstLoss >= 5
-      ? 'text-crit'
-      : worstLoss >= 0.5
-        ? 'text-warn'
-        : 'text-ok'
+    : accuracy.length === 0
+      ? 'text-faint'
+      : gapExporters === 0
+        ? 'text-ok'
+        : worstLoss >= 5
+          ? 'text-crit'
+          : 'text-warn'
   const lossLabel = accuracyError
     ? 'loss unavailable'
     : accuracy.length === 0
       ? 'no datagrams'
-      : worstLoss >= 5
-        ? 'lossy ingest'
-        : worstLoss >= 0.5
-          ? 'minor loss'
-          : 'no loss'
-  // Pinned range: "Ns ago" measured from the range end would read as
-  // measured from now, so show the wall-clock time instead.
+      : gapExporters === 0
+        ? 'no loss'
+        : `gaps on ${gapExporters} exporter${gapExporters === 1 ? '' : 's'}`
   const pinned = range.kind === 'absolute'
   // Build merged rows. Use accuracy as the primary source so multi-source
   // exporters get one row per source. For exporters present in the device
   // list but missing from accuracy, emit a single "—" row so they still
-  // surface their last-seen tone.
+  // surface their state.
   const byExporter = new Map<string, Device>()
   for (const d of devices) byExporter.set(d.exporter, d)
   const covered = new Set<string>()
@@ -930,7 +992,9 @@ function ExportersPanel({
       datagrams: a.datagrams,
       seq_gaps: a.seq_gaps,
       loss_pct: a.loss_pct,
-      last_seen: d?.last_seen ?? a.last_seen,
+      // A loss row for an address that is not a listed device still
+      // proves datagrams arrived: its own newest time stands in.
+      last_heard: d ? d.last_heard : a.last_seen,
     })
   }
   for (const d of devices) {
@@ -942,17 +1006,15 @@ function ExportersPanel({
       datagrams: 0,
       seq_gaps: 0,
       loss_pct: 0,
-      last_seen: d.last_seen,
+      last_heard: d.last_heard,
     })
   }
-  // Sort: offline first, then silent, then online, then discovered
-  // (walked but no flows in window — they go to the bottom because they
-  // aren't actively reporting). Within each tier sort by worst loss
-  // desc so the noisy ingest gets attention. That is the order until
-  // the operator sorts by a column.
+  // Sort by state (STATE_ORDER), and within each by worst loss desc so
+  // the noisy ingest gets attention. That is the order until the
+  // operator sorts by a column.
   rows.sort((a, b) => {
-    const aTier = tierFor(a.last_seen, refMs)
-    const bTier = tierFor(b.last_seen, refMs)
+    const aTier = STATE_ORDER[deviceState(a.last_heard, nowMs).kind]
+    const bTier = STATE_ORDER[deviceState(b.last_heard, nowMs).kind]
     if (aTier !== bTier) return aTier - bTier
     return b.loss_pct - a.loss_pct
   })
@@ -960,19 +1022,31 @@ function ExportersPanel({
   return (
     <PanelShell
       title="Exporters"
-      sub={`freshness · per-source loss · ${winLabel}`}
+      sub={`state ${pinned ? 'when loaded' : 'now'} · per-source loss over ${winLabel}`}
       right={
         devicesError ? (
           <FetchErrorLabel />
         ) : (
-          <span className="font-mono text-[10px] tracking-[0.06em] flex gap-3">
-            <span className="text-ok">{status.online} online</span>
-            {status.silent > 0 && <span className="text-warn">{status.silent} silent</span>}
-            {status.offline > 0 && <span className="text-crit">{status.offline} offline</span>}
-            {status.discovered > 0 && (
-              <span className="text-faint">{status.discovered} no flows</span>
+          <span
+            data-testid="overview-exporters-status"
+            className="font-mono text-[10px] tracking-[0.06em] flex gap-3"
+          >
+            <span className="text-ok">
+              {status.reporting} {DEVICE_STATE_LABEL.reporting}
+            </span>
+            {status.down > 0 && (
+              <span className="text-crit">
+                {status.down} {DEVICE_STATE_LABEL.down}
+              </span>
             )}
-            <span className={lossTone}>{lossLabel}</span>
+            {status.snmp_only > 0 && (
+              <span className="text-faint">
+                {status.snmp_only} {DEVICE_STATE_LABEL.snmp_only}
+              </span>
+            )}
+            <span data-testid="overview-loss-label" className={lossTone}>
+              {lossLabel}
+            </span>
           </span>
         )
       }
@@ -985,7 +1059,7 @@ function ExportersPanel({
         <>
           {accuracyError && <PanelError what="datagram loss" error={accuracyError} />}
           {rows.length === 0 ? (
-            <Empty>no exporters seen in window</Empty>
+            <Empty>no devices known</Empty>
           ) : (
             <DataTable id="overview-exporters" className="w-full">
               <colgroup>
@@ -994,7 +1068,7 @@ function ExportersPanel({
                 <col style={{ width: '120px' }} />
                 <col style={{ width: '100px' }} />
                 <col style={{ width: '90px' }} />
-                <col style={{ width: '110px' }} />
+                <col style={{ width: '180px' }} />
               </colgroup>
               <thead>
                 <tr>
@@ -1003,14 +1077,13 @@ function ExportersPanel({
                   <Th {...thProps('datagrams')} align="r">datagrams</Th>
                   <Th {...thProps('seq_gaps')} align="r">seq gaps</Th>
                   <Th {...thProps('loss')} align="r">loss</Th>
-                  <Th {...thProps('last_seen')} align="r">last seen</Th>
+                  <Th {...thProps('last_heard')} align="r">state · last heard</Th>
                 </tr>
               </thead>
               <tbody>
                 {sortedRows.map((r) => {
-                  const discovered = isEpoch(r.last_seen)
-                  const since = secondsSince(r.last_seen, refMs)
-                  const fresh = freshnessTone(since, discovered)
+                  const state = deviceState(r.last_heard, nowMs)
+                  const fresh = STATE_TONE[state.kind]
                   const tone =
                     r.loss_pct >= 5
                       ? 'text-crit'
@@ -1023,7 +1096,11 @@ function ExportersPanel({
                   // per pair, and an exporter only gets a source-less
                   // row when it has none.
                   return (
-                    <tr key={`${r.exporter}|${r.source ?? ''}`} className="hover:bg-surface">
+                    <tr
+                      key={`${r.exporter}|${r.source ?? ''}`}
+                      data-testid={`overview-exporter-${r.exporter}${r.source ? `-${r.source}` : ''}`}
+                      className="hover:bg-surface"
+                    >
                       <td>
                         <div className="flex items-center gap-2 min-w-0">
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fresh.dot}`} />
@@ -1049,13 +1126,9 @@ function ExportersPanel({
                       </td>
                       <td
                         className={`r n tabular ${fresh.text}`}
-                        title={discovered ? undefined : fmt.time(r.last_seen)}
+                        title={r.last_heard ? fmt.time(r.last_heard) : undefined}
                       >
-                        {discovered
-                          ? 'no flows'
-                          : pinned
-                            ? fmt.time(r.last_seen).slice(11, 19) + 'Z'
-                            : formatSince(since)}
+                        {exporterStateText(state, r.last_heard, pinned)}
                       </td>
                     </tr>
                   )
@@ -1084,23 +1157,32 @@ function AlertsPanel({
   error: Error | null
   summaryError: Error | null
 }) {
-  const top = alerts.slice(0, 5)
-  const open =
+  // Unacknowledged alerts first, so acknowledged ones never push one
+  // off the list. The sort is stable: newest first within each group.
+  const top = [...alerts]
+    .sort((a, b) => Number(a.state === 'acknowledged') - Number(b.state === 'acknowledged'))
+    .slice(0, 5)
+  const more = alerts.length - top.length
+  const acked = summary?.acknowledged ?? 0
+  // An acknowledged alert is still firing: it counts as unresolved.
+  const unresolved =
     (summary?.open_critical ?? 0) +
     (summary?.open_warning ?? 0) +
-    (summary?.open_info ?? 0)
+    (summary?.open_info ?? 0) +
+    acked
   // "all clear" only once /api/alerts/summary has actually answered.
   const sub = summaryError
     ? 'counts unavailable'
     : !summary
       ? '…'
-      : open === 0
+      : unresolved === 0
         ? 'all clear'
-        : `${open} unresolved`
+        : `${unresolved} unresolved`
   return (
     <PanelShell
       title="Open alerts"
       sub={sub}
+      testId="overview-alerts-panel"
       right={
         summaryError ? (
           <FetchErrorLabel />
@@ -1116,9 +1198,8 @@ function AlertsPanel({
               {summary.open_info > 0 && (
                 <span className="text-dim">{summary.open_info} info</span>
               )}
-              {!summary.open_critical && !summary.open_warning && !summary.open_info && (
-                <span className="text-ok">no open alerts</span>
-              )}
+              {acked > 0 && <span className="text-dim">{acked} acknowledged</span>}
+              {unresolved === 0 && <span className="text-ok">no open alerts</span>}
             </span>
           )
         )
@@ -1130,32 +1211,72 @@ function AlertsPanel({
       ) : error ? (
         <PanelError what="open alerts" error={error} />
       ) : top.length === 0 ? (
-        <Empty>no open alerts</Empty>
+        <Empty>no open or acknowledged alerts</Empty>
       ) : (
         <ul>
-          {top.map((a) => (
+          {top.map((a) => {
+            const age = alertAge(a)
+            return (
+              <li
+                key={a.id}
+                data-testid="overview-alert-row"
+                className="px-4 py-2 border-b border-line-soft last:border-b-0 hover:bg-surface"
+              >
+                <div className="flex items-baseline gap-2.5">
+                  <SeverityBadge sev={a.severity} />
+                  <span className="font-mono text-[12.5px] text-text truncate flex-1">
+                    {a.title}
+                  </span>
+                  {a.state === 'acknowledged' && (
+                    <span
+                      data-testid="overview-alert-acknowledged"
+                      className="font-mono text-[10px] uppercase tracking-[0.08em] text-dim shrink-0"
+                    >
+                      acknowledged
+                    </span>
+                  )}
+                  <span
+                    data-testid="overview-alert-age"
+                    title={age.title}
+                    className="font-mono text-[10.5px] text-faint shrink-0 tabular"
+                  >
+                    {age.text}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-dim truncate ml-[58px]">
+                  {a.scope_display || a.scope}
+                </div>
+              </li>
+            )
+          })}
+          {more > 0 && (
             <li
-              key={a.id}
-              className="px-4 py-2 border-b border-line-soft last:border-b-0 hover:bg-surface"
+              data-testid="overview-alerts-more"
+              className="px-4 py-2 font-mono text-[11px] text-dim"
             >
-              <div className="flex items-baseline gap-2.5">
-                <SeverityBadge sev={a.severity} />
-                <span className="font-mono text-[12.5px] text-text truncate flex-1">
-                  {a.title}
-                </span>
-                <span className="font-mono text-[10.5px] text-faint shrink-0 tabular">
-                  {formatSince(secondsSince(a.opened_at, Date.now()))}
-                </span>
-              </div>
-              <div className="font-mono text-[11px] text-dim truncate ml-[58px]">
-                {a.scope_display || a.scope}
-              </div>
+              +{more} more on the Alerts tab
             </li>
-          ))}
+          )}
         </ul>
       )}
     </PanelShell>
   )
+}
+
+// alertAge is how long an alert has been open: since it first opened
+// when the api says (first_opened_at), else since its newest open,
+// labelled as a re-open because an earlier one cannot be ruled out.
+function alertAge(a: Alert): { text: string; title: string } {
+  const first = a.first_opened_at && !isEpoch(a.first_opened_at) ? a.first_opened_at : undefined
+  const since = formatSince(secondsSince(first ?? a.opened_at, Date.now()))
+  if (!first) return { text: `re-opened ${since}`, title: `last opened ${fmt.time(a.opened_at)}` }
+  const reopened = new Date(a.opened_at).getTime() > new Date(first).getTime()
+  return {
+    text: `opened ${since}`,
+    title: reopened
+      ? `first opened ${fmt.time(first)} · last re-opened ${fmt.time(a.opened_at)}`
+      : `opened ${fmt.time(first)}`,
+  }
 }
 
 function SeverityBadge({ sev }: { sev: Alert['severity'] }) {
@@ -1179,53 +1300,79 @@ function SeverityBadge({ sev }: { sev: Alert['severity'] }) {
 /* ----------------------------- Ingest panel ----------------------------- */
 
 // IngestPanel surfaces ingest-side counters fetched from the
-// ingest service via /api/health/ingest. Nine tiles in pipeline
+// ingest service via /api/health/ingest. Eleven tiles in pipeline
 // order (listen → receive → parse → write) + three row stacks
 // (parse records by source, parse errors by reason, write drops by
 // table). The 503 case (api not configured to reach ingest) renders
 // a tight empty state with the env-var hint.
 //
-// listener_up, udp_socket_drops_total and batch_rows_dropped_total
-// are newer than the endpoint: an older ingest omits them, and those
-// tiles say "n/a" rather than a zero that would read as "no drops".
+// The counters are totals since the ingest process started, so they
+// cannot say what is happening now. Each drop and error tile leads
+// with the change over the last minute of polls (`recent`, see
+// lib/ingestRecent) and takes its colour from that; the total is the
+// smaller line under it. The badge is the same recent view of parse
+// errors.
+//
+// listener_up, udp_socket_drops_total, batch_rows_dropped_total and
+// dropped_unauthorized_total are newer than the endpoint: an older
+// ingest omits them, and those tiles say "n/a" rather than a zero
+// that would read as "no drops".
 function IngestPanel({
   health,
+  recent,
   loading,
   error,
 }: {
   health?: IngestHealth
+  recent: IngestRecent | null
   loading: boolean
   error: Error | null
 }) {
   const notConfigured = ingestNotConfigured(error)
   const listeners = Object.entries(health?.listener_up ?? {})
   const listenersDown = listeners.filter(([, up]) => up === 0).map(([name]) => name)
-  // Empty or missing map = kernel counters unavailable (non-Linux).
-  const kernelDrops = Object.values(health?.udp_socket_drops_total ?? {})
-  const kernelDropsTotal = kernelDrops.reduce((a, v) => a + v, 0)
+  const totals = health ? ingestTotals(health) : undefined
   const writeDrops = health?.batch_rows_dropped_total
-  const writeDropsTotal = (writeDrops ?? []).reduce((a, p) => a + p.value, 0)
-  const totalErrors = health
-    ? health.parse_errors_total.reduce((a, p) => a + p.value, 0)
-    : 0
   const totalRecords = health
     ? health.parse_records_total.reduce((a, p) => a + p.value, 0)
     : 0
-  const errRate = health ? parseErrorRate(health) : 0
+  const errRate = recent ? recentParseErrorPct(recent) : undefined
   const errTone =
-    errRate >= 5 ? 'text-crit' : errRate >= 0.5 ? 'text-warn' : 'text-ok'
-  const tcMissRate =
-    health && health.template_cache.hits + health.template_cache.misses > 0
-      ? (health.template_cache.misses /
-          (health.template_cache.hits + health.template_cache.misses)) *
-        100
-      : 0
+    errRate === undefined
+      ? 'text-faint'
+      : errRate >= 5
+        ? 'text-crit'
+        : errRate >= 0.5
+          ? 'text-warn'
+          : 'text-ok'
+  const errLabel =
+    errRate === undefined
+      ? 'PARSE …'
+      : errRate < 0.5
+        ? 'PARSE OK'
+        : errRate < 5
+          ? 'SOME PARSE ERRORS'
+          : 'PARSE ERRORS'
+  const tcLookups = health ? health.template_cache.hits + health.template_cache.misses : 0
+  const tcRecentLookups = recent ? recent.templateHits + recent.templateMisses : 0
+  const tcRecentRate =
+    recent && tcRecentLookups > 0 ? (recent.templateMisses / tcRecentLookups) * 100 : undefined
   const tcTone =
-    tcMissRate >= 5 ? 'text-crit' : tcMissRate >= 0.5 ? 'text-warn' : 'text-ok'
+    tcRecentRate === undefined
+      ? 'text-faint'
+      : tcRecentRate >= 5
+        ? 'text-crit'
+        : tcRecentRate >= 0.5
+          ? 'text-warn'
+          : 'text-ok'
+  const windowLabel = recent ? `the last ${Math.round(recent.seconds)}s` : 'the last minute'
+  const sub = health
+    ? `+n = change over ${windowLabel} · totals since ingest started ${formatSince(health.uptime_seconds)}`
+    : 'listeners, UDP receive, parse, ClickHouse writes'
   return (
     <PanelShell
       title="Ingest pipeline"
-      sub="listeners, UDP receive, parse, ClickHouse writes · since process start"
+      sub={sub}
       right={
         notConfigured ? (
           <span className="font-mono text-[10px] tracking-[0.06em] text-faint">
@@ -1236,8 +1383,11 @@ function IngestPanel({
             FETCH ERROR
           </span>
         ) : (
-          <span className={`font-mono text-[10px] tracking-[0.06em] ${errTone}`}>
-            {errRate < 0.5 ? 'PARSE OK' : errRate < 5 ? 'PARSE LAGGING' : 'PARSE ERRORS'}
+          <span
+            data-testid="overview-parse-badge"
+            className={`font-mono text-[10px] tracking-[0.06em] ${errTone}`}
+          >
+            {errLabel}
           </span>
         )
       }
@@ -1258,9 +1408,9 @@ function IngestPanel({
         <div className="px-4 py-5 text-[12px] font-mono text-crit leading-[1.5]">
           ingest health: {error.message}
         </div>
-      ) : health ? (
+      ) : health && totals ? (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-9 border-l border-t border-line-soft">
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-11 border-l border-t border-line-soft">
             <Cell
               k="listeners"
               v={
@@ -1293,67 +1443,79 @@ function IngestPanel({
               v={fmt.num(health.udp_received_total['sflow'] ?? 0)}
             />
             <Cell
+              k="not allowed"
+              testId="overview-ingest-unauthorized"
+              {...recentCell(
+                totals.unauthorized,
+                recent,
+                recent?.unauthorized,
+                undefined,
+                'not reported by this ingest version',
+                'datagrams refused by the exporter allowlist',
+              )}
+            />
+            <Cell
               k="kernel drops"
-              v={kernelDrops.length === 0 ? 'n/a' : fmt.num(kernelDropsTotal)}
-              tone={
-                kernelDrops.length === 0
-                  ? 'text-faint'
-                  : kernelDropsTotal > 0
-                    ? 'text-warn'
-                    : undefined
-              }
-              title={
-                kernelDrops.length === 0
-                  ? 'kernel UDP socket drop counters are not available on this platform'
-                  : undefined
-              }
+              testId="overview-ingest-kernel-drops"
+              {...recentCell(
+                totals.kernelDrops,
+                recent,
+                recent?.kernelDrops,
+                'text-warn',
+                'kernel UDP socket drop counters are not available on this platform',
+              )}
             />
             <Cell k="records" v={fmt.num(totalRecords)} />
             <Cell
               k="parse errors"
-              v={fmt.num(totalErrors)}
-              tone={errTone}
+              testId="overview-ingest-parse-errors"
+              {...recentCell(totals.parseErrors, recent, recent?.parseErrors, errTone, '')}
             />
             <Cell
               k="template miss"
               v={
-                health.template_cache.hits + health.template_cache.misses > 0
-                  ? `${tcMissRate.toFixed(2)}%`
-                  : '—'
+                !recent ? '…' : tcRecentRate === undefined ? '—' : `${tcRecentRate.toFixed(2)}%`
               }
               tone={tcTone}
+              sub={
+                tcLookups > 0
+                  ? `${((health.template_cache.misses / tcLookups) * 100).toFixed(2)}% since start`
+                  : undefined
+              }
+            />
+            <Cell
+              k="emit errors"
+              testId="overview-ingest-emit-errors"
+              {...recentCell(totals.emitErrors, recent, recent?.emitErrors, 'text-crit', '')}
             />
             <Cell
               k="rows dropped"
-              v={writeDrops === undefined ? 'n/a' : fmt.num(writeDropsTotal)}
-              tone={
-                writeDrops === undefined
-                  ? 'text-faint'
-                  : writeDropsTotal > 0
-                    ? 'text-crit'
-                    : undefined
-              }
-              title={
-                writeDrops === undefined ? 'not reported by this ingest version' : undefined
-              }
+              testId="overview-ingest-rows-dropped"
+              {...recentCell(
+                totals.rowsDropped,
+                recent,
+                recent?.rowsDropped,
+                'text-crit',
+                'not reported by this ingest version',
+              )}
             />
             <Cell k="ring size" v={fmt.num(Math.round(health.ring_size))} />
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-3 border-t border-line-soft">
             <PairList
-              title="Records by source"
+              title="Records by source · since start"
               rows={health.parse_records_total}
               empty="no records"
               borderRight
             />
             <PairList
-              title="Parse errors"
+              title="Parse errors · since start"
               rows={health.parse_errors_total}
               empty="no errors"
               borderRight
             />
             <PairList
-              title="Write drops"
+              title="Write drops · since start"
               rows={writeDrops ?? []}
               empty={writeDrops === undefined ? 'not reported by this ingest version' : 'no drops'}
             />
@@ -1362,6 +1524,25 @@ function IngestPanel({
       ) : null}
     </PanelShell>
   )
+}
+
+// recentCell fills a drop / error tile: the value is the counter's
+// change over the recent window, coloured `tone` when above zero, and
+// the total since ingest started goes underneath. total undefined =
+// this ingest does not report the counter ("n/a", explained by
+// naTitle); recent null = fewer than two polls yet ("…").
+function recentCell(
+  total: number | undefined,
+  recent: IngestRecent | null,
+  delta: number | undefined,
+  tone: string | undefined,
+  naTitle: string,
+  title?: string,
+): { v: string; tone?: string; sub?: string; title?: string } {
+  if (total === undefined) return { v: 'n/a', tone: 'text-faint', title: naTitle }
+  const sub = `${fmt.num(total)} since start`
+  if (!recent || delta === undefined) return { v: '…', tone: 'text-faint', sub, title }
+  return { v: `+${fmt.num(delta)}`, tone: delta > 0 ? tone : undefined, sub, title }
 }
 
 function PairList({
@@ -1406,22 +1587,21 @@ function PairList({
 }
 
 function StoragePanel({
-  summary,
-  range,
-  storage: storageData,
+  storage,
   status,
 }: {
-  summary?: Summary
-  range: TimeRange
   storage?: StorageHealth
   status: StorageStatus
 }) {
-  const winLabel = rangeLabel(range)
-  const newest = summary ? fmt.time(summary.newest) : '—'
-  const oldest = summary ? fmt.time(summary.oldest) : '—'
-  const span = summary ? rangeSpan(summary) : '—'
-  // On a failed refetch the last good figures would read as current.
-  const storage = status.kind === 'error' ? undefined : storageData
+  // These cells are what ClickHouse holds, whatever range is selected.
+  const history = flowHistory(storage)
+  const newest =
+    storage && !isEpoch(storage.newest_observed) ? fmt.time(storage.newest_observed) : '—'
+  const oldest =
+    storage && history ? `about ${fmt.time(storage.oldest_observed).slice(0, 16)}Z` : '—'
+  const kept = history
+    ? `about ${fmtSpan(history.seconds)}${history.ttlDays ? ` of ${history.ttlDays}d TTL` : ''}`
+    : '—'
   const lagTone =
     status.kind === 'lag'
       ? TONE_TEXT[status.tone]
@@ -1443,7 +1623,8 @@ function StoragePanel({
   return (
     <PanelShell
       title="Storage / retention"
-      sub={`flow span across the ${winLabel}`}
+      sub="flow history kept"
+      testId="overview-storage-panel"
       right={
         <span
           className={`font-mono text-[10px] tracking-[0.06em] ${lagTone}`}
@@ -1479,32 +1660,33 @@ function StoragePanel({
         />
       </div>
       <div className="grid grid-cols-3 border-l border-line-soft">
-        <Cell k="newest" v={newest.slice(0, 19) + 'Z'} />
-        <Cell k="oldest" v={oldest.slice(0, 19) + 'Z'} />
-        <Cell k="span" v={span} />
+        <Cell k="newest flow" v={newest} />
+        <Cell k="oldest flow" v={oldest} testId="overview-storage-oldest" />
+        <Cell k="history kept" v={kept} testId="overview-storage-history" />
       </div>
       <div className="grid grid-cols-3 border-l border-line-soft">
         <Cell
-          k="flows rows"
+          k="flow rows"
           v={storage ? fmt.num(storage.flows_rows_estimate) : '—'}
         />
         <Cell
-          k="counter samples"
+          k="counter sample rows"
           v={storage ? fmt.num(storage.iface_counter_samples_rows_estimate) : '—'}
         />
         <Cell
-          k="device inventory"
+          k="inventory rows"
+          testId="overview-storage-inventory-rows"
           v={storage ? fmt.num(storage.device_inventory_rows_estimate) : '—'}
+          title="rows in device_inventory: one per SNMP poll of a device, not a count of devices"
         />
       </div>
       <div className="px-4 py-3 text-[11.5px] text-faint border-t border-line-soft leading-[1.5]">
         Insert lag is the gap between now and the most recent flow row's observed timestamp.
-        Rows/sec is computed over the trailing 60s. Per-table row counts come from{' '}
+        Rows/sec is computed over the trailing 60s. History kept is the age of the oldest flow
+        row, read from part metadata, which can be up to a day early. Row counts come from{' '}
         <code className="bg-raise px-1 font-mono text-text">system.tables.total_rows</code> and
-        are estimates on replicated clusters. Batcher queue depth + parser drop counters live on
-        the ingest service's <code className="bg-raise px-1 font-mono text-text">/metrics</code>{' '}
-        Prometheus endpoint — that signal needs its own ingest-side health endpoint to surface
-        here.
+        are estimates on replicated clusters. Receive, parse and write drops are on the Ingest
+        pipeline panel above.
       </div>
     </PanelShell>
   )
@@ -1515,15 +1697,23 @@ function Cell({
   v,
   tone,
   title,
+  sub,
+  testId,
 }: {
   k: string
   v: string
   tone?: string
   // title overrides the default tooltip (the value itself).
   title?: string
+  // sub is a smaller second line under the value.
+  sub?: string
+  testId?: string
 }) {
   return (
-    <div className="px-3 py-2.5 border-r border-b border-line-soft min-w-0 overflow-hidden">
+    <div
+      data-testid={testId}
+      className="px-3 py-2.5 border-r border-b border-line-soft min-w-0 overflow-hidden"
+    >
       <div className="text-[10px] uppercase tracking-[0.1em] text-faint font-semibold mb-0.5">
         {k}
       </div>
@@ -1533,6 +1723,11 @@ function Cell({
       >
         {v}
       </div>
+      {sub && (
+        <div title={sub} className="font-mono text-[10px] text-faint truncate tabular">
+          {sub}
+        </div>
+      )}
     </div>
   )
 }
@@ -1544,16 +1739,18 @@ function PanelShell({
   sub,
   right,
   borderRight,
+  testId,
   children,
 }: {
   title: string
   sub?: string
   right?: ReactNode
   borderRight?: boolean
+  testId?: string
   children: ReactNode
 }) {
   return (
-    <section className={borderRight ? 'lg:border-r lg:border-line' : ''}>
+    <section data-testid={testId} className={borderRight ? 'lg:border-r lg:border-line' : ''}>
       <div className="flex items-baseline gap-3 px-4 py-3 border-b border-line bg-surface">
         <span className="text-[11px] uppercase tracking-[0.1em] text-dim font-semibold">{title}</span>
         {sub && <span className="font-mono text-[11px] text-faint">{sub}</span>}
@@ -1592,55 +1789,11 @@ function FetchErrorLabel() {
 
 /* ----------------------------- Helpers ----------------------------- */
 
-// secondsSince measures from refMs: now for a live range, the range
-// end for a pinned one (see freshnessRefMs).
+// secondsSince is the seconds from iso to refMs, never negative.
 function secondsSince(iso: string, refMs: number): number {
   const t = new Date(iso).getTime()
   if (Number.isNaN(t)) return Infinity
   return Math.max(0, (refMs - t) / 1000)
-}
-
-// tierFor orders rows for the Exporters panel: offline first
-// (loudest), then silent, then online, then discovered (SNMP-walked
-// but no flow records in the window — at the bottom because they
-// aren't actively reporting).
-function tierFor(lastSeen: string, refMs: number): number {
-  if (isEpoch(lastSeen)) return 3
-  const since = secondsSince(lastSeen, refMs)
-  if (since >= 300) return 0
-  if (since >= 60) return 1
-  return 2
-}
-
-function classifyExporters(devices: Device[], refMs: number): ExporterStatus {
-  let online = 0
-  let silent = 0
-  let offline = 0
-  let discovered = 0
-  for (const d of devices) {
-    if (isEpoch(d.last_seen)) {
-      discovered++
-      continue
-    }
-    const since = secondsSince(d.last_seen, refMs)
-    if (since < 60) online++
-    else if (since < 300) silent++
-    else offline++
-  }
-  return { online, silent, offline, discovered }
-}
-
-// freshnessTone maps "seconds since last flow" to a status dot color +
-// label tone. Pass discovered=true for SNMP-walked-but-silent rows so
-// they render neutral instead of crit.
-function freshnessTone(
-  since: number,
-  discovered = false,
-): { dot: string; text: string } {
-  if (discovered) return { dot: 'bg-faint', text: 'text-faint' }
-  if (since < 60) return { dot: 'bg-ok', text: 'text-faint' }
-  if (since < 300) return { dot: 'bg-warn', text: 'text-warn' }
-  return { dot: 'bg-crit', text: 'text-crit' }
 }
 
 function formatSince(seconds: number): string {
@@ -1651,11 +1804,22 @@ function formatSince(seconds: number): string {
   return `${Math.floor(seconds / 86400)}d ago`
 }
 
-function rangeSpan(summary: Summary): string {
-  const a = new Date(summary.oldest).getTime()
-  const b = new Date(summary.newest).getTime()
-  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return '—'
-  const sec = (b - a) / 1000
+// flowHistory is how much flow history ClickHouse holds: the age of
+// the oldest flow row on the server's clock, and the flows table's TTL
+// when it could be read. The oldest time comes from part metadata and
+// can be up to a day early, so every caller says "about". Null when
+// the table is empty or the figure is unavailable.
+function flowHistory(
+  storage: StorageHealth | undefined,
+): { seconds: number; ttlDays?: number } | null {
+  if (!storage || isEpoch(storage.oldest_observed)) return null
+  const now = storage.server_time ? new Date(storage.server_time).getTime() : Date.now()
+  const seconds = (now - new Date(storage.oldest_observed).getTime()) / 1000
+  if (!(seconds > 0)) return null
+  return { seconds, ttlDays: storage.flows_ttl_days }
+}
+
+function fmtSpan(sec: number): string {
   if (sec < 60) return `${Math.round(sec)}s`
   if (sec < 3600) return `${Math.round(sec / 60)}m`
   if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`

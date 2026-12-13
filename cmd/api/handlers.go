@@ -882,8 +882,10 @@ func actorFromRequest(r *http.Request) string {
 	return "anonymous"
 }
 
-// devices lists every exporter that produced at least one flow in
-// the time range.
+// devices lists every known exporter (see store.QueryDevices) with its
+// traffic in the time range. server_time is ClickHouse's clock, which
+// stamps last_heard, for a reader to age each device's last_heard
+// against instead of its own.
 //
 //	GET /api/devices?window=300s
 //	GET /api/devices?from=...&to=...
@@ -894,11 +896,22 @@ func (h *handlers) devices(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"count":   len(rows),
-		"devices": rows,
-		"window":  tr.WindowDuration().String(),
-	})
+	now, err := store.ServerNow(r.Context(), h.conn)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, devicesResponse(rows, tr, now))
+}
+
+// devicesResponse is the /api/devices body.
+func devicesResponse(rows []store.Device, tr store.TimeRange, now time.Time) map[string]any {
+	return map[string]any{
+		"count":       len(rows),
+		"devices":     rows,
+		"window":      tr.WindowDuration().String(),
+		"server_time": now.UTC(),
+	}
 }
 
 // deviceResources returns the per-component CPU / memory / storage

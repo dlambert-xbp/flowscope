@@ -77,6 +77,13 @@ notice immediately if broken:
 14. Devices → forget device: asks first, shows the refusal for a device
     that is still reporting, and on success drops it from the rail and
     selects the next one (every request stubbed).
+15. Overview accuracy (every request stubbed): device state comes from
+    last_heard on the server's clock (reporting / down / SNMP only),
+    the ingest tile is the last-60-seconds rate, retention is the flow
+    history kept, acknowledged alerts count as unresolved and "all
+    clear" needs none, alert age is since the first open, the loss
+    header names exporters with sequence gaps, and ingest drops are the
+    change between polls.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

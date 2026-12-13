@@ -363,3 +363,83 @@ func TestAlerts_OperatorOnlyKeysAndLateAcks(t *testing.T) {
 		t.Errorf("summary = %+v, want %+v", *s, want)
 	}
 }
+
+// first_opened_at is the oldest open since the alert was last closed:
+// an engine close and an operator's close both restart it, opens with
+// no close between them do not, and without an opened row it is
+// opened_at.
+func TestAlerts_FirstOpenedAt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Truncate(time.Millisecond).Add(-3 * time.Hour)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	const rule, inst = "exporter_silent", "seed_exporter_silent"
+	insertAlertRows(ctx, t, h.Conn,
+		// once: a single open.
+		alertRow{ts: at(0), ruleID: rule, instanceID: inst, state: "opened", scope: "once", groupKey: "once", title: "once"},
+		// twice: two opens with no close between them.
+		alertRow{ts: at(2), ruleID: rule, instanceID: inst, state: "opened", scope: "twice", groupKey: "twice", title: "twice"},
+		alertRow{ts: at(5), ruleID: rule, instanceID: inst, state: "opened", scope: "twice", groupKey: "twice", title: "twice"},
+		// reopened: an operator closed it, the engine opened it again.
+		// The open before the operator's close is an earlier episode.
+		alertRow{ts: at(10), ruleID: rule, instanceID: inst, state: "opened", scope: "reopened", groupKey: "reopened", title: "reopened"},
+		alertRow{ts: at(20), ruleID: rule, instanceID: inst, state: "closed", actor: "bob", scope: "reopened", groupKey: "reopened", title: "reopened"},
+		alertRow{ts: at(30), ruleID: rule, instanceID: inst, state: "opened", scope: "reopened", groupKey: "reopened", title: "reopened"},
+		alertRow{ts: at(31), ruleID: rule, instanceID: "", state: "acknowledged", actor: "bob", scope: "reopened", groupKey: "reopened", title: "reopened"},
+		// cleared: the engine closed it, then two opens around an
+		// operator's close. Only the open after the last close counts.
+		alertRow{ts: at(40), ruleID: rule, instanceID: inst, state: "opened", scope: "cleared", groupKey: "cleared", title: "cleared"},
+		alertRow{ts: at(41), ruleID: rule, instanceID: inst, state: "closed", scope: "cleared", groupKey: "cleared", title: "auto-closed: condition cleared"},
+		alertRow{ts: at(50), ruleID: rule, instanceID: inst, state: "opened", scope: "cleared", groupKey: "cleared", title: "cleared"},
+		alertRow{ts: at(51), ruleID: rule, instanceID: inst, state: "closed", actor: "bob", scope: "cleared", groupKey: "cleared", title: "cleared"},
+		alertRow{ts: at(60), ruleID: rule, instanceID: inst, state: "opened", scope: "cleared", groupKey: "cleared", title: "cleared"},
+		// beats: heartbeats only, the opened row aged out.
+		alertRow{ts: at(70), ruleID: rule, instanceID: inst, state: "heartbeat", scope: "beats", groupKey: "beats", title: "beats"},
+		alertRow{ts: at(75), ruleID: rule, instanceID: inst, state: "heartbeat", scope: "beats", groupKey: "beats", title: "beats"},
+		// done: closed by the engine, no open since.
+		alertRow{ts: at(80), ruleID: rule, instanceID: inst, state: "opened", scope: "done", groupKey: "done", title: "done"},
+		alertRow{ts: at(81), ruleID: rule, instanceID: inst, state: "closed", scope: "done", groupKey: "done", title: "auto-closed: condition cleared"},
+	)
+
+	all := byScope(append(listAlerts(ctx, t, h.Conn, ""), listAlerts(ctx, t, h.Conn, "closed")...))
+	want := map[string]struct {
+		state         string
+		first, opened time.Time
+	}{
+		"once/" + inst:     {"opened", at(0), at(0)},
+		"twice/" + inst:    {"opened", at(2), at(5)},
+		"reopened/" + inst: {"acknowledged", at(30), at(30)},
+		"cleared/" + inst:  {"opened", at(60), at(60)},
+		"beats/" + inst:    {"opened", at(70), at(70)},
+		"done/" + inst:     {"closed", at(80), at(80)},
+	}
+	if len(all) != len(want) {
+		t.Fatalf("listed %d alerts, want %d: %+v", len(all), len(want), all)
+	}
+	for k, w := range want {
+		a, ok := all[k]
+		if !ok {
+			t.Errorf("%s: not listed", k)
+			continue
+		}
+		if a.State != w.state || !a.FirstOpenedAt.Equal(w.first) || !a.OpenedAt.Equal(w.opened) {
+			t.Errorf("%s: state %q first_opened_at %s opened_at %s; want %q %s %s",
+				k, a.State, a.FirstOpenedAt.UTC(), a.OpenedAt.UTC(), w.state, w.first, w.opened)
+		}
+	}
+
+	// The detail carries the same value as the list.
+	re := all["twice/"+inst]
+	d, err := store.QueryAlertDetail(ctx, h.Conn, re.ID)
+	if err != nil {
+		t.Fatalf("QueryAlertDetail: %v", err)
+	}
+	if !d.Alert.FirstOpenedAt.Equal(at(2)) || !d.Alert.OpenedAt.Equal(at(5)) {
+		t.Errorf("detail first_opened_at %s opened_at %s, want %s / %s",
+			d.Alert.FirstOpenedAt.UTC(), d.Alert.OpenedAt.UTC(), at(2), at(5))
+	}
+}

@@ -57,6 +57,13 @@ var ErrAlertNotOpen = errors.New("store: alert is not open")
 //     kind when there is none.
 //   - opened_at: the newest opened row (the current or last episode),
 //     or the oldest row when no opened row is left.
+//   - first_opened_at: the oldest opened row since the alert was last
+//     closed, by the engine or by an operator. The engine opens an
+//     operator-closed alert again only after its condition has cleared,
+//     and writes no row for that clear, so either close ends the
+//     episode. It is earlier than opened_at when there are several
+//     opened rows with no close in between. Equal to opened_at when
+//     there is no such row.
 //   - last_active_at: the newest row of any kind.
 //   - last_transition_at: the row state was read from (1970 when none).
 //
@@ -94,12 +101,15 @@ const AlertStateCTE = `alert_state AS (
         if(a_engine_rows > 0, a_engine_runbook, a_latest_runbook)   AS runbook,
         if(a_engine_rows > 0, a_engine_labels, a_latest_labels)     AS labels,
         if(a_opens > 0, a_opened_at, a_first_ts)                    AS opened_at,
+        if(a_run_opened_at > toDateTime64(0, 3, 'UTC'), a_run_opened_at,
+           if(a_opens > 0, a_opened_at, a_first_ts))                AS first_opened_at,
         a_last_ts                                                   AS last_active_at,
         if(a_acked, a_ack_ts, a_base_ts)                            AS last_transition_at
     FROM (
         SELECT
             *,
-            a_acks > 0 AND (a_base_rows = 0 OR (a_base_state = 'opened' AND a_ack_ts > a_base_ts)) AS a_acked
+            a_acks > 0 AND (a_base_rows = 0 OR (a_base_state = 'opened' AND a_ack_ts > a_base_ts)) AS a_acked,
+            arraySort(arrayFilter(x -> x > a_close_ts, a_open_tss))[1] AS a_run_opened_at
         FROM (
             SELECT
                 ` + AlertOwnerExpr + `    AS owner,
@@ -115,6 +125,8 @@ const AlertStateCTE = `alert_state AS (
                 maxIf(ts, state = 'acknowledged')                              AS a_ack_ts,
                 countIf(state = 'opened')                                      AS a_opens,
                 maxIf(ts, state = 'opened')                                    AS a_opened_at,
+                groupArrayIf(ts, state = 'opened')                             AS a_open_tss,
+                maxIf(ts, state = 'closed')                                    AS a_close_ts,
                 countIf(actor = 'engine' AND state != 'closed')                AS a_engine_rows,
                 argMaxIf(severity, ts, actor = 'engine' AND state != 'closed') AS a_engine_severity,
                 argMaxIf(title, ts, actor = 'engine' AND state != 'closed')    AS a_engine_title,
@@ -158,6 +170,12 @@ type Alert struct {
 	OpenedAt     time.Time         `json:"opened_at"`
 	LastActiveAt time.Time         `json:"last_active_at"`
 	Labels       map[string]string `json:"labels"`
+
+	// FirstOpenedAt is when the alert first opened since it was last
+	// closed, by the engine or an operator; OpenedAt is its newest
+	// open, which is later only when it opened more than once with no
+	// close in between.
+	FirstOpenedAt time.Time `json:"first_opened_at"`
 }
 
 // AlertSummary is the four-bucket count over the open + recent
@@ -178,7 +196,7 @@ func QueryAlerts(ctx context.Context, conn driver.Conn, state string) ([]Alert, 
 	q := "WITH " + AlertStateCTE + `
 SELECT
     id, owner, rule_id, severity, state, scope, group_key,
-    title, body, runbook, actor, opened_at, last_active_at, labels
+    title, body, runbook, actor, opened_at, first_opened_at, last_active_at, labels
 FROM alert_state
 WHERE ` + alertStatePredicate(state) + `
 ORDER BY opened_at DESC`
@@ -196,7 +214,7 @@ ORDER BY opened_at DESC`
 		if err := rows.Scan(
 			&id, &a.InstanceID, &a.RuleID, &a.Severity, &a.State, &a.Scope, &a.GroupKey,
 			&a.Title, &a.Body, &a.Runbook, &a.Actor,
-			&a.OpenedAt, &a.LastActiveAt, &a.Labels,
+			&a.OpenedAt, &a.FirstOpenedAt, &a.LastActiveAt, &a.Labels,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan alert: %w", err)
 		}
@@ -348,14 +366,14 @@ func lookupAlert(ctx context.Context, conn driver.Conn, id string) (alertRecord,
 SELECT
     owner, rule_id, state, severity, scope, group_key,
     title, body, runbook, actor, labels,
-    opened_at, last_active_at, last_transition_at
+    opened_at, first_opened_at, last_active_at, last_transition_at
 FROM alert_state
 WHERE id = reinterpretAsUInt64(reverse(unhex(?)))`
 	r := alertRecord{Alert: Alert{ID: id}}
 	if err := conn.QueryRow(ctx, q, id).Scan(
 		&r.InstanceID, &r.RuleID, &r.State, &r.Severity, &r.Scope, &r.GroupKey,
 		&r.Title, &r.Body, &r.Runbook, &r.Actor, &r.Labels,
-		&r.OpenedAt, &r.LastActiveAt, &r.lastTransitionAt,
+		&r.OpenedAt, &r.FirstOpenedAt, &r.LastActiveAt, &r.lastTransitionAt,
 	); err != nil {
 		if isNoRows(err) {
 			return alertRecord{}, ErrNotFound

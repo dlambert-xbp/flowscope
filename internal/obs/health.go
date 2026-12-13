@@ -26,6 +26,11 @@ type IngestHealth struct {
 	TemplateCache IngestTemplateCache `json:"template_cache"`
 	RingSize      float64             `json:"ring_size"`
 
+	// DroppedUnauthorized is the datagrams refused by the exporter
+	// allowlist, summed over sources: the per-source label set is
+	// unbounded, so it stays on /metrics.
+	DroppedUnauthorized uint64 `json:"dropped_unauthorized_total"`
+
 	// Listener and kernel receive health, by listener. UDPSocketDrops
 	// is empty (not zero) where the kernel's per-socket counters can't
 	// be read, so the UI can say "unavailable" instead of "0".
@@ -86,6 +91,8 @@ func SnapshotIngestHealth() IngestHealth {
 			Size:   gaugeValue(TemplateCacheSize),
 		},
 		RingSize: gaugeValue(RingSize),
+
+		DroppedUnauthorized: counterVecSum(IngestDroppedUnauthorized),
 
 		ListenerUp:     gaugeVecToMap(ListenerUp, "listener"),
 		UDPSocketDrops: counterVecToMap(UDPSocketDrops, "listener"),
@@ -151,6 +158,24 @@ func counterVecToMap(v *prometheus.CounterVec, labelKey string) map[string]uint6
 		}
 	}
 	return out
+}
+
+// counterVecSum adds up every series of v.
+func counterVecSum(v *prometheus.CounterVec) uint64 {
+	var sum uint64
+	collect := make(chan prometheus.Metric, 32)
+	go func() {
+		v.Collect(collect)
+		close(collect)
+	}()
+	for m := range collect {
+		var d dto.Metric
+		if err := m.Write(&d); err != nil {
+			continue
+		}
+		sum += uint64(d.GetCounter().GetValue())
+	}
+	return sum
 }
 
 func gaugeVecToMap(v *prometheus.GaugeVec, labelKey string) map[string]float64 {

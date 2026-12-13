@@ -53,6 +53,32 @@ func TestServeHealth_ExposesLossCounters(t *testing.T) {
 	}
 }
 
+// dropped_unauthorized_total is the allowlist's refusals summed over
+// every source address.
+func TestServeHealth_SumsUnauthorizedDrops(t *testing.T) {
+	read := func() uint64 {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ServeHealth().ServeHTTP(rec, httptest.NewRequest("GET", "/health/ingest", nil))
+		var got struct {
+			Dropped *uint64 `json:"dropped_unauthorized_total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode: %v\n%s", err, rec.Body.String())
+		}
+		if got.Dropped == nil {
+			t.Fatalf("dropped_unauthorized_total missing: %s", rec.Body.String())
+		}
+		return *got.Dropped
+	}
+	before := read()
+	IngestDroppedUnauthorized.WithLabelValues("192.0.2.1").Add(3)
+	IngestDroppedUnauthorized.WithLabelValues("192.0.2.2").Add(4)
+	if got := read() - before; got != 7 {
+		t.Errorf("dropped_unauthorized_total rose by %d, want 7", got)
+	}
+}
+
 func hasPair(pairs []IngestPair, protocol, label string, atLeast uint64) bool {
 	for _, p := range pairs {
 		if p.Protocol == protocol && p.Label == label && p.Value >= atLeast {
