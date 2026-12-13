@@ -274,7 +274,7 @@ type TemplateRegistry map[string]Template
 func BuiltinTemplates() []Template {
 	return []Template{
 		ExporterSilent{SilentSeconds: defaultExporterSilentSeconds, ActiveSeconds: defaultExporterActiveSeconds},
-		HeavyTalker{WindowSeconds: 300, BytesThreshold: 1 << 30},
+		HeavyTalker{WindowSeconds: 300, BytesThreshold: DefaultHeavyTalkerBytes},
 		InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24},
 		InterfaceUtilizationHigh{ThresholdPct: 80, CriticalBumpPct: 15, WindowSeconds: 300},
 		InterfaceErrorsRate{WindowSeconds: 300, ErrorsPerMin: 10},

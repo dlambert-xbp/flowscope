@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/record"
 )
 
@@ -30,7 +31,19 @@ var (
 	ErrBadVersion  = errors.New("sflow: not v5")
 	ErrTruncated   = errors.New("sflow: truncated sample area")
 	ErrAddressKind = errors.New("sflow: unsupported agent address type")
+	// ErrBadSamplingRate marks a flow sample whose sampling rate is
+	// above MaxSamplingRate. Parse drops the sample and counts it; the
+	// rest of the datagram is still decoded.
+	ErrBadSamplingRate = errors.New("sflow: implausible sampling rate")
 )
+
+// MaxSamplingRate is the largest 1-in-N rate a flow sample is scaled
+// by. Switches ship with rates between a few hundred and about a
+// million (1 in 1,048,576 on the fastest ports); 16 times that leaves
+// room for any real configuration. Bytes and packets are multiplied by
+// the rate, so without a bound one corrupt or forged sample could add
+// 2^64 bytes to a row and wrap every sum that includes it.
+const MaxSamplingRate = 1 << 24
 
 // sFlow datagram header (v5):
 //
@@ -241,7 +254,8 @@ func Parse(
 // parseFlowSample decodes one flow_sample (or flow_sample_expanded)
 // body. A flow_sample contains exporter context (sampling rate, in/out
 // ifIndex) plus a list of flow records, of which we currently decode
-// only raw_packet_header. One Flow per decoded record is appended.
+// only raw_packet_header. One Flow per decoded record is appended,
+// with Bytes and Packets multiplied by the sample's sampling rate.
 func parseFlowSample(body []byte, exporter netip.Addr, expanded bool) ([]record.Flow, error) {
 	const minNonExpanded = 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 // 32 bytes
 	const minExpanded = 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 // 44 bytes
@@ -259,7 +273,18 @@ func parseFlowSample(body []byte, exporter netip.Addr, expanded bool) ([]record.
 	} else {
 		off += 4 // source_id
 	}
-	off += 4 // sampling rate
+	// One sampled packet stands for sampling_rate packets on the wire
+	// (sFlow v5 §5: "the sampling_rate ... 1 in N"). 0 is not a valid
+	// rate; treat it as an exporter that does not sample.
+	samplingRate := binary.BigEndian.Uint32(body[off : off+4])
+	if samplingRate == 0 {
+		samplingRate = 1
+	}
+	if samplingRate > MaxSamplingRate {
+		obs.ParseErrorsTotal.WithLabelValues("sflow.v5", "bad_sampling_rate").Inc()
+		return nil, ErrBadSamplingRate
+	}
+	off += 4
 	off += 4 // sample pool
 	off += 4 // drops
 
@@ -332,6 +357,12 @@ func parseFlowSample(body []byte, exporter netip.Addr, expanded bool) ([]record.
 	if baseOK {
 		base.SrcAS = srcAS
 		base.DstAS = dstAS
+		// Scale the one sampled frame up to the traffic it stands for.
+		// The frame length is 32-bit and the rate at most 2^24, so the
+		// product cannot overflow.
+		base.Bytes *= uint64(samplingRate)
+		base.Packets *= uint64(samplingRate)
+		base.SamplingRate = samplingRate
 		out = append(out, base)
 	}
 	return out, nil

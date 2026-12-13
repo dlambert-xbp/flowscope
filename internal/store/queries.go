@@ -171,6 +171,10 @@ type RecentFlow struct {
 	DstAS          uint32    `json:"dst_as"`
 	TCPFlags       uint8     `json:"tcp_flags"`
 	Source         string    `json:"source"`
+	// SamplingRate is the 1-in-N rate Bytes and Packets were already
+	// multiplied by at ingest. Above 1 the row is an estimate built
+	// from one sampled packet; 0 means no rate was applied.
+	SamplingRate uint32 `json:"sampling_rate"`
 }
 
 // StorageHealth captures ClickHouse-side write health for the
@@ -1662,7 +1666,8 @@ SELECT
     f.observed, f.exporter, ifNull(inv.sys_name, '') AS exporter_name,
     f.src_addr, f.dst_addr,
     f.src_port, f.dst_port, f.proto, f.bytes, f.packets,
-    f.input_ifindex, f.output_ifindex, f.src_as, f.dst_as, f.tcp_flags, f.source
+    f.input_ifindex, f.output_ifindex, f.src_as, f.dst_as, f.tcp_flags, f.source,
+    f.sampling_rate
 FROM flows AS f
 LEFT JOIN inv ON f.exporter = inv.exporter
 WHERE ` + whereSQL + `
@@ -1685,6 +1690,7 @@ func scanFlowsListRow(rows driver.Rows) (RecentFlow, error) {
 		&rf.SrcAS, &rf.DstAS,
 		&rf.TCPFlags,
 		&rf.Source,
+		&rf.SamplingRate,
 	); err != nil {
 		return RecentFlow{}, fmt.Errorf("store: scan flows list row: %w", err)
 	}
@@ -1937,7 +1943,8 @@ SELECT
     f.observed, f.exporter, ifNull(inv.sys_name, '') AS exporter_name,
     f.src_addr, f.dst_addr,
     f.src_port, f.dst_port, f.proto, f.bytes, f.packets,
-    f.input_ifindex, f.output_ifindex, f.src_as, f.dst_as, f.tcp_flags, f.source
+    f.input_ifindex, f.output_ifindex, f.src_as, f.dst_as, f.tcp_flags, f.source,
+    f.sampling_rate
 FROM flows AS f
 LEFT JOIN inv ON f.exporter = inv.exporter` + wherePred + `
 ORDER BY f.observed DESC
@@ -1964,6 +1971,7 @@ LIMIT ?`
 			&rf.SrcAS, &rf.DstAS,
 			&rf.TCPFlags,
 			&rf.Source,
+			&rf.SamplingRate,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan recent flow: %w", err)
 		}

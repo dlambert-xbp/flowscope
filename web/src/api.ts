@@ -29,6 +29,8 @@ export type RecentFlow = {
   dst_as: number
   tcp_flags: number
   source: string
+  /** 1-in-N rate bytes and packets were multiplied by at ingest; above 1 the row is an estimate. 0 = none applied. */
+  sampling_rate: number
 }
 
 export type InterfaceRow = {

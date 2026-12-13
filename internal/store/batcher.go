@@ -221,7 +221,7 @@ func (b *FlowBatcher) write(ctx context.Context, batch []record.Flow) error {
         observed, exporter, src_addr, dst_addr,
         src_port, dst_port, proto, bytes, packets,
         input_ifindex, output_ifindex, vlan_id, tos, tcp_flags, source,
-        src_as, dst_as
+        src_as, dst_as, sampling_rate
     )`)
 	if err != nil {
 		return fmt.Errorf("store: prepare batch: %w", err)
@@ -245,6 +245,7 @@ func (b *FlowBatcher) write(ctx context.Context, batch []record.Flow) error {
 			f.Source.String(),
 			f.SrcAS,
 			f.DstAS,
+			f.SamplingRate,
 		); err != nil {
 			return fmt.Errorf("store: append row: %w", err)
 		}

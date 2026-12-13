@@ -524,6 +524,15 @@ func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn drive
 	// daily partitions skip the rest: on the test box this read 29M
 	// rows in 2.6 s instead of 650M rows in 41 s, with an identical
 	// result on the same data.
+	//
+	// sFlow rows written before migration 000026 hold one sampled
+	// packet each, not the traffic it stood for (sampling_rate = 0).
+	// Against a baseline built from them, correctly scaled traffic
+	// looks like a spike of the sampling rate. Any hour of a pair that
+	// holds such a row is left out whole — the baseline hours, and the
+	// current hour too while it still spans the upgrade — so a partly
+	// scaled hour is never compared with a fully scaled one. The rows
+	// age out of flows with its 7-day TTL.
 	const q = `
 WITH
     toStartOfHour(now()) AS this_hour,
@@ -550,6 +559,7 @@ FROM (
         OR (observed >= toStartOfHour(now()) - INTERVAL 6 DAY AND observed < toStartOfHour(now()) - INTERVAL 6 DAY + INTERVAL 1 HOUR)
         OR (observed >= toStartOfHour(now()) - INTERVAL 7 DAY AND observed < toStartOfHour(now()) - INTERVAL 7 DAY + INTERVAL 1 HOUR))
     GROUP BY src_addr, dst_addr, hour_bucket
+    HAVING countIf(source = 'sflow.v5' AND sampling_rate = 0) = 0
 )
 GROUP BY src_addr, dst_addr
 HAVING bytes_now > 0

@@ -6,6 +6,9 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/record"
 )
 
@@ -117,18 +120,36 @@ func makeIPv4UDPHeader(srcIP, dstIP netip.Addr, srcPort, dstPort uint16) []byte 
 }
 
 // makeFlowSampleBody composes one non-expanded flow_sample body with a
-// single raw_packet_header record holding the supplied L2/L3/L4 bytes.
+// single raw_packet_header record holding the supplied L2/L3/L4 bytes,
+// from an exporter that does not sample (sampling_rate 1).
 func makeFlowSampleBody(inIf, outIf, frameLen uint32, header []byte) []byte {
-	// flow_sample body
+	return makeSampledFlowBody(false, 1, inIf, outIf, frameLen, header)
+}
+
+// makeSampledFlowBody composes one flow_sample body (expanded or not)
+// with the given sampling rate and a single raw_packet_header record.
+func makeSampledFlowBody(expanded bool, rate, inIf, outIf, frameLen uint32, header []byte) []byte {
 	body := make([]byte, 0, 64+len(header))
-	body = appendU32(body, 1)       // sequence
-	body = appendU32(body, 0)       // source_id
-	body = appendU32(body, 1)       // sampling_rate
-	body = appendU32(body, 0)       // sample_pool
-	body = appendU32(body, 0)       // drops
-	body = appendU32(body, inIf)    // input
-	body = appendU32(body, outIf)   // output
-	body = appendU32(body, 1)       // num_records
+	body = appendU32(body, 1) // sequence
+	if expanded {
+		body = appendU32(body, 0) // ds_class
+		body = appendU32(body, 7) // ds_index
+	} else {
+		body = appendU32(body, 0) // source_id
+	}
+	body = appendU32(body, rate) // sampling_rate
+	body = appendU32(body, 0)    // sample_pool
+	body = appendU32(body, 0)    // drops
+	if expanded {
+		body = appendU32(body, 0)     // input format
+		body = appendU32(body, inIf)  // input value
+		body = appendU32(body, 0)     // output format
+		body = appendU32(body, outIf) // output value
+	} else {
+		body = appendU32(body, inIf)  // input
+		body = appendU32(body, outIf) // output
+	}
+	body = appendU32(body, 1) // num_records
 
 	// one raw_packet_header record
 	rec := make([]byte, 0, 16+len(header))
@@ -223,6 +244,9 @@ func TestParse_FlowSample_TCP(t *testing.T) {
 	if f.Packets != 1 {
 		t.Errorf("Packets = %d", f.Packets)
 	}
+	if f.SamplingRate != 1 {
+		t.Errorf("SamplingRate = %d, want 1", f.SamplingRate)
+	}
 	if f.InputIfIndex != 2 || f.OutputIfIndex != 4 {
 		t.Errorf("ifIndex = (%d,%d)", f.InputIfIndex, f.OutputIfIndex)
 	}
@@ -251,6 +275,146 @@ func TestParse_FlowSample_UDP(t *testing.T) {
 	if flows[0].Proto != 17 || flows[0].DstPort != 53 {
 		t.Errorf("UDP/53 not decoded: %+v", flows[0])
 	}
+}
+
+// TestParse_FlowSample_ScalesBySamplingRate: one sampled frame stands
+// for sampling_rate frames on the wire, so Bytes and Packets are the
+// frame multiplied by the rate, in both sample layouts and for both IP
+// versions. A rate of 0 is not valid and is read as "does not sample".
+func TestParse_FlowSample_ScalesBySamplingRate(t *testing.T) {
+	agent := netip.MustParseAddr("192.0.2.11")
+	v4 := makeIPv4TCPHeader(netip.MustParseAddr("198.51.100.21"), netip.MustParseAddr("203.0.113.130"), 51422, 443, 0x18)
+	v6 := makeIPv6UDPHeader(netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), 35211, 53)
+
+	cases := []struct {
+		name        string
+		expanded    bool
+		rate        uint32
+		frameLen    uint32
+		header      []byte
+		wantBytes   uint64
+		wantPackets uint64
+		wantRate    uint32
+	}{
+		{"compact 1 in 1024", false, 1024, 1500, v4, 1_536_000, 1024, 1024},
+		{"expanded 1 in 512", true, 512, 9000, v4, 4_608_000, 512, 512},
+		{"compact IPv6 1 in 16384", false, 16384, 90, v6, 1_474_560, 16384, 16384},
+		{"expanded IPv6 1 in 2000", true, 2000, 1280, v6, 2_560_000, 2000, 2000},
+		{"unsampled", false, 1, 1500, v4, 1500, 1, 1},
+		{"rate 0 read as unsampled", false, 0, 1500, v4, 1500, 1, 1},
+		{"expanded rate 0 read as unsampled", true, 0, 64, v4, 64, 1, 1},
+		// The largest frame the wire can carry at the largest rate
+		// accepted must not wrap.
+		{"largest frame at the rate ceiling", true, MaxSamplingRate, 0xFFFFFFFF, v4, 0xFFFFFFFF << 24, MaxSamplingRate, MaxSamplingRate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			format := uint32(formatFlowSample)
+			if tc.expanded {
+				format = formatFlowSampleExpanded
+			}
+			pkt := newBuilder(agent).
+				addSample(format, makeSampledFlowBody(tc.expanded, tc.rate, 2, 4, tc.frameLen, tc.header)).
+				build()
+			flows, _, err := Parse(pkt, netip.MustParseAddr("192.0.2.99"), nil, nil)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(flows) != 1 {
+				t.Fatalf("len(flows) = %d, want 1", len(flows))
+			}
+			f := flows[0]
+			if f.Bytes != tc.wantBytes {
+				t.Errorf("Bytes = %d, want %d", f.Bytes, tc.wantBytes)
+			}
+			if f.Packets != tc.wantPackets {
+				t.Errorf("Packets = %d, want %d", f.Packets, tc.wantPackets)
+			}
+			if f.SamplingRate != tc.wantRate {
+				t.Errorf("SamplingRate = %d, want %d", f.SamplingRate, tc.wantRate)
+			}
+			if f.InputIfIndex != 2 || f.OutputIfIndex != 4 {
+				t.Errorf("ifIndex = (%d,%d), want (2,4)", f.InputIfIndex, f.OutputIfIndex)
+			}
+		})
+	}
+}
+
+// TestParse_FlowSamples_EachScaledByItsOwnRate: the rate belongs to the
+// sample, not the datagram — one exporter can sample its ports at
+// different rates and pack both into one datagram.
+func TestParse_FlowSamples_EachScaledByItsOwnRate(t *testing.T) {
+	agent := netip.MustParseAddr("192.0.2.11")
+	hdr := makeIPv4TCPHeader(netip.MustParseAddr("198.51.100.21"), netip.MustParseAddr("203.0.113.130"), 51422, 443, 0x10)
+	pkt := newBuilder(agent).
+		addSample(formatFlowSample, makeSampledFlowBody(false, 100, 1, 2, 1000, hdr)).
+		addSample(formatFlowSampleExpanded, makeSampledFlowBody(true, 4000, 3, 4, 500, hdr)).
+		build()
+	flows, _, err := Parse(pkt, netip.MustParseAddr("192.0.2.99"), nil, nil)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(flows) != 2 {
+		t.Fatalf("len(flows) = %d, want 2", len(flows))
+	}
+	if flows[0].Bytes != 100_000 || flows[0].Packets != 100 || flows[0].SamplingRate != 100 {
+		t.Errorf("first sample = %d bytes / %d packets / rate %d, want 100000 / 100 / 100",
+			flows[0].Bytes, flows[0].Packets, flows[0].SamplingRate)
+	}
+	if flows[1].Bytes != 2_000_000 || flows[1].Packets != 4000 || flows[1].SamplingRate != 4000 {
+		t.Errorf("second sample = %d bytes / %d packets / rate %d, want 2000000 / 4000 / 4000",
+			flows[1].Bytes, flows[1].Packets, flows[1].SamplingRate)
+	}
+}
+
+// TestParse_FlowSample_ImplausibleRateDroppedAndCounted: a sample whose
+// rate is above MaxSamplingRate is dropped, never scaled, and counted
+// in flowscope_parse_errors_total; the other samples in the datagram
+// are still decoded.
+func TestParse_FlowSample_ImplausibleRateDroppedAndCounted(t *testing.T) {
+	agent := netip.MustParseAddr("192.0.2.11")
+	hdr := makeIPv4TCPHeader(netip.MustParseAddr("198.51.100.21"), netip.MustParseAddr("203.0.113.130"), 51422, 443, 0x10)
+	counter := obs.ParseErrorsTotal.WithLabelValues("sflow.v5", "bad_sampling_rate")
+	before := testutil.ToFloat64(counter)
+
+	pkt := newBuilder(agent).
+		addSample(formatFlowSample, makeSampledFlowBody(false, MaxSamplingRate+1, 1, 2, 1500, hdr)).
+		addSample(formatFlowSampleExpanded, makeSampledFlowBody(true, 0xFFFFFFFF, 1, 2, 1500, hdr)).
+		addSample(formatFlowSample, makeSampledFlowBody(false, 1024, 3, 4, 1000, hdr)).
+		build()
+	flows, _, err := Parse(pkt, netip.MustParseAddr("192.0.2.99"), nil, nil)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(flows) != 1 {
+		t.Fatalf("len(flows) = %d, want 1 (only the sample with a plausible rate)", len(flows))
+	}
+	if flows[0].Bytes != 1_024_000 || flows[0].SamplingRate != 1024 {
+		t.Errorf("kept sample = %d bytes at rate %d, want 1024000 at 1024", flows[0].Bytes, flows[0].SamplingRate)
+	}
+	if got := testutil.ToFloat64(counter) - before; got != 2 {
+		t.Errorf("bad_sampling_rate counter moved by %v, want 2", got)
+	}
+}
+
+// makeIPv6UDPHeader returns Ethernet + IPv6 + UDP header bytes.
+func makeIPv6UDPHeader(srcIP, dstIP netip.Addr, srcPort, dstPort uint16) []byte {
+	hdr := make([]byte, 0, 14+40+8)
+	hdr = append(hdr, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) // dst + src MAC
+	hdr = append(hdr, 0x86, 0xDD)                           // etherType IPv6
+	ip := make([]byte, 40)
+	ip[0] = 0x60 // version 6
+	ip[6] = 17   // next header = UDP
+	ip[7] = 64   // hop limit
+	s, d := srcIP.As16(), dstIP.As16()
+	copy(ip[8:24], s[:])
+	copy(ip[24:40], d[:])
+	hdr = append(hdr, ip...)
+	udp := make([]byte, 8)
+	binary.BigEndian.PutUint16(udp[0:2], srcPort)
+	binary.BigEndian.PutUint16(udp[2:4], dstPort)
+	hdr = append(hdr, udp...)
+	return hdr
 }
 
 func TestParse_AgentZeroFallsBackToUDPSource(t *testing.T) {

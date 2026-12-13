@@ -63,7 +63,7 @@ var flowExportColumns = []string{
 	"observed", "exporter", "exporter_name",
 	"src_addr", "src_port", "dst_addr", "dst_port", "proto",
 	"bytes", "packets", "input_ifindex", "output_ifindex",
-	"src_as", "dst_as", "tcp_flags", "source",
+	"src_as", "dst_as", "tcp_flags", "source", "sampling_rate",
 }
 
 // flowExportTimeLayout is RFC 3339 in UTC with milliseconds, the
@@ -91,6 +91,7 @@ func flowCSVRecord(f store.RecentFlow) []string {
 		strconv.FormatUint(uint64(f.DstAS), 10),
 		strconv.FormatUint(uint64(f.TCPFlags), 10),
 		csvText(f.Source),
+		strconv.FormatUint(uint64(f.SamplingRate), 10),
 	}
 }
 

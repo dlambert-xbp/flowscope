@@ -138,6 +138,8 @@ Templates are stored per ingest replica in `internal/netflow.TemplateCache`, key
 - 1 / 3 — flow_sample / flow_sample_expanded → `parseFlowSample` → `parseRawHeader` (Ethernet / VLAN / IPv4/IPv6 / TCP/UDP)
 - 2 / 4 — counters_sample / counters_sample_expanded → `parseCountersSample` (writes absolute interface totals)
 
+A flow sample is one packet out of every `sampling_rate` the exporter forwarded. `parseFlowSample` multiplies the frame's bytes and its packet count (1) by that rate, so every stored sFlow row is an estimate of real traffic and can be summed as it is; the rate itself is kept in `flows.sampling_rate` (`0` = no rate applied: rows older than migration 000026, and NetFlow / IPFIX, whose sampling rate is not read yet).
+
 The agent address from the sFlow datagram header overrides the UDP source IP as the canonical exporter ID, except when it's `0.0.0.0`.
 
 ### Frontend

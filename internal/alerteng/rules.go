@@ -26,7 +26,7 @@ func DefaultRules() []Rule {
 		},
 		HeavyTalker{
 			WindowSeconds:  300,
-			BytesThreshold: 1 << 30, // 1 GiB
+			BytesThreshold: DefaultHeavyTalkerBytes,
 		},
 		InterfaceOperStatusChange{
 			DebounceSeconds: 60,
@@ -238,6 +238,13 @@ type HeavyTalker struct {
 	BytesThreshold uint64
 }
 
+// DefaultHeavyTalkerBytes is the heavy_talker default: 100 GiB between
+// one pair in five minutes, about 2.9 Gbit/s sustained. It was 1 GiB
+// while sFlow rows held one unscaled sample each, when 1 GiB of samples
+// meant roughly 1 TiB on the wire; against real volumes 1 GiB is 29
+// Mbit/s, which any backup crosses.
+const DefaultHeavyTalkerBytes uint64 = 100 << 30
+
 func (HeavyTalker) ID() string              { return "heavy_talker" }
 func (HeavyTalker) Severity() string        { return SeverityWarning }
 func (HeavyTalker) DefaultSeverity() string { return SeverityWarning }
@@ -261,7 +268,7 @@ func (r HeavyTalker) EvaluateScoped(ctx context.Context, conn driver.Conn, _ Sco
 	}
 	threshold := paramUint64(params, "bytes_threshold", r.BytesThreshold)
 	if threshold == 0 {
-		threshold = 1 << 30
+		threshold = DefaultHeavyTalkerBytes
 	}
 	const q = `
 SELECT IPv6NumToString(src_addr) AS src,

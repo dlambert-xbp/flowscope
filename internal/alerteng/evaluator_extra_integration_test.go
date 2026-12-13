@@ -816,3 +816,93 @@ func TestEvaluator_TopTalkerBaselineAnomaly_MultiplierOverride(t *testing.T) {
 		t.Fatalf("expected 1 violation with 1.5× override, got %d: %+v", len(violations), violations)
 	}
 }
+
+// insertSFlowRows writes sFlow rows for one (src,dst) pair with an
+// explicit sampling_rate. Rate 0 is what every sFlow row written before
+// migration 000026 reads: one sampled packet, never scaled.
+func insertSFlowRows(ctx context.Context, t *testing.T, conn driver.Conn, rate uint32, rows []fixtureFlow) {
+	t.Helper()
+	batch, err := conn.PrepareBatch(ctx, `INSERT INTO flows
+		(observed, exporter, src_addr, dst_addr, proto, bytes, packets, source, sampling_rate)`)
+	if err != nil {
+		t.Fatalf("prepare batch: %v", err)
+	}
+	for _, r := range rows {
+		if err := batch.Append(r.Observed, toIPv6Bytes(r.Exporter), toIPv6Bytes(r.SrcAddr), toIPv6Bytes(r.DstAddr),
+			uint8(6), r.Bytes, r.Packets, "sflow.v5", rate); err != nil {
+			t.Fatalf("append row: %v", err)
+		}
+	}
+	if err := batch.Send(); err != nil {
+		t.Fatalf("send batch: %v", err)
+	}
+}
+
+// TestEvaluator_TopTalkerBaselineAnomaly_IgnoresUnscaledSFlowBaseline:
+// sFlow rows from before the sampling rate was applied understate
+// traffic by that rate, so correctly scaled traffic in the current hour
+// would read as a spike against them. Any hour of a pair holding such
+// a row is left out whole, so an hour that spans the upgrade is not a
+// baseline either; a baseline of scaled rows still fires.
+func TestEvaluator_TopTalkerBaselineAnomaly_IgnoresUnscaledSFlowBaseline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now, thisHour := baselineAnchorPair()
+	const (
+		baselineBytes uint64 = 1_000_000_000
+		currentBytes  uint64 = 5_000_000_000
+	)
+	baseline := func(src, dst string) []fixtureFlow {
+		var out []fixtureFlow
+		for d := 1; d <= 6; d++ {
+			out = append(out, fixtureFlow{
+				Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(1 * time.Minute),
+				Exporter: "192.0.2.1", SrcAddr: src, DstAddr: dst, Bytes: baselineBytes, Packets: 100,
+			})
+		}
+		return out
+	}
+	current := func(src, dst string) []fixtureFlow {
+		return []fixtureFlow{{Observed: now, Exporter: "192.0.2.1", SrcAddr: src, DstAddr: dst, Bytes: currentBytes, Packets: 1000}}
+	}
+	// Pair A: baseline written before the migration (rate 0), current
+	// hour scaled. Must not fire.
+	insertSFlowRows(ctx, t, h.Conn, 0, baseline("198.51.100.1", "203.0.113.1"))
+	insertSFlowRows(ctx, t, h.Conn, 1024, current("198.51.100.1", "203.0.113.1"))
+	// Pair B: baseline and current hour both scaled. Must fire.
+	insertSFlowRows(ctx, t, h.Conn, 1024, baseline("198.51.100.2", "203.0.113.2"))
+	insertSFlowRows(ctx, t, h.Conn, 1024, current("198.51.100.2", "203.0.113.2"))
+	// Pair C: every baseline hour spans the upgrade — 1 GB of scaled
+	// rows next to one unscaled row. Counting only the scaled part
+	// would give a 1 GB baseline and fire at 5 GB; the mixed hours are
+	// left out instead. Must not fire.
+	insertSFlowRows(ctx, t, h.Conn, 1024, baseline("198.51.100.3", "203.0.113.3"))
+	mixed := baseline("198.51.100.3", "203.0.113.3")
+	for i := range mixed {
+		mixed[i].Bytes, mixed[i].Packets = 1500, 1
+	}
+	insertSFlowRows(ctx, t, h.Conn, 0, mixed)
+	insertSFlowRows(ctx, t, h.Conn, 1024, current("198.51.100.3", "203.0.113.3"))
+	// Pair D: scaled baseline, but the current hour still holds an
+	// unscaled row. The current hour is left out too. Must not fire.
+	insertSFlowRows(ctx, t, h.Conn, 1024, baseline("198.51.100.4", "203.0.113.4"))
+	insertSFlowRows(ctx, t, h.Conn, 1024, current("198.51.100.4", "203.0.113.4"))
+	insertSFlowRows(ctx, t, h.Conn, 0, []fixtureFlow{{Observed: now, Exporter: "192.0.2.1", SrcAddr: "198.51.100.4", DstAddr: "203.0.113.4", Bytes: 1500, Packets: 1}})
+
+	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation (the scaled-baseline pair), got %d: %+v", len(violations), violations)
+	}
+	if got := violations[0].Labels["src_addr"]; got != "198.51.100.2" {
+		t.Errorf("src_addr label = %q; want 198.51.100.2", got)
+	}
+}
