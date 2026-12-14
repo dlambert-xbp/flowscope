@@ -25,20 +25,89 @@ const DEFAULTS: EffectiveConfig = {
 
 let cached: EffectiveConfig = DEFAULTS
 
-// hydrateConfig fetches /api/config/effective with a short timeout so
-// a slow or down api can't block the SPA from rendering. On failure,
-// readers see DEFAULTS — every consumer must tolerate that.
-export async function hydrateConfig(): Promise<void> {
+// The last config the api gave this browser. A page load whose config
+// request fails or is slow starts from it, not from DEFAULTS: without
+// it a slow link showed every time in UTC although a zone was set.
+const STORAGE_KEY = 'flowscope.config'
+
+function readStored(): Partial<EffectiveConfig> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    const v: unknown = raw ? JSON.parse(raw) : null
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Partial<EffectiveConfig>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeStored(cfg: EffectiveConfig) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg))
+  } catch {
+    // storage unavailable: the next load starts from DEFAULTS
+  }
+}
+
+// How long the first paint waits for the config, and how long a retry
+// after that may take. The first is short so a slow api cannot hold the
+// page blank; the retries run behind the rendered app.
+export const BOOT_TIMEOUT_MS = 1500
+export const RETRY_TIMEOUT_MS = 15_000
+// Waits before each retry; the last one repeats until the api answers.
+export const RETRY_DELAYS_MS = [1000, 3000, 10_000, 30_000]
+
+type Listener = (cfg: EffectiveConfig) => void
+const listeners = new Set<Listener>()
+
+// onConfigChange calls fn when a config read after the first paint
+// differs from the one the page was drawn with. Returns the unsubscribe.
+export function onConfigChange(fn: Listener): () => void {
+  listeners.add(fn)
+  return () => listeners.delete(fn)
+}
+
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+async function load(timeoutMs: number): Promise<boolean> {
   try {
     const r = await fetch('/api/config/effective', {
-      signal: AbortSignal.timeout(750),
+      signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!r.ok) return
+    if (!r.ok) return false
     const body = (await r.json()) as Partial<EffectiveConfig>
     cached = { ...DEFAULTS, ...body }
+    writeStored(cached)
+    return true
   } catch {
-    // network error / timeout / abort — keep defaults
+    // network error / timeout / abort
+    return false
   }
+}
+
+function retry(attempt: number) {
+  if (retryTimer !== null) return
+  const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]
+  retryTimer = setTimeout(async () => {
+    retryTimer = null
+    const before = JSON.stringify(cached)
+    if (!(await load(RETRY_TIMEOUT_MS))) {
+      retry(attempt + 1)
+      return
+    }
+    if (JSON.stringify(cached) !== before) for (const fn of listeners) fn(cached)
+  }, delay)
+}
+
+// hydrateConfig fetches /api/config/effective with a short timeout so
+// a slow or down api can't block the SPA from rendering. On failure
+// readers see the config this browser last received (DEFAULTS on a
+// first visit) and the fetch is retried behind the app until it
+// succeeds; onConfigChange listeners hear of a late answer that changes
+// anything. Every consumer must still tolerate DEFAULTS.
+export async function hydrateConfig(): Promise<void> {
+  if (await load(BOOT_TIMEOUT_MS)) return
+  if (cached === DEFAULTS) cached = { ...DEFAULTS, ...readStored() }
+  retry(0)
 }
 
 export function getConfig(): EffectiveConfig {

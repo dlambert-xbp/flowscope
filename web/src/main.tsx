@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { App } from './App'
 import { AppConfirmProvider } from './components/ui/appConfirm'
 import { AppCrashed, ErrorBoundary } from './components/ui/ErrorBoundary'
-import { hydrateConfig } from './config'
+import { hydrateConfig, onConfigChange } from './config'
 import { TimeRangeProvider } from './timeRange'
 import './index.css'
 
@@ -27,10 +27,18 @@ const queryClient = new QueryClient({
 
 export { queryClient }
 
+// A config that arrives after the first paint (the request at boot
+// failed or timed out) is picked up the way a save in Settings >
+// General is: everything refetches and re-renders with it.
+onConfigChange(() => {
+  void queryClient.invalidateQueries()
+})
+
 // Hydrate effective config (display name, default theme, default
 // time range) before mounting so the first paint matches the
 // admin-configured defaults. The hydrator has its own timeout — if
-// the api is slow, fall through to hard-coded defaults.
+// the api is slow, fall through to the config this browser last saw
+// (hard-coded defaults on a first visit) and keep trying behind the app.
 hydrateConfig().finally(() => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
