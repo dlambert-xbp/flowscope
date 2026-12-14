@@ -1,7 +1,8 @@
 //go:build integration
 
-// Integration tests for ExportFlows and the Investigate query it shares
-// with QueryFlowsList.
+// Integration tests for the flow export (OpenFlowsExport, ExportFlows,
+// CountFlowsExport) and the Investigate query it shares with
+// QueryFlowsList.
 //
 // Run with:
 //
@@ -30,10 +31,10 @@ func TestExportFlows(t *testing.T) {
 	tr := store.AbsoluteRange(t0.Add(-time.Minute), t0.Add(time.Minute))
 	f := store.FlowFilter{Exporter: "192.0.2.1"}
 
-	collect := func(maxRows int, dir store.FlowsListDir) ([]time.Time, bool) {
+	collect := func(limit int, dir store.FlowsListDir) []time.Time {
 		t.Helper()
 		var got []time.Time
-		truncated, err := store.ExportFlows(ctx, h.Conn, tr, store.FlowsListSortObserved, dir, f, maxRows,
+		err := store.ExportFlows(ctx, h.Conn, tr, store.FlowsListSortObserved, dir, f, limit,
 			func(rf store.RecentFlow) error {
 				if rf.Exporter != "192.0.2.1" || rf.SrcAddr != "198.51.100.1" || rf.DstAddr != "203.0.113.1" {
 					t.Errorf("row addresses = %s %s %s", rf.Exporter, rf.SrcAddr, rf.DstAddr)
@@ -44,30 +45,58 @@ func TestExportFlows(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ExportFlows: %v", err)
 		}
-		return got, truncated
+		return got
 	}
 
 	t.Run("every row, in order", func(t *testing.T) {
-		got, truncated := collect(0, store.FlowsListDirAsc)
-		if len(got) != 4 || truncated || !got[0].Equal(t0) || !got[3].Equal(t0.Add(3*time.Second)) {
-			t.Errorf("rows = %v truncated = %v, want the 4 rows oldest first", got, truncated)
+		got := collect(0, store.FlowsListDirAsc)
+		if len(got) != 4 || !got[0].Equal(t0) || !got[3].Equal(t0.Add(3*time.Second)) {
+			t.Errorf("rows = %v, want the 4 rows oldest first", got)
 		}
 	})
-	t.Run("the cap truncates and says so", func(t *testing.T) {
-		got, truncated := collect(3, store.FlowsListDirDesc)
-		if len(got) != 3 || !truncated || !got[0].Equal(t0.Add(3*time.Second)) {
-			t.Errorf("rows = %v truncated = %v, want the newest 3 and truncated", got, truncated)
+	t.Run("a limit stops the export there", func(t *testing.T) {
+		got := collect(3, store.FlowsListDirDesc)
+		if len(got) != 3 || !got[0].Equal(t0.Add(3*time.Second)) {
+			t.Errorf("rows = %v, want the newest 3", got)
 		}
 	})
-	t.Run("exactly the cap is not truncated", func(t *testing.T) {
-		if got, truncated := collect(4, store.FlowsListDirDesc); len(got) != 4 || truncated {
-			t.Errorf("rows = %d truncated = %v, want 4 and not truncated", len(got), truncated)
+	t.Run("the count is the rows an export holds", func(t *testing.T) {
+		n, err := store.CountFlowsExport(ctx, h.Conn, tr, f)
+		if err != nil || n != 4 {
+			t.Errorf("count = %d, err = %v; want 4", n, err)
+		}
+		n, err = store.CountFlowsExport(ctx, h.Conn, tr, store.FlowFilter{Exporter: "192.0.2.99"})
+		if err != nil || n != 0 {
+			t.Errorf("count for an exporter with no flows = %d, err = %v; want 0", n, err)
+		}
+		if _, err := store.CountFlowsExport(ctx, h.Conn, tr, store.FlowFilter{Exporter: "not-an-ip"}); err == nil {
+			t.Error("count with a bad filter returned no error")
+		}
+	})
+	t.Run("closing an open export early stops it", func(t *testing.T) {
+		e, err := store.OpenFlowsExport(ctx, h.Conn, tr, store.FlowsListSortObserved, store.FlowsListDirAsc, f, 0)
+		if err != nil {
+			t.Fatalf("OpenFlowsExport: %v", err)
+		}
+		rf, ok, err := e.Next()
+		if err != nil || !ok || !rf.Observed.UTC().Equal(t0) {
+			t.Errorf("first row = %+v, ok = %v, err = %v; want the oldest row", rf, ok, err)
+		}
+		e.Close()
+		// The connection it held is free again.
+		if n, err := store.CountFlowsExport(ctx, h.Conn, tr, f); err != nil || n != 4 {
+			t.Errorf("after Close: count = %d, err = %v; want 4", n, err)
+		}
+	})
+	t.Run("a bad filter fails before the query", func(t *testing.T) {
+		if _, err := store.OpenFlowsExport(ctx, h.Conn, tr, store.FlowsListSortObserved, store.FlowsListDirAsc, store.FlowFilter{Exporter: "not-an-ip"}, 0); err == nil {
+			t.Error("OpenFlowsExport with a bad filter returned no error")
 		}
 	})
 	t.Run("an error from fn stops the export", func(t *testing.T) {
 		stop := errors.New("disk full")
 		calls := 0
-		_, err := store.ExportFlows(ctx, h.Conn, tr, store.FlowsListSortObserved, store.FlowsListDirAsc, f, 0,
+		err := store.ExportFlows(ctx, h.Conn, tr, store.FlowsListSortObserved, store.FlowsListDirAsc, f, 0,
 			func(store.RecentFlow) error {
 				calls++
 				return stop

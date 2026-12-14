@@ -216,17 +216,25 @@ func TestFlowQueries_LeaveOutHiddenSenders(t *testing.T) {
 		exportersAre("QueryFlowsList", got)
 
 		b, got = 0, nil
-		truncated, err := store.ExportFlows(ctx, conn, tr, store.FlowsListSortExporter, store.FlowsListDirAsc, store.FlowFilter{}, 1000,
+		err = store.ExportFlows(ctx, conn, tr, store.FlowsListSortExporter, store.FlowsListDirAsc, store.FlowFilter{}, 0,
 			func(r store.RecentFlow) error {
 				b += r.Bytes
 				got = append(got, r.Exporter)
 				return nil
 			})
-		if err != nil || truncated {
-			t.Fatalf("%s: ExportFlows: truncated = %v, err = %v", step, truncated, err)
+		if err != nil {
+			t.Fatalf("%s: ExportFlows: %v", step, err)
 		}
 		bytesIs("ExportFlows", b)
 		exportersAre("ExportFlows", got)
+
+		counted, err := store.CountFlowsExport(ctx, conn, tr, store.FlowFilter{})
+		if err != nil {
+			t.Fatalf("%s: CountFlowsExport: %v", step, err)
+		}
+		if counted != wantFlows {
+			t.Errorf("%s: CountFlowsExport = %d, want %d", step, counted, wantFlows)
+		}
 
 		recent, err := store.QueryRecentFlows(ctx, conn, 1000, store.FlowFilter{})
 		if err != nil {

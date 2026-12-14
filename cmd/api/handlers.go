@@ -58,6 +58,9 @@ type handlers struct {
 	scans *scanRegistry
 	// flowExports limits how many CSV exports run at once.
 	flowExports flowExportGate
+	// openFlowExport starts an export's query. nil outside tests: the
+	// export then reads h.conn (store.OpenFlowsExport).
+	openFlowExport flowExportOpener
 }
 
 // health is a minimal liveness probe used by Kubernetes / Container

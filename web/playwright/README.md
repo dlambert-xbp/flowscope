@@ -60,9 +60,12 @@ notice immediately if broken:
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
 8. A render crash stays inside its tab; Retry redraws it.
 9. Switching the theme repaints the page and redraws every chart.
-10. Flows → Investigate → export CSV downloads the filtered rows; a
-    file cut short at the export limit is named and noted as such, even
-    when it lands after the view has changed.
+10. Flows → Investigate → export CSV has no row limit: the button counts
+    the matching rows and shows that and an approximate size, asks first
+    above a million rows, then hands the file to the browser as a
+    download of its own (a form post, no token in the URL) holding the
+    filtered rows. A count that fails still offers the download, and a
+    download the api refuses shows its reason beside the button.
 11. Tables sort and resize: Investigate's in/out toggle moves the
     interface chip (URL and query follow), its headers re-sort on the
     server, a client-sorted table (Settings → Exporters) flips its rows,

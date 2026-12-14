@@ -404,16 +404,6 @@ export type FlowsListSort =
   | 'service'
 export type FlowsListDir = 'asc' | 'desc'
 
-// FlowsExport is one CSV file from api.exportFlowsCSV: rows data rows,
-// at most limit, and truncated when more flows matched than limit.
-export type FlowsExport = {
-  blob: Blob
-  filename: string
-  rows: number
-  limit: number
-  truncated: boolean
-}
-
 export type FlowTimeseriesPoint = {
   ts: string
   bytes: number
@@ -1140,20 +1130,16 @@ export const api = {
         filters,
       ),
     ),
-  // exportFlowsCSV fetches the Investigate rows for the same filters,
-  // range and order as flowsList, without paging, as a CSV file. The
-  // server caps the rows in a file and says whether more matched.
-  // Aborting signal cancels the request and the download.
-  exportFlowsCSV: async (
+  // flowsExportCount asks how many rows a CSV export of these filters
+  // and this range would hold. A failure rejects with an HttpError
+  // carrying the server's reason (a filter it cannot parse, say). For
+  // a trailing window the answer is for the moment it was asked.
+  flowsExportCount: async (
     filters: URLSearchParams,
     range: TimeRangeArg | undefined,
-    { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
     signal?: AbortSignal,
-  ): Promise<FlowsExport> => {
-    const url = withFilters(
-      `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
-      filters,
-    )
+  ): Promise<number> => {
+    const url = withFilters(`/api/flows/export/count?${timeQuery(range)}`, filters)
     const r = await fetch(url, {
       cache: 'no-store',
       headers: authHeaders(false),
@@ -1166,14 +1152,52 @@ export const api = {
       }
       throw new HttpError(await errorMessage(r), r.status)
     }
-    const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')
-    return {
-      blob: await r.blob(),
-      filename: name?.[1] ?? 'flowscope-flows.csv',
-      rows: Number(r.headers.get('X-Flowscope-Rows') ?? 0),
-      limit: Number(r.headers.get('X-Flowscope-Limit') ?? 0),
-      truncated: r.headers.get('X-Flowscope-Truncated') === 'true',
+    const body = (await r.json()) as { rows?: unknown }
+    if (typeof body.rows !== 'number') throw new Error('the count answer has no row count')
+    return body.rows
+  },
+  // startFlowsExport hands the CSV export (the Investigate rows for the
+  // same filters, range and order as flowsList, without paging and
+  // without a row limit) to the browser as a download of its own: the
+  // file goes from the network to disk and never through this page's
+  // memory, whatever its size.
+  //
+  // It posts a form into the frame named frameName. A file answer is
+  // saved by the browser and leaves the frame as it was; any other
+  // answer (the api refusing: busy, a bad filter, not signed in) loads
+  // in the frame as text, where the caller can read it, and the app
+  // itself is never navigated away.
+  //
+  // The session cookie travels with the post as with any same-origin
+  // request. A saved API token cannot go in a header here, and must
+  // not go in the URL (proxy logs and the browser's download list keep
+  // URLs), so it is sent as a form field in the body. The form is
+  // removed again at once.
+  startFlowsExport: (
+    filters: URLSearchParams,
+    range: TimeRangeArg | undefined,
+    { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
+    frameName: string,
+  ): void => {
+    const form = document.createElement('form')
+    form.method = 'POST'
+    form.action = withFilters(
+      `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
+      filters,
+    )
+    form.target = frameName
+    form.style.display = 'none'
+    const tok = settingsAuthToken()
+    if (tok) {
+      const field = document.createElement('input')
+      field.type = 'hidden'
+      field.name = 'auth_token'
+      field.value = tok
+      form.appendChild(field)
     }
+    document.body.appendChild(form)
+    form.submit()
+    form.remove()
   },
   flowsTimeseries: (
     filters: URLSearchParams,

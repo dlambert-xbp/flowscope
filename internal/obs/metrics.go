@@ -476,3 +476,26 @@ var (
 		},
 	)
 )
+
+// API metrics.
+var (
+	// FlowExportAbortedTotal counts flow CSV exports (GET or POST
+	// /api/flows/export.csv) that stopped after the download had begun.
+	// By then the status code is sent, so the api drops the connection
+	// and the browser reports a failed download instead of saving a
+	// short file. An export refused before its first byte answers with
+	// a JSON error and is not counted here. Reasons:
+	//
+	//	query        ClickHouse failed or timed out part-way
+	//	client_write the client stopped accepting the file (stalled past
+	//	             the write deadline, or the write failed)
+	//	client_gone  the client disconnected while the api was waiting
+	//	             on ClickHouse for more rows
+	FlowExportAbortedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_flow_export_aborted_total",
+			Help: "Flow CSV exports cut off after the download began, by reason (query, client_write, client_gone).",
+		},
+		[]string{"reason"},
+	)
+)
