@@ -191,7 +191,7 @@ Key endpoints (full list in `cmd/api/main.go`):
 
 - `GET /api/summary`, `/api/devices`, `/api/interfaces`, `/api/flows/recent`
 - `GET /api/top/talkers`, `/api/top/services`, `/api/top/protocols`, `/api/flows/timeseries`
-- `GET /api/flows/export.csv` — the Investigate rows as CSV, streamed from ClickHouse with no row limit (`limit=N` optional); a failure after the first byte drops the connection and counts in `flowscope_flow_export_aborted_total{reason}`. `GET /api/flows/export/count` says how many rows it would hold. The SPA starts it as a form `POST` so the browser saves the file itself
+- `GET /api/flows/export.csv` — the Investigate rows as CSV, streamed from ClickHouse with no row limit (`limit=N` optional). The headers go out with the first row or after 20 s, whichever is first, so a client is not left with no response while a large sort runs; a failure after that drops the connection and counts in `flowscope_flow_export_aborted_total{reason}`. The query's sort may spill up to 8 GiB to ClickHouse's disk (`store.FlowsExportMaxSpillBytes`) and fails past that. `GET /api/flows/export/count` says how many rows it would hold. The SPA starts it as a form `POST` so the browser saves the file itself
 - `GET /api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` — bucketed ingress/egress; response carries `"source"`, always `"counters"` today (`"gnmi"` and the `"flows"` fallback are not implemented)
 - `GET /api/alerts`, `POST /api/alerts/{id}/ack`, `POST /api/alerts/{id}/close`
 - `WS  /api/stream` — Overview metrics + live flow tail. Planned, not registered: the SPA polls (issue #84)

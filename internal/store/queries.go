@@ -1897,6 +1897,19 @@ func scanFlowsListRow(rows driver.Rows) (RecentFlow, error) {
 // (5 minutes for a whole result unless the context carries a deadline).
 const FlowsExportMaxDuration = 24 * time.Hour
 
+// FlowsExportMaxSpillBytes caps the temporary data one export query may
+// hold on ClickHouse's disk while it sorts. ClickHouse keeps its
+// temporary files on the data volume unless it is configured otherwise
+// and by default sets no cap, so the sort of a very large export could
+// otherwise fill the volume flows are stored on, and inserts and merges
+// would fail until the export ended. A query that reaches the cap fails
+// instead (an error status if that is within the api's wait for the
+// first row, a failed download after it). It is not a row limit: sorted
+// runs are compressed, and this much holds the sort of well over a
+// hundred million flows. An api replica runs at most two exports at a
+// time, so the most they hold together is twice this.
+const FlowsExportMaxSpillBytes = 8 << 30
+
 // flowsExportSettings are the ClickHouse settings of an export query.
 var flowsExportSettings = clickhouse.Settings{
 	// An export sorts every matching row, with no LIMIT to cut the sort
@@ -1907,6 +1920,8 @@ var flowsExportSettings = clickhouse.Settings{
 	// touch the disk, and is small beside the memory of any host that
 	// stores enough flows to exceed it.
 	"max_bytes_before_external_sort": int64(512 << 20),
+	// See FlowsExportMaxSpillBytes.
+	"max_temporary_data_on_disk_size_for_query": int64(FlowsExportMaxSpillBytes),
 	// The server gives up on a result the client has not read for
 	// send_timeout (5 minutes by default). Rows are read from
 	// ClickHouse only as fast as the browser takes the file, so a slow

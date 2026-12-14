@@ -222,9 +222,10 @@ type fakeExport struct {
 
 	failAt  int   // with failErr set: Next fails once failAt rows have been returned
 	failErr error // nil = never
-	// holdAt > 0: once holdAt rows have been returned, Next waits for
-	// hold to close, or fails with the context's error if that ends
-	// first.
+	// hold set: once holdAt rows have been returned (0 = before the
+	// first), Next waits for hold to close, or fails with the context's
+	// error if that ends first. A failure at the same row comes after
+	// the wait.
 	holdAt int
 	hold   chan struct{}
 	// holding, when set, is closed as that wait begins.
@@ -234,10 +235,7 @@ type fakeExport struct {
 }
 
 func (e *fakeExport) Next() (store.RecentFlow, bool, error) {
-	if e.failErr != nil && e.i == e.failAt {
-		return store.RecentFlow{}, false, e.failErr
-	}
-	if e.holdAt > 0 && e.i == e.holdAt {
+	if e.hold != nil && e.i == e.holdAt {
 		if e.holding != nil {
 			close(e.holding)
 			e.holding = nil
@@ -247,6 +245,9 @@ func (e *fakeExport) Next() (store.RecentFlow, bool, error) {
 		case <-e.ctx.Done():
 			return store.RecentFlow{}, false, e.ctx.Err()
 		}
+	}
+	if e.failErr != nil && e.i == e.failAt {
+		return store.RecentFlow{}, false, e.failErr
 	}
 	if e.i >= e.n {
 		return store.RecentFlow{}, false, nil
@@ -592,6 +593,115 @@ func TestFlowsExport_ClientGoneCancelsTheQuery(t *testing.T) {
 	case <-holding:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the export never reached its wait for more rows")
+	}
+	_ = conn.Close()
+
+	slotFree(t, h)
+	if !src.closed.Load() {
+		t.Error("the query was not closed")
+	}
+	if got := aborted("client_gone"); got != before+1 {
+		t.Errorf("aborted{client_gone} = %v, want %v", got, before+1)
+	}
+}
+
+// shortFirstRowWait makes the export send its headers after 50 ms
+// without a first row, for the length of one test.
+func shortFirstRowWait(t *testing.T) {
+	t.Helper()
+	prev := flowExportFirstRowWait
+	flowExportFirstRowWait = 50 * time.Millisecond
+	t.Cleanup(func() { flowExportFirstRowWait = prev })
+}
+
+// An export with no row limit sorts every row before ClickHouse returns
+// the first. A client or proxy sent nothing for that long gives up, so
+// the headers and the CSV header line go out after a bounded wait, and
+// the rows follow when the query has them.
+func TestFlowsExport_HeadersGoOutWhileTheQueryStillSorts(t *testing.T) {
+	shortFirstRowWait(t)
+	src := &fakeExport{n: 3, hold: make(chan struct{})} // held before its first row
+	srv, h, _ := exportServer(t, src, nil)
+
+	// Returns once the response headers are in: the query is still held.
+	resp, err := http.Get(srv.URL + "/api/flows/export.csv?window=5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(got, "attachment") {
+		t.Errorf("content disposition = %q, want an attachment", got)
+	}
+	br := bufio.NewReader(resp.Body)
+	line, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != strings.Join(flowExportColumns, ",") {
+		t.Fatalf("first line = %q (%v), want the CSV header before any row exists", line, err)
+	}
+	if src.closed.Load() {
+		t.Fatal("the query was closed while it was still working")
+	}
+	close(src.hold)
+	records, err := csv.NewReader(br).ReadAll()
+	if err != nil || len(records) != 3 {
+		t.Fatalf("%d rows after the header (err %v), want 3", len(records), err)
+	}
+	slotFree(t, h)
+}
+
+// Once the headers have gone out early, a query that then fails before
+// its first row can no longer answer with a status: the download is
+// broken off and counted, as for a failure part-way.
+func TestFlowsExport_FailureAfterEarlyHeadersBreaksTheDownload(t *testing.T) {
+	shortFirstRowWait(t)
+	before := aborted("query")
+	src := &fakeExport{n: 3, hold: make(chan struct{}), failErr: errors.New("clickhouse: temporary data limit exceeded")}
+	srv, h, _ := exportServer(t, src, nil)
+
+	resp, err := http.Get(srv.URL + "/api/flows/export.csv?window=5m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want the 200 sent while the query was working", resp.StatusCode)
+	}
+	close(src.hold)
+	body, err := io.ReadAll(resp.Body)
+	if err == nil {
+		t.Fatalf("the body ended cleanly after %d bytes: a failed export would pass for an empty file", len(body))
+	}
+	if bytes.Contains(body, []byte("temporary data")) {
+		t.Error("the error message was appended to the CSV")
+	}
+	slotFree(t, h)
+	if !src.closed.Load() {
+		t.Error("the query was not closed")
+	}
+	if got := aborted("query"); got != before+1 {
+		t.Errorf("aborted{query} = %v, want %v", got, before+1)
+	}
+}
+
+// A client that leaves after the early headers, while the query is
+// still working, cancels the query.
+func TestFlowsExport_ClientGoneAfterEarlyHeadersCancelsTheQuery(t *testing.T) {
+	shortFirstRowWait(t)
+	before := aborted("client_gone")
+	src := &fakeExport{n: 3, hold: make(chan struct{})} // never released
+	srv, h, _ := exportServer(t, src, nil)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("GET /api/flows/export.csv?window=5m HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil {
+		t.Fatalf("no response headers while the query was working: %v", err)
 	}
 	_ = conn.Close()
 

@@ -1071,6 +1071,9 @@ function presetToSeconds(p: string): number {
   }
 }
 
+// flowsExportSeq numbers the hidden frames of api.startFlowsExport.
+let flowsExportSeq = 0
+
 export const api = {
   summary: (range?: TimeRangeArg) =>
     getJSON<Summary>(`/api/summary?${timeQuery(range)}`),
@@ -1162,11 +1165,23 @@ export const api = {
   // file goes from the network to disk and never through this page's
   // memory, whatever its size.
   //
-  // It posts a form into the frame named frameName. A file answer is
-  // saved by the browser and leaves the frame as it was; any other
-  // answer (the api refusing: busy, a bad filter, not signed in) loads
-  // in the frame as text, where the caller can read it, and the app
-  // itself is never navigated away.
+  // It posts a form into a hidden frame made for this one export. A
+  // file answer is saved by the browser and leaves the frame as it was;
+  // any other answer (the api refusing: busy, a bad filter, not signed
+  // in) loads in the frame as text, which is handed to onRefused, and
+  // the app itself is never navigated away.
+  //
+  // The frame belongs to the document, not to the component that asked,
+  // and each export has its own. The request lives in its frame until
+  // the api answers, which for a large export is after ClickHouse has
+  // begun its sort: a frame that went away with a component (a tab
+  // switch, a collapsed panel) would cancel the export, and so would a
+  // second export posted into the same frame. A frame that got a file
+  // stays, empty, for the life of the page: nothing tells the page that
+  // a download began, so there is no safe moment to remove it. A frame
+  // that got a refusal is removed once read. Its one navigation
+  // replaces the frame's initial empty page, so the browser's Back
+  // button never steps through export answers.
   //
   // The session cookie travels with the post as with any same-origin
   // request. A saved API token cannot go in a header here, and must
@@ -1177,15 +1192,36 @@ export const api = {
     filters: URLSearchParams,
     range: TimeRangeArg | undefined,
     { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
-    frameName: string,
+    onRefused: (message: string) => void,
   ): void => {
+    const frame = document.createElement('iframe')
+    frame.name = `flows-export-${Date.now()}-${++flowsExportSeq}`
+    frame.title = 'flow export download'
+    frame.hidden = true
+    // The frame loads a document only when the api answered with
+    // something other than a file. The frame is same-origin, so its
+    // text can be read; a browser error page is not, and reads as null.
+    frame.addEventListener('load', () => {
+      let text: string | null = null
+      try {
+        const doc = frame.contentDocument
+        if (doc && doc.location.href === 'about:blank') return // the empty frame itself
+        text = doc?.body?.innerText ?? null
+      } catch {
+        text = null
+      }
+      frame.remove()
+      const message = (text ?? '').trim().replace(/\s+/g, ' ').slice(0, 300)
+      onRefused(message || 'the server did not answer the download request')
+    })
+    document.body.appendChild(frame)
     const form = document.createElement('form')
     form.method = 'POST'
     form.action = withFilters(
       `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
       filters,
     )
-    form.target = frameName
+    form.target = frame.name
     form.style.display = 'none'
     const tok = settingsAuthToken()
     if (tok) {

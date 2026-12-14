@@ -3,11 +3,9 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  useId,
   useRef,
   useState,
   type ReactNode,
-  type SyntheticEvent,
 } from 'react'
 import { api, fmt } from '../api'
 import type {
@@ -2249,6 +2247,24 @@ function exportRowsText(rows: number): string {
   return `${fmt.num(rows)} ${rows === 1 ? 'row' : 'rows'} · ${exportSizeText(rows)}`
 }
 
+// A refused export is reported by whichever ExportCSV is on screen. The
+// request belongs to the page, not to the component that started it
+// (api.startFlowsExport), so the answer can arrive after that component
+// has gone: the reason is then kept for the next one to show.
+let showExportRefusal: ((message: string) => void) | null = null
+let unshownExportRefusal: string | null = null
+
+function exportRefused(message: string) {
+  if (showExportRefusal) showExportRefusal(message)
+  else unshownExportRefusal = message
+}
+
+// EXPORT_STARTED_TEXT is the note once the request is with the browser.
+// The download is not in the browser's list yet: it appears when the
+// api sends its headers, which for a large export is some seconds on.
+const EXPORT_STARTED_TEXT =
+  'export started · the browser lists the download, and its progress, once the server answers'
+
 type ExportState =
   | { kind: 'idle' }
   // Asking the api how many rows match.
@@ -2257,8 +2273,8 @@ type ExportState =
   | { kind: 'confirming'; rows: number }
   // The count failed. The download is still on offer.
   | { kind: 'uncounted'; message: string }
-  // The request is with the browser. rows is null when it was started
-  // without a count.
+  // The request is with the browser, which saves the file when the api
+  // answers. rows is null when it was started without a count.
   | { kind: 'started'; rows: number | null }
   // The api answered the download request with a refusal.
   | { kind: 'refused'; message: string }
@@ -2274,8 +2290,10 @@ type ExportState =
 // count of the matching rows says what is about to be downloaded, shows
 // a bad filter as a message, and above EXPORT_CONFIRM_ROWS waits for a
 // yes. If the api turns the download itself down (another export is
-// running, say), its answer loads in the hidden frame the request was
-// aimed at and is shown here.
+// running, say), its reason is shown here (exportRefused).
+//
+// An export, once started, does not depend on this component: leaving
+// the view or starting another export does not cancel it.
 function ExportCSV({
   qs,
   range,
@@ -2289,25 +2307,38 @@ function ExportCSV({
 }) {
   const confirm = useAppConfirm()
   const [state, setState] = useState<ExportState>({ kind: 'idle' })
-  const frameName = `flows-export-${useId()}`
   // shape names the rows an export covers: filters, window and order.
   const shape = `${qs.toString()}|${JSON.stringify(range)}|${sort}|${dir}`
   const shapeRef = useRef(shape)
   // counting is the count request in flight, if any.
   const counting = useRef<AbortController | null>(null)
   // The note describes an export of the view as it was. When the view
-  // changes, a count still running is dropped and the note goes. A
-  // download already with the browser carries on there.
+  // changes, a count still running is dropped and the note goes. An
+  // export already started carries on.
   useEffect(() => {
+    if (shapeRef.current === shape) return // mounting: nothing to clear
     shapeRef.current = shape
     counting.current?.abort()
     counting.current = null
     setState({ kind: 'idle' })
   }, [shape])
   useEffect(() => () => counting.current?.abort(), [])
+  // Refusals come here while this is on screen, with one that arrived
+  // while nothing was.
+  useEffect(() => {
+    const show = (message: string) => setState({ kind: 'refused', message })
+    showExportRefusal = show
+    if (unshownExportRefusal !== null) {
+      show(unshownExportRefusal)
+      unshownExportRefusal = null
+    }
+    return () => {
+      if (showExportRefusal === show) showExportRefusal = null
+    }
+  }, [])
 
   const start = (rows: number | null) => {
-    api.startFlowsExport(qs, range, { sort, dir }, frameName)
+    api.startFlowsExport(qs, range, { sort, dir }, exportRefused)
     setState({ kind: 'started', rows })
   }
   const run = async () => {
@@ -2350,21 +2381,6 @@ function ExportCSV({
     }
     start(rows)
   }
-  // The frame loads a document only when the api answered with
-  // something other than a file. The frame is same-origin, so its text
-  // can be read; a browser error page is not, and reads as null.
-  const onFrameLoad = (e: SyntheticEvent<HTMLIFrameElement>) => {
-    let text: string | null = null
-    try {
-      const doc = e.currentTarget.contentDocument
-      if (doc && doc.location.href === 'about:blank') return // the empty frame itself
-      text = doc?.body?.innerText ?? null
-    } catch {
-      text = null
-    }
-    const message = (text ?? '').trim().replace(/\s+/g, ' ').slice(0, 300)
-    setState({ kind: 'refused', message: message || 'the server did not answer the download request' })
-  }
 
   const busy = state.kind === 'counting' || state.kind === 'confirming'
   return (
@@ -2377,7 +2393,7 @@ function ExportCSV({
       {state.kind === 'started' && (
         <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-faint">
           {state.rows !== null && `${exportRowsText(state.rows)} · `}
-          download handed to the browser · progress shows in its downloads
+          {EXPORT_STARTED_TEXT}
         </span>
       )}
       {state.kind === 'uncounted' && (
@@ -2411,13 +2427,6 @@ function ExportCSV({
       >
         {state.kind === 'counting' ? 'counting…' : 'export csv'}
       </button>
-      <iframe
-        name={frameName}
-        title="flow export download"
-        hidden
-        onLoad={onFrameLoad}
-        data-testid="flows-export-frame"
-      />
     </div>
   )
 }

@@ -8,9 +8,10 @@ import { recordConsoleErrors } from './helpers'
 // rows match and shows that and an approximate size; above a million
 // rows it asks before going on. The file is then a download of the
 // browser's own (a form posted into a hidden frame), named after the
-// window it covers, and the note says it was handed to the browser.
-// When the api turns the download down, its reason shows beside the
-// button and the app stays where it is.
+// window it covers, and the note says it was started. An export that
+// the api has not answered yet survives leaving the view and a second
+// export. When the api turns the download down, its reason shows beside
+// the button and the app stays where it is.
 //
 // CI seeds flows with cmd/synth before the suite runs; the first test
 // holds with or without matches. The others stub the count and the
@@ -64,7 +65,8 @@ async function openInvestigate(page: Page) {
   return button
 }
 
-const HANDED = 'download handed to the browser · progress shows in its downloads'
+const HANDED =
+  'export started · the browser lists the download, and its progress, once the server answers'
 
 test('investigate exports the filtered flows as CSV', async ({ page }) => {
   const errors = recordConsoleErrors(page)
@@ -279,5 +281,42 @@ test('a download the api refuses shows its reason and leaves the app in place', 
   // The note describes that attempt only until the view changes.
   await page.getByTestId('investigate-sort-bytes').click()
   await expect(page.getByTestId('flows-export-status')).toHaveCount(0)
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+test('an export the api has not answered yet survives another export and leaving the view', async ({
+  page,
+}) => {
+  const errors = recordConsoleErrors(page)
+  await page.route(COUNT, fulfilCount(12))
+  // The api answers an export only when ClickHouse has rows for it:
+  // both are held until the test lets them go.
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let exports = 0
+  await page.route(EXPORT, async (route) => {
+    exports++
+    await held
+    await fulfilFile(route)
+  })
+  const button = await openInvestigate(page)
+
+  // Two exports of the same view, the first still unanswered when the
+  // second starts, then away from Flows altogether.
+  await button.click()
+  await expect(page.getByTestId('flows-export-status')).toContainText(HANDED)
+  await expect.poll(() => exports).toBe(1)
+  await button.click()
+  await expect.poll(() => exports).toBe(2)
+  await page.getByTestId('tab-devices').click()
+  await expect(page.getByTestId('tab-panel-devices')).toBeVisible()
+  await expect(button).toHaveCount(0)
+
+  const downloads: string[] = []
+  page.on('download', (d) => downloads.push(d.suggestedFilename()))
+  release()
+  await expect.poll(() => downloads, { timeout: 10_000 }).toEqual([FILE_NAME, FILE_NAME])
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })

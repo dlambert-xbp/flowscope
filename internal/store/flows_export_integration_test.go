@@ -115,3 +115,43 @@ func TestExportFlows(t *testing.T) {
 		}
 	})
 }
+
+// An export's sort may spill to ClickHouse's disk, but only up to a
+// cap: past it the query fails instead of filling the volume flows are
+// stored on. Shrunk here so four rows spill and exceed it.
+func TestExportFlows_SpillIsCapped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
+	insertObserved(ctx, t, h.Conn, t0, t0.Add(time.Second), t0.Add(2*time.Second), t0.Add(3*time.Second))
+	tr := store.AbsoluteRange(t0.Add(-time.Minute), t0.Add(time.Minute))
+	f := store.FlowFilter{Exporter: "192.0.2.1"}
+	export := func() (int, error) {
+		n := 0
+		err := store.ExportFlows(ctx, h.Conn, tr, store.FlowsListSortObserved, store.FlowsListDirAsc, f, 0,
+			func(store.RecentFlow) error {
+				n++
+				return nil
+			})
+		return n, err
+	}
+
+	// Spilling alone changes nothing about the rows.
+	t.Cleanup(store.SetFlowsExportSettingForTest("max_bytes_before_external_sort", int64(1)))
+	if n, err := export(); err != nil || n != 4 {
+		t.Fatalf("export with a spilled sort: %d rows, err = %v; want 4", n, err)
+	}
+	// With no room to spill into, the query fails.
+	t.Cleanup(store.SetFlowsExportSettingForTest("max_temporary_data_on_disk_size_for_query", int64(1)))
+	if n, err := export(); err == nil {
+		t.Fatalf("export past the spill cap returned %d rows and no error", n)
+	}
+	// The connection is usable afterwards.
+	if n, err := store.CountFlowsExport(ctx, h.Conn, tr, f); err != nil || n != 4 {
+		t.Errorf("after the failed export: count = %d, err = %v; want 4", n, err)
+	}
+}

@@ -64,8 +64,10 @@ notice immediately if broken:
     the matching rows and shows that and an approximate size, asks first
     above a million rows, then hands the file to the browser as a
     download of its own (a form post, no token in the URL) holding the
-    filtered rows. A count that fails still offers the download, and a
-    download the api refuses shows its reason beside the button.
+    filtered rows. A count that fails still offers the download, a
+    download the api refuses shows its reason beside the button, and an
+    export the api has not answered yet survives a second export and
+    leaving the view.
 11. Tables sort and resize: Investigate's in/out toggle moves the
     interface chip (URL and query follow), its headers re-sort on the
     server, a client-sorted table (Settings → Exporters) flips its rows,

@@ -30,6 +30,18 @@ const flowExportsMax = 2
 // shorten it.
 var flowExportWriteTimeout = 2 * time.Minute
 
+// flowExportFirstRowWait is how long an export waits for its first row
+// before it sends the response headers and the CSV header line anyway.
+// An export with no row limit sorts every matching row before ClickHouse
+// returns the first, which for a large one takes minutes, and a client
+// or proxy that has been sent nothing by then gives up (Firefox after
+// 5 minutes, a front proxy after its own response timeout). Once the
+// headers are out the browser also lists the download. The price: a
+// query that fails later than this fails the download instead of
+// answering with a status and a message. A variable so tests can
+// shorten it.
+var flowExportFirstRowWait = 20 * time.Second
+
 // flowExportWriteChunk is how much of a file goes out under one write
 // deadline, and how much CSV is gathered before it is handed to
 // net/http.
@@ -246,13 +258,14 @@ func (h *handlers) flowsExportCount(w http.ResponseWriter, r *http.Request) {
 // out: the response is chunked and carries no row-count header
 // (/api/flows/export/count answers that beforehand).
 //
-// Errors come in two kinds. Until the first row has been read nothing
-// has been sent, so a bad filter, a busy api or a query ClickHouse
-// cannot run answers with a status code and an error message (JSON; plain
-// text for the form post, see flowExportError). After that
-// the 200 and part of the file are already with the client, so a
-// failure drops the connection (abortFlowExport): the client sees a
-// download that failed, never a short file that looks complete.
+// Errors come in two kinds. Nothing is sent until the first row has
+// been read or flowExportFirstRowWait has passed, whichever is first,
+// so a bad filter, a busy api or a query ClickHouse cannot run, or
+// gives up on within that wait, answers with a status code and an error
+// message (JSON; plain text for the form post, see flowExportError).
+// After that the 200 and the start of the file are already with the
+// client, so a failure drops the connection (abort, below): the client
+// sees a download that failed, never a short file that looks complete.
 func (h *handlers) flowsExport(w http.ResponseWriter, r *http.Request) {
 	// Who asked, on every log line below. The raw query string is never
 	// logged: the auth middleware accepts a token as ?auth_token=.
@@ -300,7 +313,12 @@ func (h *handlers) flowsExport(w http.ResponseWriter, r *http.Request) {
 		"filter", filter, "sort", sort, "dir", dir, "limit", limit, "file", name)
 
 	started := time.Now()
-	src, err := h.openExport(r.Context(), tr, sort, dir, filter, limit)
+	// The query's context ends with the request, and cancel ends it
+	// sooner when the client stops taking the file while the query is
+	// still working towards its first row.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	src, err := h.openExport(ctx, tr, sort, dir, filter, limit)
 	if err != nil {
 		log.Warn("flows export failed", "err", err)
 		flowExportError(w, r, http.StatusBadRequest, err.Error())
@@ -308,35 +326,17 @@ func (h *handlers) flowsExport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer src.Close()
 
-	// The first row before the first byte: a query that fails while
-	// ClickHouse is still reading and sorting (out of memory, no disk
-	// to spill to, timed out) can still answer with an error.
-	f, more, err := src.Next()
-	if err != nil {
-		if r.Context().Err() != nil {
-			log.Info("flows export: client went away before the first row",
-				"waited", time.Since(started).Round(time.Millisecond))
-			return
+	var (
+		body *flowExportBody
+		bw   *bufio.Writer
+		cw   *csv.Writer
+		rows int
+	)
+	defer func() {
+		if body != nil {
+			body.release()
 		}
-		log.Warn("flows export failed", "err", err)
-		flowExportError(w, r, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	hdr := w.Header()
-	hdr.Set("Content-Type", "text/csv; charset=utf-8")
-	hdr.Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	hdr.Set("Cache-Control", "no-store")
-	// Tell a reverse proxy in front not to collect the file before
-	// passing it on (nginx honours this; web/nginx.conf also says so).
-	hdr.Set("X-Accel-Buffering", "no")
-	body := newFlowExportBody(w)
-	defer body.release()
-	w.WriteHeader(http.StatusOK)
-	bw := bufio.NewWriterSize(body, flowExportWriteChunk)
-	cw := csv.NewWriter(bw)
-
-	rows := 0
+	}()
 	abort := func(reason string, err error) {
 		obs.FlowExportAbortedTotal.WithLabelValues(reason).Inc()
 		log.Warn("flows export aborted: connection dropped so the download fails",
@@ -349,8 +349,92 @@ func (h *handlers) flowsExport(w http.ResponseWriter, r *http.Request) {
 		// query is cancelled and the export slot released.
 		panic(http.ErrAbortHandler)
 	}
-	if err := cw.Write(flowExportColumns); err != nil {
-		abort("client_write", err)
+	// begin sends the 200 and puts the CSV header line in the write
+	// buffer. From here on an error can only be an abort.
+	begin := func() error {
+		hdr := w.Header()
+		hdr.Set("Content-Type", "text/csv; charset=utf-8")
+		hdr.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		hdr.Set("Cache-Control", "no-store")
+		// Tell a reverse proxy in front not to collect the file before
+		// passing it on (nginx honours this; web/nginx.conf also says so).
+		hdr.Set("X-Accel-Buffering", "no")
+		body = newFlowExportBody(w)
+		w.WriteHeader(http.StatusOK)
+		bw = bufio.NewWriterSize(body, flowExportWriteChunk)
+		cw = csv.NewWriter(bw)
+		return cw.Write(flowExportColumns)
+	}
+
+	// The first row is read on its own goroutine so the wait for it can
+	// be bounded. Only that goroutine touches src until its answer has
+	// been received from first, which every path below does before it
+	// returns or aborts.
+	type firstRow struct {
+		f    store.RecentFlow
+		more bool
+		err  error
+	}
+	first := make(chan firstRow, 1)
+	go func() {
+		f, more, err := src.Next()
+		first <- firstRow{f, more, err}
+	}()
+	var (
+		got   firstRow
+		early bool // the headers went out before the first row was read
+	)
+	wait := time.NewTimer(flowExportFirstRowWait)
+	select {
+	case got = <-first:
+		wait.Stop()
+	case <-wait.C:
+		// ClickHouse is still reading and sorting. Send the headers and
+		// the header line now, so the client and any proxy in front
+		// have a response to wait on (see flowExportFirstRowWait).
+		early = true
+		sendErr := begin()
+		if sendErr == nil {
+			cw.Flush()
+			sendErr = cw.Error()
+		}
+		if sendErr == nil {
+			sendErr = bw.Flush()
+		}
+		if sendErr == nil {
+			sendErr = body.finish()
+		}
+		if sendErr != nil {
+			cancel() // nobody is taking the file: stop the query
+		}
+		got = <-first
+		if sendErr != nil {
+			abort("client_write", sendErr)
+		}
+	}
+	f, more, err := got.f, got.more, got.err
+	if err != nil {
+		switch {
+		case early && r.Context().Err() != nil:
+			abort("client_gone", err)
+		case early:
+			abort("query", err)
+		case r.Context().Err() != nil:
+			log.Info("flows export: client went away before the first row",
+				"waited", time.Since(started).Round(time.Millisecond))
+			return
+		}
+		// Nothing has been sent: a query that failed this soon (out of
+		// memory, no room to spill its sort, refused) still answers
+		// with an error.
+		log.Warn("flows export failed", "err", err)
+		flowExportError(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !early {
+		if err := begin(); err != nil {
+			abort("client_write", err)
+		}
 	}
 	for more {
 		if err := cw.Write(flowCSVRecord(f)); err != nil {
