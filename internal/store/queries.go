@@ -625,6 +625,11 @@ type Device struct {
 	Exporter    string    `json:"exporter"`
 	SysName     string    `json:"sys_name"`     // populated from device_inventory when SNMP has walked
 	SysLocation string    `json:"sys_location"` // populated from device_inventory when SNMP has walked; left-rail uses it to group exporters by site
+	// SysObjectID and SysDescr are the latest walked sysObjectID and
+	// sysDescr from device_inventory: what the device list names the
+	// vendor and model from. Empty when SNMP has not walked the device.
+	SysObjectID string `json:"sys_object_id"`
+	SysDescr    string `json:"sys_descr"`
 	Flows       uint64    `json:"flows"`
 	Bytes       uint64    `json:"bytes"`
 	Packets     uint64    `json:"packets"`
@@ -685,6 +690,8 @@ WITH
     SELECT exporter,
            argMax(sys_name, polled_at)     AS sys_name,
            argMax(sys_location, polled_at) AS sys_location,
+           toString(argMax(sys_object_id, polled_at)) AS a_sys_object_id,
+           argMax(sys_descr, polled_at)     AS a_sys_descr,
            max(polled_at)                  AS last_polled
     FROM device_inventory
     WHERE polled_at >= now() - INTERVAL 7 DAY
@@ -728,6 +735,8 @@ SELECT
     a.exporter,
     ifNull(inv.sys_name, '')     AS sys_name,
     ifNull(inv.sys_location, '') AS sys_location,
+    ifNull(inv.a_sys_object_id, '') AS a_dev_object_id,
+    ifNull(inv.a_sys_descr, '')     AS a_dev_descr,
     ifNull(f.flows,   toUInt64(0)) AS flows,
     ifNull(f.bytes,   toUInt64(0)) AS bytes,
     ifNull(f.packets, toUInt64(0)) AS packets,
@@ -760,6 +769,7 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 		if err := rows.Scan(
 			&exporter,
 			&d.SysName, &d.SysLocation,
+			&d.SysObjectID, &d.SysDescr,
 			&d.Flows, &d.Bytes, &d.Packets,
 			&d.FirstSeen, &d.LastSeen,
 			&d.IfaceCount,
@@ -825,24 +835,29 @@ GROUP BY exporter`
 	}
 	d.Exporter = exporter.Unmap().String()
 
-	// Latest SNMP sys_name + sys_location + polled_at for this exporter.
+	// Latest SNMP sys_name, sys_location, sysObjectID, sysDescr and
+	// polled_at for this exporter.
 	// Non-fatal if SNMP has not yet walked.
 	const qn = `
 SELECT
     argMax(sys_name, polled_at)     AS sys_name,
     argMax(sys_location, polled_at) AS sys_location,
+    toString(argMax(sys_object_id, polled_at)) AS a_sys_object_id,
+    argMax(sys_descr, polled_at)     AS a_sys_descr,
     max(polled_at)                  AS last_polled
 FROM device_inventory
 WHERE polled_at >= now() - INTERVAL 7 DAY AND exporter = ?
 GROUP BY exporter`
 	hasInvRow := true
-	if err := conn.QueryRow(ctx, qn, expIP).Scan(&d.SysName, &d.SysLocation, &d.LastWalked); err != nil {
+	if err := conn.QueryRow(ctx, qn, expIP).Scan(&d.SysName, &d.SysLocation, &d.SysObjectID, &d.SysDescr, &d.LastWalked); err != nil {
 		if !isNoRows(err) {
 			return nil, fmt.Errorf("store: query device inventory: %w", err)
 		}
 		hasInvRow = false
 		d.SysName = ""
 		d.SysLocation = ""
+		d.SysObjectID = ""
+		d.SysDescr = ""
 	}
 
 	heard, hasHeardRow, err := ExporterLastHeard(ctx, conn, exporter)

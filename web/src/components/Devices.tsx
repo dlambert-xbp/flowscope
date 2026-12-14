@@ -1392,7 +1392,7 @@ function SpecRow({ d, i, range }: { d?: Device; i?: DeviceInventory; range: Time
   const winLabel = rangeLabel(range)
   const cells: { k: string; v: string; mono?: boolean }[] = [
     { k: 'address', v: d?.exporter ?? '—', mono: true },
-    { k: 'model', v: i ? formatModel(i.sys_object_id) : '—' },
+    { k: 'model', v: i ? formatModel(i.sys_object_id, i.sys_descr) : '—' },
     { k: 'snmp ifaces', v: i ? fmt.num(i.iface_count) : '—', mono: true },
     { k: 'flow ifaces', v: d ? fmt.num(d.iface_count) : '—', mono: true },
     { k: `volume · ${winLabel}`, v: d ? fmt.bytes(d.bytes) : '—' },

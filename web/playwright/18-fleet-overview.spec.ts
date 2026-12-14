@@ -6,8 +6,8 @@ import { recordConsoleErrors } from './helpers'
 // summarises the devices (counts by state, the few that need attention
 // and why, the few carrying the most traffic) and links into the
 // Devices tab's fleet table, which lists every device a page at a time
-// with filters, sort and page kept in the URL, and exports the
-// filtered rows as CSV. The rail lists at most 50 devices of a group
+// with each device's vendor and model, filters (a vendor among them),
+// sort and page kept in the URL, and exports the filtered rows as CSV. The rail lists at most 50 devices of a group
 // until asked for all of them.
 //
 // The device list, loss, alerts, the Discovered inbox and each
@@ -34,6 +34,8 @@ type Device = {
   iface_count: number
   last_walked: string
   last_heard?: string
+  sys_object_id?: string
+  sys_descr?: string
 }
 
 // device is one /api/devices row. heardAgoMs undefined = never heard
@@ -424,7 +426,7 @@ test('loss from a sender that is not a listed device is counted on overview and 
   const lines = (await readFile(await download.path(), 'utf8')).trimEnd().split('\r\n')
   expect(lines).toHaveLength(2)
   expect(lines[1]).toBe(
-    ',198.51.100.200,,not listed as a device,,,,,,10.0000,100,900,sflow 10.00% (100 gaps / 900 datagrams),,,',
+    ',198.51.100.200,,,,not listed as a device,,,,,,10.0000,100,900,sflow 10.00% (100 gaps / 900 datagrams),,,',
   )
 
   // With no filter it sits under both devices; a state or alert filter
@@ -448,11 +450,32 @@ const pad3 = (n: number) => String(n).padStart(3, '0')
 // are reporting. sw-001..040 are at Site A (sw-030 in a rack whose name
 // has a comma), sw-041..080 at Site B, the rest nowhere. sw-020 has a
 // name a spreadsheet would run as a formula.
+//
+// SNMP has read a sysObjectID and sysDescr from sw-001..070: sw-001..040
+// are Arista (sw-040 with a sysDescr that names no model), sw-041..060
+// Cisco, sw-061..069 Check Point, and sw-070 has an enterprise number
+// that is not a listed vendor's. The other 50 have none.
+const ARISTA_OID = '.1.3.6.1.4.1.30065.1.3011.7050.3741.48.2878.8'
+const ARISTA_DESCR = 'Arista Networks EOS version 4.31.2F running on an Arista Networks DCS-7050SX3-48YC8'
+const CISCO_DESCR = 'Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4a'
+const CHECKPOINT_DESCR = 'Linux gw-example 3.10.0-1160.15.2cpx86_64 #1 SMP x86_64'
+
+function walked(i: number): Pick<Device, 'sys_object_id' | 'sys_descr'> {
+  if (i < 40) return { sys_object_id: ARISTA_OID, sys_descr: ARISTA_DESCR }
+  if (i === 40) return { sys_object_id: ARISTA_OID, sys_descr: 'Arista Networks EOS' }
+  if (i <= 60) return { sys_object_id: '.1.3.6.1.4.1.9.1.2557', sys_descr: CISCO_DESCR }
+  if (i < 70) return { sys_object_id: '.1.3.6.1.4.1.2620.1.6.123.1.49', sys_descr: CHECKPOINT_DESCR }
+  if (i === 70) return { sys_object_id: '.1.3.6.1.4.1.99999.1.2', sys_descr: 'Example OS 1.0' }
+  return { sys_object_id: '', sys_descr: '' }
+}
 function bigFleet(location = (i: number) => (i === 30 ? 'Rack 3, Row B' : i <= 40 ? 'Site A' : i <= 80 ? 'Site B' : '')): Stubs {
   const devices: Device[] = []
   for (let i = 120; i >= 1; i--) {
     const heard = i % 10 === 0 ? i * HOUR : i === 118 || i === 119 ? undefined : 5_000
-    devices.push(device(`198.51.100.${i}`, i === 20 ? '=cmd|x' : `sw-${pad3(i)}`, i * 1000, heard, location(i)))
+    devices.push({
+      ...device(`198.51.100.${i}`, i === 20 ? '=cmd|x' : `sw-${pad3(i)}`, i * 1000, heard, location(i)),
+      ...walked(i),
+    })
   }
   return {
     devices,
@@ -551,7 +574,7 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
 
   // "reset view" clears the filter and the sort, in the URL too.
   await page.getByTestId('fleet-reset').click()
-  await expect(page).not.toHaveURL(/[?&]d(q|sort|dir|state|page|alerting|loss|attention)=/)
+  await expect(page).not.toHaveURL(/[?&]d(q|sort|dir|state|vendor|page|alerting|loss|attention)=/)
   await expect(rows).toHaveCount(50)
   await expect(page.getByTestId('fleet-reset')).toHaveCount(0)
 
@@ -674,7 +697,7 @@ test('fleet table: export csv writes the filtered rows, in order, safe to open i
   const text = await readFile(path, 'utf8')
   const lines = text.trimEnd().split('\r\n')
   expect(lines[0]).toBe(
-    'name,address,location,state,last_heard,flows,bytes,packets,interfaces,loss_pct,seq_gaps,datagrams,' +
+    'name,address,location,vendor,model,state,last_heard,flows,bytes,packets,interfaces,loss_pct,seq_gaps,datagrams,' +
       'loss_by_source,open_alerts,worst_alert_severity,last_snmp_walk',
   )
   // Every filtered row and no other, though the fleet has 120.
@@ -687,7 +710,8 @@ test('fleet table: export csv writes the filtered rows, in order, safe to open i
   // An alerting device: one alert, the worst a warning; no datagram
   // counts, so the loss cells are empty rather than zero.
   expect(records[0]).toEqual([
-    'sw-010', '198.51.100.10', 'Site A', 'down', heard(10), '1000', '10000', '2000', '4', '', '', '', '', '1', 'warning', '',
+    'sw-010', '198.51.100.10', 'Site A', 'Arista', 'DCS-7050SX3-48YC8', 'down', heard(10), '1000', '10000', '2000', '4',
+    '', '', '', '', '1', 'warning', '',
   ])
   // A name that starts a formula gets a leading apostrophe.
   expect(records[1][0]).toBe("'=cmd|x")
@@ -696,10 +720,117 @@ test('fleet table: export csv writes the filtered rows, in order, safe to open i
   expect(records[2][2]).toBe('Rack 3, Row B')
   expect(lines[3]).toContain('"Rack 3, Row B"')
   // Loss figures, when there are datagram counts.
-  expect(records[11].slice(9, 13)).toEqual(['0.0000', '0', '1000', 'sflow 0.00% (0 gaps / 1000 datagrams)'])
+  expect(records[11].slice(11, 15)).toEqual(['0.0000', '0', '1000', 'sflow 0.00% (0 gaps / 1000 datagrams)'])
   expectNoErrors(errors)
 })
 
+test('fleet table: vendor and model per device, a vendor filter kept in the URL, and both in the csv', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stub(page, bigFleet())
+  await page.goto('/?tab=devices&dsort=address&ddir=asc')
+  const rows = page.getByTestId('fleet-row')
+  const model = (n: number) => rows.nth(n).getByTestId('fleet-model')
+  await expect(rows).toHaveCount(50)
+
+  // Arista: the model the device names in its sysDescr; the family
+  // from its sysObjectID when the sysDescr names none. Cisco: the
+  // product its sysObjectID is listed as. The whole sysDescr is the
+  // cell's title.
+  await expect(name(page, 0)).toHaveText('sw-001')
+  await expect(model(0)).toHaveText('Arista DCS-7050SX3-48YC8')
+  await expect(model(0)).toHaveAttribute('title', ARISTA_DESCR)
+  await expect(model(39)).toHaveText('Arista 7050 series')
+  await expect(model(40)).toHaveText('Cisco Catalyst 9300')
+  await expect(model(40)).toHaveAttribute('title', CISCO_DESCR)
+
+  // The filter lists the vendors present, most devices first, and the
+  // devices of no known vendor last.
+  const vendor = page.getByTestId('fleet-vendor-filter')
+  await expect(vendor).toHaveValue('')
+  await expect(page.getByTestId('fleet-vendor-option')).toHaveText([
+    'Arista · 40',
+    'Cisco · 20',
+    'Check Point · 9',
+    'unknown vendor · 51',
+  ])
+
+  // Choosing one narrows the rows and is written to the URL.
+  await vendor.selectOption('Cisco')
+  await expect(page).toHaveURL(/dvendor=Cisco/)
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('20')
+  await expect(page.getByTestId('fleet-total-count')).toHaveText('120')
+  await expect(rows).toHaveCount(20)
+  await expect(name(page, 0)).toHaveText('sw-041')
+  await expect(model(0)).toHaveText('Cisco Catalyst 9300')
+  await expect(model(19)).toHaveText('Cisco Catalyst 9300')
+
+  // A vendor with no listed product is named alone.
+  await vendor.selectOption('Check Point')
+  await expect(page).toHaveURL(/dvendor=Check(\+|%20)Point/)
+  await expect(rows).toHaveCount(9)
+  await expect(model(0)).toHaveText('Check Point')
+  await expect(model(0)).toHaveAttribute('title', CHECKPOINT_DESCR)
+
+  // No vendor: an enterprise number that is not listed (sw-070), and
+  // the 50 SNMP has not walked.
+  await vendor.selectOption('unknown')
+  await expect(page).toHaveURL(/dvendor=unknown/)
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('51')
+  await expect(name(page, 0)).toHaveText('sw-070')
+  await expect(model(0)).toHaveText('—')
+  await expect(model(0)).toHaveAttribute('title', 'Example OS 1.0')
+  await expect(model(1)).toHaveText('—')
+  await expect(model(1)).toHaveAttribute('title', 'SNMP has not walked this device')
+
+  // The filter stacks with the others, and "reset view" clears it.
+  await vendor.selectOption('Arista')
+  await page.getByTestId('fleet-state-down').click()
+  await expect(page).toHaveURL(/dvendor=Arista/)
+  await expect(rows).toHaveCount(4)
+  await page.getByTestId('fleet-reset').click()
+  await expect(page).not.toHaveURL(/[?&]dvendor=/)
+  await expect(vendor).toHaveValue('')
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('120')
+
+  // The text filter matches vendor and model too.
+  await page.getByTestId('fleet-filter-text').fill('dcs-7050')
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('39')
+  await page.getByTestId('fleet-filter-text').fill('catalyst')
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('20')
+  await page.getByTestId('fleet-filter-text').fill('arista')
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('40')
+  await page.getByTestId('fleet-filter-text').fill('')
+
+  // The column sorts over every row; devices with no model sort last
+  // either way.
+  const table = page.getByTestId('fleet-table')
+  await table.getByTestId('sort-model').click()
+  await expect(page).toHaveURL(/dsort=model&ddir=asc/)
+  await expect(model(0)).toHaveText('Arista 7050 series')
+  await expect(model(1)).toHaveText('Arista DCS-7050SX3-48YC8')
+  await table.getByTestId('sort-model').click()
+  await expect(page).toHaveURL(/dsort=model&ddir=desc/)
+  await expect(model(0)).toHaveText('Cisco Catalyst 9300')
+  await page.getByTestId('fleet-next').click()
+  await page.getByTestId('fleet-next').click()
+  await expect(model(19)).toHaveText('—')
+
+  // A link with a vendor restores it, and the export carries vendor
+  // and model for the rows it filters to.
+  await page.goto('/?tab=devices&dvendor=Cisco&dsort=address&ddir=asc')
+  await expect(vendor).toHaveValue('Cisco')
+  await expect(rows).toHaveCount(20)
+  const [download] = await Promise.all([page.waitForEvent('download'), page.getByTestId('fleet-export-csv').click()])
+  await expect(page.getByTestId('fleet-export-status')).toHaveText('exported 20 devices')
+  const lines = (await readFile(await download.path(), 'utf8')).trimEnd().split('\r\n')
+  expect(lines[0].startsWith('name,address,location,vendor,model,state,')).toBe(true)
+  expect(lines).toHaveLength(21)
+  const records = lines.slice(1).map(parseCSVLine)
+  expect(records[0].slice(0, 6)).toEqual(['sw-041', '198.51.100.41', 'Site B', 'Cisco', 'Catalyst 9300', 'reporting'])
+  expect(records.map((r) => r[3])).toEqual(Array.from({ length: 20 }, () => 'Cisco'))
+  expect(records.map((r) => r[4])).toEqual(Array.from({ length: 20 }, () => 'Catalyst 9300'))
+  expectNoErrors(errors)
+})
 /* ---------------------------------- Rail ---------------------------------- */
 
 test('devices rail: a group lists 50 devices until asked for all, and its filter searches every device', async ({ page }) => {
