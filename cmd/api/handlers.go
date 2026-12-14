@@ -41,6 +41,9 @@ type handlers struct {
 	ingestHealthURL  string
 	ingestHealthHTTP *http.Client
 	rdns             *rdns.Cache
+	// authz is the gate configuration the routes were mounted with.
+	// Read-only after startup; /api/config/effective reports its mode.
+	authz authz.Config
 	// auth carries the OIDC login-flow collaborators (Phase 2). The
 	// signer is nil when FLOWSCOPE_SESSION_KEY_REF is unset — in that
 	// case the /auth/* endpoints return 503 and the session-source on

@@ -13,6 +13,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// API metrics.
+var (
+	// APIUnauthRequestsTotal counts requests the api let through
+	// without a credential: FLOWSCOPE_AUTH_MODE=open and no shared
+	// token, active API token or OIDC session key configured (the
+	// "unauth-bypass" subject in internal/authz). It stays at zero in
+	// the default "required" mode. A rising value means the API is
+	// serving unauthenticated traffic.
+	APIUnauthRequestsTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_unauth_requests_total",
+			Help: "Requests served without authentication because FLOWSCOPE_AUTH_MODE=open and no credential is configured.",
+		},
+	)
+)
+
 // Listener / receiver metrics.
 var (
 	// UDPPacketsReceived counts datagrams accepted from the kernel

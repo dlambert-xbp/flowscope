@@ -2,6 +2,7 @@ import { dateTime } from './lib/time'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt } from './api'
+import { getConfig } from './config'
 import {
   Overview,
   TONE_TEXT,
@@ -339,6 +340,11 @@ function Strip() {
       : fixed
         ? 'paused'
         : 'live'
+  // Persistent marker while the api serves requests unauthenticated
+  // (open mode, no credential configured). Read once: the config is
+  // hydrated before React mounts, so it changes only on a page load.
+  const cfg = getConfig()
+  const authOpen = cfg.auth_mode === 'open' && cfg.auth_open
   const statusDot =
     status === 'error'
       ? 'bg-crit'
@@ -386,6 +392,15 @@ function Strip() {
       )}
       <Pair label="ch lag" {...chLag} />
       <div className="ml-auto flex items-center gap-6">
+        {authOpen && (
+          <span
+            className="text-warn text-[10px] uppercase tracking-[0.08em]"
+            title="FLOWSCOPE_AUTH_MODE=open and no shared token, API token or OIDC session key is configured: anyone who can reach this address can read and change everything. Requests served this way are counted in flowscope_api_unauth_requests_total."
+            data-testid="auth-open-marker"
+          >
+            API open · no authentication
+          </span>
+        )}
         <span className="text-text" data-testid="strip-clock">{now}</span>
       </div>
     </div>

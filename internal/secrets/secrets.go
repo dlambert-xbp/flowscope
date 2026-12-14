@@ -175,6 +175,34 @@ func ResolveSessionKey(ctx context.Context) (string, error) {
 	return "", nil
 }
 
+// ResolveAuthToken is the convenience entry point for the shared API
+// token cmd/api checks X-Auth-Token against. Same order as
+// ResolveSNMPMaster and ResolveSessionKey: FLOWSCOPE_AUTH_TOKEN_REF
+// (any backend) is preferred; plaintext FLOWSCOPE_AUTH_TOKEN is still
+// accepted with a deprecation warning; ("", nil) when neither is set
+// (no shared token — minted API tokens and OIDC sessions still work).
+//
+// If FLOWSCOPE_AUTH_TOKEN_REF is set but cannot be resolved the error
+// is returned and the plaintext variable is NOT used instead: starting
+// with a different token than the operator configured would be a
+// silent failure.
+func ResolveAuthToken(ctx context.Context) (string, error) {
+	if ref := os.Getenv("FLOWSCOPE_AUTH_TOKEN_REF"); ref != "" {
+		v, err := Resolve(ctx, ref)
+		if err != nil {
+			return "", fmt.Errorf("FLOWSCOPE_AUTH_TOKEN_REF resolve: %w", err)
+		}
+		return v, nil
+	}
+	if v := os.Getenv("FLOWSCOPE_AUTH_TOKEN"); v != "" {
+		slog.Warn("FLOWSCOPE_AUTH_TOKEN is deprecated; set FLOWSCOPE_AUTH_TOKEN_REF=env:FLOWSCOPE_AUTH_TOKEN (or file:/path, kv:https://...) instead",
+			"fp", Fingerprint(v),
+		)
+		return v, nil
+	}
+	return "", nil
+}
+
 // ResolveSNMPMaster is the convenience entry point for cmd/snmp,
 // cmd/alert and cmd/api. It implements the documented fallback order:
 //

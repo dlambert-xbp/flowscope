@@ -37,7 +37,7 @@ go run ./cmd/ingest
 `cmd/api` requires a `FLOWSCOPE_CLICKHOUSE_DSN`; without one it exits immediately. For dev, point it at the compose ClickHouse:
 
 ```bash
-FLOWSCOPE_CLICKHOUSE_DSN=clickhouse://flowscope:flowscope@localhost:9000/flowscope go run ./cmd/api
+FLOWSCOPE_AUTH_MODE=open FLOWSCOPE_CLICKHOUSE_DSN=clickhouse://flowscope:flowscope@localhost:9000/flowscope go run ./cmd/api
 ```
 
 `cmd/synth` is standalone — it just sends UDP packets and doesn't care whether anything receives them:

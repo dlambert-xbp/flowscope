@@ -397,6 +397,13 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Set after the app_settings loop so a stored row can never
+	// override them. auth_mode is FLOWSCOPE_AUTH_MODE as configured;
+	// auth_open is whether a request without a credential is let
+	// through right now (open mode AND no credential configured) —
+	// the SPA shows its "API open" marker on that.
+	out["auth_mode"] = string(h.authz.EffectiveMode())
+	out["auth_open"] = h.authz.Open(r.Context())
 	writeJSON(w, http.StatusOK, out)
 }
 

@@ -50,8 +50,21 @@ spec:
             - name: FLOWSCOPE_INGEST_HEALTH_URL
               value: "http://{{ include "flowscope.fullname" . }}-ingest-metrics:9100/health/ingest"
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
+            # Auth gate: "required" (chart default) makes the api
+            # refuse to start with no credential source; see
+            # api.auth in values.yaml.
+            - name: FLOWSCOPE_AUTH_MODE
+              value: {{ .Values.api.auth.mode | quote }}
+            {{- if .Values.api.auth.tokenRef }}
+            - name: FLOWSCOPE_AUTH_TOKEN_REF
+              value: {{ .Values.api.auth.tokenRef | quote }}
+            {{- else if .Values.api.authToken.secretName }}
+            - name: FLOWSCOPE_AUTH_TOKEN_REF
+              value: "env:FLOWSCOPE_AUTH_TOKEN"
+            {{- end }}
             {{- if .Values.api.authToken.secretName }}
-            # Shared X-Auth-Token, read by cmd/api as a plain env var.
+            # Shared X-Auth-Token from a K8s Secret, read through the
+            # env: ref above.
             - name: FLOWSCOPE_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:

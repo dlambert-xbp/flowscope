@@ -9,8 +9,9 @@ import { defineConfig, devices } from '@playwright/test'
 // runner. Locally, the dev's expected to do the same.
 //
 // v1 scope (TASKS.md #18): seven smoke scenarios against the
-// auth-bypass compose stack (no FLOWSCOPE_AUTH_TOKEN set → empty
-// api_tokens table → unauth-bypass fires, every request passes).
+// auth-bypass compose stack (docker-compose.yml sets
+// FLOWSCOPE_AUTH_MODE=open and no shared token → empty api_tokens
+// table → unauth-bypass fires, every request passes).
 // Auth-on variants are deferred.
 //
 // One chromium project for v1. Firefox / WebKit can land later

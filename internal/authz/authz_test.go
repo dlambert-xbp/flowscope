@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
 
@@ -85,7 +87,7 @@ func req(token string) *http.Request {
 }
 
 func TestNoAuthConfiguredFallsThrough(t *testing.T) {
-	cfg := Config{}
+	cfg := Config{Mode: ModeOpen}
 	mw := cfg.RequireWrite()(okHandler(t, "unauth-bypass"))
 	w := httptest.NewRecorder()
 	mw.ServeHTTP(w, req(""))
@@ -210,7 +212,7 @@ func readReq(token string) *http.Request {
 }
 
 func TestRequireReadNoAuthFallsThrough(t *testing.T) {
-	cfg := Config{}
+	cfg := Config{Mode: ModeOpen}
 	mw := cfg.RequireRead()(okHandler(t, "unauth-bypass"))
 	w := httptest.NewRecorder()
 	mw.ServeHTTP(w, readReq(""))
@@ -353,7 +355,7 @@ func TestRequireReadAcceptsAllScopes(t *testing.T) {
 // 401 on every request.
 func TestBypassFiresWhenTokensStoreIsEmpty(t *testing.T) {
 	tk := &fakeTokens{activeCount: 0}
-	cfg := Config{Tokens: tk}
+	cfg := Config{Mode: ModeOpen, Tokens: tk}
 	mw := cfg.RequireRead()(okHandler(t, "unauth-bypass"))
 	w := httptest.NewRecorder()
 	mw.ServeHTTP(w, readReq(""))
@@ -441,7 +443,7 @@ func TestBypassFailsClosedOnCountError(t *testing.T) {
 // TestNoAuthConfiguredFallsThrough case explicitly with the new code
 // path going through bypassActive.
 func TestBypassFiresWhenTokensStoreIsNil(t *testing.T) {
-	cfg := Config{} // both fields zero
+	cfg := Config{Mode: ModeOpen} // no token, no store
 	mw := cfg.RequireRead()(okHandler(t, "unauth-bypass"))
 	w := httptest.NewRecorder()
 	mw.ServeHTTP(w, readReq(""))
@@ -496,6 +498,170 @@ func TestSharedTokenPrefixRejected(t *testing.T) {
 		mw.ServeHTTP(w, readReq(bad))
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("token %q: status = %d, want 401", bad, w.Code)
+		}
+	}
+}
+
+/* --------------------- auth mode: open | required --------------------- */
+
+func TestParseMode(t *testing.T) {
+	for in, want := range map[string]Mode{
+		"":           ModeRequired, // unset = fail closed
+		"required":   ModeRequired,
+		"open":       ModeOpen,
+		" open ":     ModeOpen,
+		"required\n": ModeRequired,
+	} {
+		got, err := ParseMode(in)
+		if err != nil || got != want {
+			t.Errorf("ParseMode(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"Open", "REQUIRED", "off", "none", "true", "0", "opn"} {
+		if got, err := ParseMode(bad); err == nil {
+			t.Errorf("ParseMode(%q) = %q, nil; want an error", bad, got)
+		}
+	}
+}
+
+// The zero Mode must behave as required: a Config built without a Mode
+// (a test, a future caller) fails closed.
+func TestZeroModeIsRequired(t *testing.T) {
+	if got := (Config{}).EffectiveMode(); got != ModeRequired {
+		t.Fatalf("EffectiveMode() of zero Config = %q, want %q", got, ModeRequired)
+	}
+	if (Config{}).Open(context.Background()) {
+		t.Fatal("zero Config must not be open")
+	}
+}
+
+// Required mode with no credential source at all: every scope gets 401
+// with or without a (necessarily invalid) token, the handler never
+// runs, and nothing is counted as a bypass.
+func TestRequiredModeNeverBypasses(t *testing.T) {
+	shapes := map[string]Config{
+		"zero mode, nil store":   {},
+		"required, nil store":    {Mode: ModeRequired},
+		"required, empty store":  {Mode: ModeRequired, Tokens: &fakeTokens{activeCount: 0}},
+		"required, store errors": {Mode: ModeRequired, Tokens: &fakeTokens{countErr: errors.New("clickhouse down")}},
+	}
+	for name, cfg := range shapes {
+		for scope, wrap := range map[string]func() func(http.Handler) http.Handler{
+			"read": cfg.RequireRead, "write": cfg.RequireWrite, "admin": cfg.RequireAdmin,
+		} {
+			for _, token := range []string{"", "guess"} {
+				before := testutil.ToFloat64(obs.APIUnauthRequestsTotal)
+				mw := wrap()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Errorf("%s/%s: handler must not run in required mode", name, scope)
+				}))
+				w := httptest.NewRecorder()
+				mw.ServeHTTP(w, readReq(token))
+				if w.Code != http.StatusUnauthorized {
+					t.Errorf("%s/%s token=%q: status = %d, want 401", name, scope, token, w.Code)
+				}
+				if got := testutil.ToFloat64(obs.APIUnauthRequestsTotal) - before; got != 0 {
+					t.Errorf("%s/%s: bypass counter moved by %v in required mode", name, scope, got)
+				}
+			}
+		}
+	}
+}
+
+// Required mode still accepts every real credential.
+func TestRequiredModeAcceptsCredentials(t *testing.T) {
+	cfg := Config{Mode: ModeRequired, SharedToken: "shared-secret"}
+	w := httptest.NewRecorder()
+	cfg.RequireAdmin()(okHandler(t, "shared")).ServeHTTP(w, req("shared-secret"))
+	if w.Code != http.StatusNoContent {
+		t.Errorf("shared token: status = %d, want 204", w.Code)
+	}
+
+	tk := &fakeTokens{plain: "fls_x", scope: "read", id: uuid.New(), activeCount: 1}
+	cfg = Config{Mode: ModeRequired, Tokens: tk}
+	w = httptest.NewRecorder()
+	cfg.RequireRead()(okHandler(t, "token")).ServeHTTP(w, readReq("fls_x"))
+	if w.Code != http.StatusNoContent {
+		t.Errorf("api token: status = %d, want 204", w.Code)
+	}
+
+	cfg = Config{Mode: ModeRequired, Sessions: &fakeSession{sub: Subject{Source: "session", Actor: "alice", Scope: "admin"}}}
+	w = httptest.NewRecorder()
+	cfg.RequireRead()(okHandler(t, "session")).ServeHTTP(w, readReq(""))
+	if w.Code != http.StatusNoContent {
+		t.Errorf("session: status = %d, want 204", w.Code)
+	}
+}
+
+// Open mode counts every request it lets through, and only those.
+func TestOpenModeCountsBypassedRequests(t *testing.T) {
+	cfg := Config{Mode: ModeOpen, Tokens: &fakeTokens{activeCount: 0}}
+	before := testutil.ToFloat64(obs.APIUnauthRequestsTotal)
+	for i := 0; i < 3; i++ {
+		w := httptest.NewRecorder()
+		cfg.RequireRead()(okHandler(t, "unauth-bypass")).ServeHTTP(w, readReq(""))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+	}
+	if got := testutil.ToFloat64(obs.APIUnauthRequestsTotal) - before; got != 3 {
+		t.Errorf("bypass counter moved by %v, want 3", got)
+	}
+
+	// Open mode with a credential configured is as strict as required:
+	// no bypass, nothing counted.
+	strict := map[string]Config{
+		"shared token":  {Mode: ModeOpen, SharedToken: "shared-secret"},
+		"active token":  {Mode: ModeOpen, Tokens: &fakeTokens{activeCount: 1}},
+		"sessions":      {Mode: ModeOpen, Sessions: &fakeSession{err: ErrSessionInvalid}},
+		"store failure": {Mode: ModeOpen, Tokens: &fakeTokens{countErr: errors.New("clickhouse down")}},
+	}
+	for name, cfg := range strict {
+		before := testutil.ToFloat64(obs.APIUnauthRequestsTotal)
+		if cfg.Open(context.Background()) {
+			t.Errorf("%s: Open() = true, want false", name)
+		}
+		mw := cfg.RequireRead()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("%s: handler must not run", name)
+		}))
+		w := httptest.NewRecorder()
+		mw.ServeHTTP(w, readReq(""))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want 401", name, w.Code)
+		}
+		if got := testutil.ToFloat64(obs.APIUnauthRequestsTotal) - before; got != 0 {
+			t.Errorf("%s: bypass counter moved by %v", name, got)
+		}
+	}
+}
+
+func TestValidateStartup(t *testing.T) {
+	countErr := errors.New("clickhouse down")
+	cases := []struct {
+		name    string
+		cfg     Config
+		wantErr error // nil = must start
+	}{
+		{"open, nothing configured", Config{Mode: ModeOpen}, nil},
+		{"open, store errors", Config{Mode: ModeOpen, Tokens: &fakeTokens{countErr: countErr}}, nil},
+		{"required, nothing configured", Config{Mode: ModeRequired}, ErrNoCredentialSource},
+		{"zero mode, nothing configured", Config{}, ErrNoCredentialSource},
+		{"required, empty token store", Config{Mode: ModeRequired, Tokens: &fakeTokens{activeCount: 0}}, ErrNoCredentialSource},
+		{"required, shared token", Config{Mode: ModeRequired, SharedToken: "s"}, nil},
+		{"required, shared token, store errors", Config{Mode: ModeRequired, SharedToken: "s", Tokens: &fakeTokens{countErr: countErr}}, nil},
+		{"required, sessions", Config{Mode: ModeRequired, Sessions: &fakeSession{err: ErrSessionInvalid}}, nil},
+		{"required, active api token", Config{Mode: ModeRequired, Tokens: &fakeTokens{activeCount: 2}}, nil},
+		{"required, store errors", Config{Mode: ModeRequired, Tokens: &fakeTokens{countErr: countErr}}, countErr},
+	}
+	for _, tc := range cases {
+		err := tc.cfg.ValidateStartup(context.Background())
+		if tc.wantErr == nil {
+			if err != nil {
+				t.Errorf("%s: ValidateStartup = %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, tc.wantErr) {
+			t.Errorf("%s: ValidateStartup = %v, want %v", tc.name, err, tc.wantErr)
 		}
 	}
 }

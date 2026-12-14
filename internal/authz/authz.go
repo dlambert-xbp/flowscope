@@ -16,22 +16,65 @@
 //     handlers receive token metadata via Subject(ctx) so the audit
 //     log can record who acted.
 //
-// Any mode counts as authenticated. When none of the three is
-// configured the middleware permits all requests but stamps
-// subject="unauth-bypass" so audit rows make the gap visible. Phase 2
-// makes the gate strict.
+// Any of the three counts as authenticated. What happens to a request
+// that carries no valid credential is decided by Config.Mode:
+//
+//   - ModeRequired (the default, and the zero value): 401. There is no
+//     bypass, and cmd/api refuses to start when no credential source
+//     exists at all (see Config.ValidateStartup).
+//
+//   - ModeOpen (FLOWSCOPE_AUTH_MODE=open, an explicit opt-in): while
+//     no credential source is configured the middleware permits all
+//     requests, stamps subject="unauth-bypass" so audit rows make the
+//     gap visible, and counts each one in
+//     flowscope_api_unauth_requests_total. As soon as a shared token,
+//     an active API token or OIDC sessions exist, the gate is as
+//     strict as in ModeRequired.
 package authz
 
 import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
+
+// Mode says what the middleware does with a request that carries no
+// valid credential. The zero value behaves as ModeRequired, so a
+// Config built without a Mode fails closed.
+type Mode string
+
+const (
+	// ModeRequired rejects every request without a valid credential.
+	ModeRequired Mode = "required"
+	// ModeOpen lets requests through while no credential source is
+	// configured (the unauth-bypass). Opt-in only.
+	ModeOpen Mode = "open"
+)
+
+// ParseMode maps the FLOWSCOPE_AUTH_MODE value to a Mode. An empty
+// (unset) value is ModeRequired. Anything other than "open" or
+// "required" is an error, so a typo stops the api at startup instead
+// of silently choosing a mode.
+func ParseMode(s string) (Mode, error) {
+	switch strings.TrimSpace(s) {
+	case "", string(ModeRequired):
+		return ModeRequired, nil
+	case string(ModeOpen):
+		return ModeOpen, nil
+	}
+	return "", fmt.Errorf("authz: unknown auth mode %q (want %q or %q)", s, ModeOpen, ModeRequired)
+}
+
+// ErrNoCredentialSource is returned by Config.ValidateStartup in
+// ModeRequired when nothing could ever authenticate a request.
+var ErrNoCredentialSource = errors.New("authz: auth mode is \"required\" but no credential source is configured")
 
 // Subject carries the authenticated identity into request handlers.
 // Source is "shared" for the legacy single-token path, "token" for
@@ -95,6 +138,9 @@ var ErrSessionInvalid = errors.New("authz: session invalid")
 // DB is unavailable on api boot); Sessions may be nil (OIDC not
 // configured).
 type Config struct {
+	// Mode decides what happens to a request without a valid
+	// credential. Zero value = ModeRequired (no bypass).
+	Mode        Mode
 	SharedToken string
 	Tokens      settings.APITokensStore
 	// Sessions is the optional OIDC session-cookie verifier. When set
@@ -108,10 +154,11 @@ type Config struct {
 // for /api/* GET endpoints (and the alert ack/close POSTs, which the
 // product treats as read-tier mutations because they don't change
 // auth or configuration state). The unauth-bypass behaviour is
-// identical to RequireWrite / RequireAdmin: when neither SharedToken
-// nor Tokens nor Sessions is configured the middleware lets requests
-// through and stamps Subject.Source = "unauth-bypass" so audit rows
-// make the gap visible. Phase 2 makes the gate strict for every scope.
+// identical to RequireWrite / RequireAdmin: only in ModeOpen, and only
+// while neither SharedToken nor an active API token nor Sessions is
+// configured, the middleware lets requests through and stamps
+// Subject.Source = "unauth-bypass" so audit rows make the gap visible.
+// In ModeRequired such a request gets 401.
 func (c Config) RequireRead() func(http.Handler) http.Handler {
 	return c.requireScope("read")
 }
@@ -171,8 +218,11 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 
 			plain := readToken(r)
 
-			// No auth configured at all — let it through with a
-			// stamped Subject so audit rows record the gap.
+			// Open mode with no auth configured at all — let it
+			// through with a stamped Subject so audit rows record the
+			// gap, and count it. In ModeRequired (and for the zero
+			// Mode) this branch never runs: the request falls through
+			// to the 401s below.
 			//
 			// "No auth" means: no shared token AND no active rows
 			// in api_tokens. c.Tokens is always non-nil in
@@ -188,7 +238,8 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 			// gate strict (callers will get a 401 missing/invalid
 			// header) rather than opening the door on a transient
 			// DB blip. Per CLAUDE.md §"No silent failures".
-			if c.SharedToken == "" && c.bypassActive(r.Context()) {
+			if c.Open(r.Context()) {
+				obs.APIUnauthRequestsTotal.Inc()
 				ctx := WithSubject(r.Context(), Subject{
 					Source: "unauth-bypass",
 					Actor:  "anonymous",
@@ -264,9 +315,67 @@ func scopeAtLeast(have, min string) bool {
 	return rank[have] >= rank[min]
 }
 
+// EffectiveMode returns the Mode the middleware acts on: ModeOpen only
+// when it was set explicitly, ModeRequired otherwise (including the
+// zero value).
+func (c Config) EffectiveMode() Mode {
+	if c.Mode == ModeOpen {
+		return ModeOpen
+	}
+	return ModeRequired
+}
+
+// Open reports whether a request without a credential is let through
+// right now: the mode is ModeOpen AND no credential source is
+// configured. It is what the middleware consults on every request, and
+// what /api/config/effective reports as auth_open so the SPA can show
+// that the API is unauthenticated.
+func (c Config) Open(ctx context.Context) bool {
+	return c.Mode == ModeOpen && c.SharedToken == "" && c.bypassActive(ctx)
+}
+
+// ValidateStartup is called once by cmd/api before it serves traffic.
+// In ModeOpen it always passes. In ModeRequired it returns
+// ErrNoCredentialSource when nothing could authenticate a request,
+// i.e. when all three hold:
+//
+//   - SharedToken is empty (no FLOWSCOPE_AUTH_TOKEN_REF / FLOWSCOPE_AUTH_TOKEN),
+//   - Sessions is nil (no FLOWSCOPE_SESSION_KEY_REF / FLOWSCOPE_SESSION_KEY,
+//     so OIDC login is off), and
+//   - the API token store is nil or holds no active token.
+//
+// Such an api would answer 401 to everything and could not be
+// bootstrapped (minting a token needs an admin credential), so it is
+// better to stop with a clear error. If the token store cannot be
+// read the count error is returned: the api cannot tell whether a
+// credential exists, and the orchestrator restarts it.
+//
+// A session key counts as a source even though OIDC itself is enabled
+// in Settings: the middleware already treats a wired Sessions as
+// "auth is configured" (see bypassActive).
+func (c Config) ValidateStartup(ctx context.Context) error {
+	if c.EffectiveMode() == ModeOpen {
+		return nil
+	}
+	if c.SharedToken != "" || c.Sessions != nil {
+		return nil
+	}
+	if c.Tokens == nil {
+		return ErrNoCredentialSource
+	}
+	n, err := c.Tokens.CountActive(ctx)
+	if err != nil {
+		return fmt.Errorf("authz: count active api tokens: %w", err)
+	}
+	if n == 0 {
+		return ErrNoCredentialSource
+	}
+	return nil
+}
+
 // bypassActive reports whether the "no auth configured" fallback
-// should fire. It is only consulted on the SharedToken==""  branch,
-// so the DB hit is paid only on dev / bootstrap stacks. A nil Tokens
+// should fire. It is only consulted in ModeOpen on the SharedToken==""
+// branch, so the DB hit is paid only on dev / bootstrap stacks. A nil Tokens
 // store is treated as "no per-token mode wired" and counts as empty.
 // A non-nil store is queried for its active-row count; an error from
 // the store is logged and treated as "non-empty" so the gate fails

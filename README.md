@@ -251,7 +251,8 @@ All services are configured with environment variables. Secret-bearing variables
 | `FLOWSCOPE_UDP_RCVBUF_BYTES` | ingest | 8 MiB | Socket receive buffer per listener (`0` = kernel default) |
 | `FLOWSCOPE_FLOW_BUFFER_MAX_ROWS` | ingest | `250000` | Rows held while ClickHouse is slow before new rows are dropped and counted |
 | `FLOWSCOPE_HTTP_ADDR` | api | `:8080` | API listen address |
-| `FLOWSCOPE_AUTH_TOKEN` | api | — | Shared bootstrap API token (plaintext; see [#78](https://github.com/dlambert-xbp/flowscope/issues/78)) |
+| `FLOWSCOPE_AUTH_MODE` | api | `required` | `required`: a request without a valid credential gets 401, and the api refuses to start when no credential source exists (no shared token, no session key, no active API token). `open`: requests are served unauthenticated while no credential is configured, counted in `flowscope_api_unauth_requests_total`; `docker-compose.yml` sets this. Any other value refuses to start |
+| `FLOWSCOPE_AUTH_TOKEN_REF` | api | — | Shared bootstrap API token |
 | `FLOWSCOPE_SESSION_KEY_REF` | api | — | Session-cookie signing key; enables OIDC login |
 | `FLOWSCOPE_INGEST_HEALTH_URL` | api | `http://flowscope-ingest:9100/health/ingest` | Where the api reads ingest health from |
 | `FLOWSCOPE_SNMP_KEY_REF` | api, snmp, alert | — | Master key for credential encryption. **Must stay constant**: rotating it invalidates every stored secret |
@@ -265,12 +266,12 @@ All services are configured with environment variables. Secret-bearing variables
 | `FLOWSCOPE_ALERT_LEASE_RENEW` | alert | `10s` | Leader lease renewal interval |
 | `FLOWSCOPE_NOTIFIER_TICK` | alert | `5s` | Webhook dispatch interval |
 
-`FLOWSCOPE_SNMP_KEY` and `FLOWSCOPE_SESSION_KEY` (plaintext) are still accepted but log a deprecation warning. Settings stored in the database (retention, allowlist, webhooks, OIDC, alert rules) are edited in **Settings** in the UI.
+`FLOWSCOPE_SNMP_KEY`, `FLOWSCOPE_SESSION_KEY` and `FLOWSCOPE_AUTH_TOKEN` (plaintext) are still accepted but log a deprecation warning. Settings stored in the database (retention, allowlist, webhooks, OIDC, alert rules) are edited in **Settings** in the UI.
 
 ## Security
 
 - **Authentication.** API tokens (`X-Auth-Token`) with `read`, `write` and `admin` scopes, minted in **Settings → Auth & tokens**, plus optional OIDC SSO. See [docs/oidc-setup.md](docs/oidc-setup.md).
-- **Open by default.** If no shared token, minted token or OIDC session key is configured, requests pass through as `unauth-bypass` and are recorded that way in the audit log. Production should always configure a credential. Making this fail closed is tracked in [#78](https://github.com/dlambert-xbp/flowscope/issues/78).
+- **Closed by default.** The api requires a credential (`FLOWSCOPE_AUTH_MODE=required`) and refuses to start when none is configured. `FLOWSCOPE_AUTH_MODE=open`, which the development `docker-compose.yml` sets, serves requests unauthenticated while no shared token, minted token or OIDC session key exists: they pass as `unauth-bypass`, are recorded that way in the audit log, are counted in `flowscope_api_unauth_requests_total`, and the UI shows an "API open" marker. Do not expose an open deployment to a network you do not trust.
 - **Secrets at rest.** SNMP communities, v3 keys and webhook secrets are encrypted with AES-256-GCM. The master key never belongs in source control; `secrets/` is gitignored.
 - **TLS** is terminated at the edge (Application Gateway, nginx, Caddy). Services speak plain HTTP inside the cluster.
 - **Data residency.** The only outbound traffic is what you configure: webhook URLs and the devices you poll.
@@ -340,7 +341,7 @@ npm run build
 npm run e2e                                 # Playwright (needs the compose stack running)
 ```
 
-A typical loop: `docker compose up clickhouse`, then `go run ./cmd/api` with `FLOWSCOPE_CLICKHOUSE_DSN=clickhouse://flowscope:flowscope@localhost:9000/flowscope`, then `npm run dev`.
+A typical loop: `docker compose up clickhouse`, then `go run ./cmd/api` with `FLOWSCOPE_CLICKHOUSE_DSN=clickhouse://flowscope:flowscope@localhost:9000/flowscope` and `FLOWSCOPE_AUTH_MODE=open` (or a token in `FLOWSCOPE_AUTH_TOKEN_REF`), then `npm run dev`.
 
 **Engineering rules** (full text in [CLAUDE.md](CLAUDE.md#working-agreement)):
 

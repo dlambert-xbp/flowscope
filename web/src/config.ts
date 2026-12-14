@@ -14,6 +14,14 @@ export type EffectiveConfig = {
   // in Devices → Discovered ('approval'). The value at page load: the
   // Discovered list itself carries the current one.
   new_devices: 'auto' | 'approval'
+  // FLOWSCOPE_AUTH_MODE as the api runs it. 'required': a request
+  // without a valid credential gets 401. 'open': the operator opted in
+  // to serving requests unauthenticated while no credential exists.
+  auth_mode: 'open' | 'required'
+  // Whether the api lets unauthenticated requests through right now:
+  // open mode AND no shared token, API token or OIDC session key
+  // configured. The value at page load.
+  auth_open: boolean
 }
 
 const DEFAULTS: EffectiveConfig = {
@@ -21,6 +29,10 @@ const DEFAULTS: EffectiveConfig = {
   default_time_range: '5m',
   timezone: 'UTC',
   new_devices: 'auto',
+  // Unknown until the api answers: claim nothing rather than show a
+  // warning that may be false.
+  auth_mode: 'required',
+  auth_open: false,
 }
 
 let cached: EffectiveConfig = DEFAULTS

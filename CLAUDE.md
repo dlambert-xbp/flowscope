@@ -114,7 +114,8 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_HTTP_ADDR` | api | Listen address (default `:8080`) |
 | `FLOWSCOPE_INGEST_HEALTH_URL` | api | Where api fetches ingest health for `/api/health/ingest` (default `http://flowscope-ingest:9100/health/ingest`) |
 | `FLOWSCOPE_CLICKHOUSE_DSN` | all | ClickHouse cluster DSN. Required by api, alert, snmp and init; ingest without it runs ring-only, with no persistence |
-| `FLOWSCOPE_AUTH_TOKEN_REF` | api | Key Vault reference for the API auth token |
+| `FLOWSCOPE_AUTH_MODE` | api | `required` (default) or `open`. `required`: no valid credential = 401, and api refuses to start with no credential source (shared token, session key or active API token). `open`: unauthenticated requests pass while no credential is configured, counted in `flowscope_api_unauth_requests_total`; the dev `docker-compose.yml` sets it. Unknown value refuses to start |
+| `FLOWSCOPE_AUTH_TOKEN_REF` | api | `env:` / `file:` / `kv:` reference for the shared API auth token, resolved by `internal/secrets` (plaintext `FLOWSCOPE_AUTH_TOKEN` still accepted with a deprecation warning) |
 | `FLOWSCOPE_SNMP_KEY_REF` | snmp, api, alert | Reference (`env:` / `file:` / `kv:`) to the SNMP master key. api needs it for credential management, alert to decrypt webhook secrets |
 | `FLOWSCOPE_SNMP_KEY` | snmp, api, alert | Deprecated plaintext fallback for `FLOWSCOPE_SNMP_KEY_REF`; logs a warning |
 | `FLOWSCOPE_SESSION_KEY_REF` | api | Reference to the session-cookie signing key; OIDC login is off without it. Separate from the SNMP master key |
