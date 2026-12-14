@@ -862,6 +862,7 @@ function InterfacePicker({
             <li key={i.ifindex}>
               <button
                 type="button"
+                data-testid={`iface-option-${i.ifindex}`}
                 onMouseDown={(e) => {
                   e.preventDefault()
                   submit(i)
@@ -878,7 +879,10 @@ function InterfacePicker({
                   <IfaceFlowsNote
                     row={seen.byIfindex.get(i.ifindex)}
                     direction={direction}
-                    known={seen.rows !== undefined}
+                    // An empty reply marks nothing: the device has no
+                    // flows to show at all (silent, or not a listed
+                    // device), which is not a fact about any one port.
+                    known={seen.rows !== undefined && seen.rows.length > 0}
                     complete={seen.complete}
                     ifindex={i.ifindex}
                   />
@@ -940,7 +944,9 @@ function IfaceFlowsNote({
 // interface chip is the reason: the device reported no flows on that
 // interface in that direction. It offers the interfaces that did carry
 // flows that way. It renders nothing when the interface has flows (so
-// another chip emptied the table) or the totals are unknown.
+// another chip emptied the table) or the totals are unknown. When the
+// device has no flows to show on any interface it says that instead,
+// and does not blame the interface.
 function NoFlowsForInterface({
   qs,
   range,
@@ -966,6 +972,23 @@ function NoFlowsForInterface({
     refetchInterval: false,
   })
   if (!active || direction === null || seen.rows === undefined) return null
+  // No interface of this device has flows to show, so the interface
+  // chip is not the reason. The flow screens leave out a sender that is
+  // not a listed device, and a link or chip can still name one.
+  if (seen.rows.length === 0) {
+    return (
+      <div className="mt-3 text-[12px] font-mono text-dim" data-testid="investigate-noflows-device">
+        <div>
+          No flows from <span className="text-text">{exporter}</span> are shown for the window, on any
+          interface.
+        </div>
+        <div className="mt-1 text-faint">
+          Either it sent none, or it is not a listed device: flows from a forgotten or ignored sender, or
+          one still waiting under Devices → Discovered, are left out here.
+        </div>
+      </div>
+    )
+  }
   const row = seen.byIfindex.get(ifindex)
   if (ifaceDirFlows(row, direction) > 0) return null
   if (!row && !seen.complete) return null

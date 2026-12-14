@@ -559,7 +559,10 @@ func queryAlertLinkedFlows(ctx context.Context, conn driver.Conn, a *Alert) ([]R
 
 	// Use the existing list query so SNMP enrichment, IP unmap, and
 	// the WHERE-builder edge cases are all reused. Sort newest first.
-	flows, err := QueryFlowsList(ctx, conn, tr, 50, 0, FlowsListSortObserved, FlowsListDirDesc, f)
+	// Hidden senders are not left out here, unlike on the flow screens:
+	// the alert rules read every sender, so an alert about a pending or
+	// since-forgotten device must still show the flows that opened it.
+	flows, err := queryFlowsList(ctx, conn, tr, 50, 0, FlowsListSortObserved, FlowsListDirDesc, f, buildWhereAllSenders)
 	if err != nil {
 		return nil, "", err
 	}

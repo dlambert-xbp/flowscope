@@ -365,7 +365,9 @@ type SourceBreakdown struct {
 }
 
 // QuerySourceBreakdown returns one row per ingest source observed
-// over the supplied time range, ordered by flow count desc.
+// over the supplied time range, ordered by flow count desc. Hidden
+// senders' flows are left out (sqlNotHidden), so a source's exporter
+// count stays within the number of devices listed.
 func QuerySourceBreakdown(ctx context.Context, conn driver.Conn, tr TimeRange) ([]SourceBreakdown, error) {
 	pred, args := tr.Predicate("observed")
 	q := `
@@ -376,6 +378,7 @@ SELECT source,
        uniq(exporter) AS exporters
 FROM flows
 WHERE ` + pred + `
+  AND ` + sqlNotHidden("") + `
 GROUP BY source
 ORDER BY flows DESC`
 	rows, err := conn.Query(ctx, q, args...)
@@ -395,6 +398,7 @@ ORDER BY flows DESC`
 }
 
 // QuerySummary returns aggregate stats over the supplied time range.
+// Hidden senders' flows are left out (sqlNotHidden).
 func QuerySummary(ctx context.Context, conn driver.Conn, tr TimeRange) (Summary, error) {
 	pred, args := tr.Predicate("observed")
 	q := `
@@ -406,7 +410,8 @@ SELECT
     max(observed) AS newest,
     min(observed) AS oldest
 FROM flows
-WHERE ` + pred
+WHERE ` + pred + `
+  AND ` + sqlNotHidden("")
 	row := conn.QueryRow(ctx, q, args...)
 	var s Summary
 	s.Window = tr.WindowDuration()
@@ -426,6 +431,10 @@ WHERE ` + pred
 // exporters only the busiest interfacesListLimit are returned. total
 // is the number of pairs before that limit, so a caller that only
 // wants the count (the top strip) gets the real one.
+//
+// Hidden senders' interfaces are left out (sqlNotHidden), with or
+// without exporter: a hidden sender has no device detail to list them
+// on (QueryDevice).
 func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
 	tsPred, args := tr.Predicate("ts")
 	exporterPredicate := ""
@@ -453,6 +462,7 @@ diffed AS (
         date_diff('millisecond', lagInFrame(ts) OVER w, ts) AS dt_ms
     FROM iface_counter_samples
     WHERE ` + tsPred + exporterPredicate + `
+      AND ` + sqlNotHidden("") + `
     WINDOW w AS (PARTITION BY exporter, ifindex ORDER BY ts)
 ),
 agg AS (
@@ -1127,13 +1137,59 @@ type FlowFilter struct {
 	DstAS         uint32
 }
 
+// sqlNotHidden is the WHERE term that leaves out hidden senders
+// (SQLHiddenExporters: forgotten, ignored, or pending approval) from a
+// query over flows or counter samples, so the flow screens show the
+// same set of devices as the Devices list. qualifier prefixes the
+// exporter column as in filterTerms. The subquery does not refer to
+// the host query, so the server runs it once per query, not per row;
+// it binds no args.
+//
+// Hidden is judged as of now, not as of each flow's time, and a forget
+// counts again once the proof the device came back is gone:
+// exporter_last_seen keeps 30 days (migration 000022) and
+// device_forgotten has no TTL. A device that was forgotten, came back
+// and then went silent for 30 days is forgotten again, here as on the
+// Devices list, so with flow retention above 30 days its older flows
+// drop off the flow screens while still stored.
+//
+// ClickHouse aliases are global within a SELECT, and the subquery reads
+// exporter_last_seen.last_seen: a SELECT that carries this term must
+// not alias anything as last_seen (see QueryExporterHealth), nor as any
+// other column SQLHiddenExporters reads.
+func sqlNotHidden(qualifier string) string {
+	return qualifier + `exporter NOT IN (` + SQLHiddenExporters + `)`
+}
+
 // buildWhere returns SQL fragments and bound args for the WHERE clause
 // produced by a FlowFilter. The first fragment is always the time-range
-// predicate; the rest are filter terms appended only for fields
-// the operator actually set.
+// predicate; then come filter terms, appended only for fields the
+// operator actually set; the last is always sqlNotHidden, so every
+// query built on it leaves out hidden senders' flows, a filter that
+// names a hidden exporter included.
 func buildWhere(tr TimeRange, f FlowFilter) (string, []any, error) {
-	pred, args := tr.Predicate("observed")
-	terms, fargs, err := filterTerms("", f)
+	return buildWhereQualified("", tr, f)
+}
+
+// buildWhereQualified is buildWhere with every column prefixed with
+// qualifier, for a query that joins flows to a table carrying the same
+// column names (see filterTerms).
+func buildWhereQualified(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error) {
+	where, args, err := buildWhereAllSenders(qualifier, tr, f)
+	if err != nil {
+		return "", nil, err
+	}
+	return where + " AND " + sqlNotHidden(qualifier), args, nil
+}
+
+// buildWhereAllSenders is buildWhereQualified without the
+// hidden-senders term: the time range and the filter only. It is for a
+// reader that must see what the alert rules see, which read every
+// sender (queryAlertLinkedFlows); the flow screens use buildWhere or
+// buildWhereQualified.
+func buildWhereAllSenders(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error) {
+	pred, args := tr.Predicate(qualifier + "observed")
+	terms, fargs, err := filterTerms(qualifier, f)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1451,7 +1507,9 @@ ORDER BY ` + sort.orderColumn() + ` DESC`
 
 // QueryTopConversations returns the N largest 5-tuple aggregates over
 // the trailing window, narrowed by the FlowFilter. The sort dimension
-// (bytes / packets / flows) is whitelisted by the caller.
+// (bytes / packets / flows) is whitelisted by the caller. The newest
+// time is named a_c_last_seen because the hidden-exporters subquery in
+// the WHERE clause reads exporter_last_seen.last_seen.
 func QueryTopConversations(ctx context.Context, conn driver.Conn, tr TimeRange, limit int, sort TopNSort, f FlowFilter) ([]TopConversation, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
@@ -1465,7 +1523,7 @@ SELECT src_addr, dst_addr, src_port, dst_port, proto,
        sum(bytes)   AS bytes,
        sum(packets) AS packets,
        count()      AS flows,
-       max(observed) AS last_seen
+       max(observed) AS a_c_last_seen
 FROM flows
 WHERE ` + whereSQL + `
 GROUP BY src_addr, dst_addr, src_port, dst_port, proto
@@ -1715,6 +1773,22 @@ func QueryFlowsList(
 	dir FlowsListDir,
 	f FlowFilter,
 ) ([]RecentFlow, error) {
+	return queryFlowsList(ctx, conn, tr, limit, offset, sort, dir, f, buildWhereQualified)
+}
+
+// queryFlowsList is QueryFlowsList with the WHERE builder chosen by the
+// caller: buildWhereQualified for the flow screens, which leave hidden
+// senders out, or buildWhereAllSenders for an alert's linked flows.
+func queryFlowsList(
+	ctx context.Context,
+	conn driver.Conn,
+	tr TimeRange,
+	limit, offset int,
+	sort FlowsListSort,
+	dir FlowsListDir,
+	f FlowFilter,
+	where func(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error),
+) ([]RecentFlow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1727,7 +1801,7 @@ func QueryFlowsList(
 	if offset > 100_000 {
 		offset = 100_000
 	}
-	whereSQL, args, err := buildWhere(tr, f)
+	whereSQL, args, err := where("f.", tr, f)
 	if err != nil {
 		return nil, err
 	}
@@ -1755,7 +1829,8 @@ LIMIT ? OFFSET ?`
 
 // flowsListSQL is the Investigate query without its LIMIT: one row per
 // flow with its exporter's SNMP name, filtered by whereSQL (from
-// buildWhere) and ordered by sort and dir.
+// buildWhereQualified with the flows alias "f.": inventory carries an
+// exporter column too) and ordered by sort and dir.
 func flowsListSQL(whereSQL string, sort FlowsListSort, dir FlowsListDir) string {
 	return `
 WITH inv AS (` + sqlLatestInventory + `)
@@ -1821,7 +1896,7 @@ func ExportFlows(
 	if maxRows <= 0 || maxRows > FlowsExportMaxRows {
 		maxRows = FlowsExportMaxRows
 	}
-	whereSQL, args, err := buildWhere(tr, f)
+	whereSQL, args, err := buildWhereQualified("f.", tr, f)
 	if err != nil {
 		return false, err
 	}
@@ -2008,8 +2083,9 @@ const RecentFlowsWindowSeconds = 600
 
 // QueryRecentFlows returns the most recent N rows from the flows table
 // that match filter, newest first. A zero FlowFilter matches every
-// flow. Limit is clamped to [1, 1000]. An address in filter that does
-// not parse is an error (see filterTerms).
+// flow, except that hidden senders' flows are always left out
+// (sqlNotHidden). Limit is clamped to [1, 1000]. An address in filter
+// that does not parse is an error (see filterTerms).
 //
 // We anchor the query to a trailing RecentFlowsWindowSeconds so the
 // planner can use the partition (PARTITION BY toYYYYMMDD(observed)) and
@@ -2041,6 +2117,8 @@ func QueryRecentFlows(ctx context.Context, conn driver.Conn, limit int, filter F
 	where := append([]string{
 		fmt.Sprintf("f.observed >= now() - INTERVAL %d SECOND", RecentFlowsWindowSeconds),
 	}, terms...)
+	// Hidden senders' flows are left out of the tail as well.
+	where = append(where, sqlNotHidden("f."))
 	wherePred := " WHERE " + strings.Join(where, " AND ")
 	q := `
 WITH inv AS (` + sqlLatestInventory + `)

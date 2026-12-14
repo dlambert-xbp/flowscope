@@ -74,7 +74,9 @@ notice immediately if broken:
     exporter read shows "error".
 13. Flows → Investigate interface picker: interfaces without flows in
     the chosen direction are marked, and an empty result for such an
-    interface names it and offers the interfaces that carried flows.
+    interface names it and offers the interfaces that carried flows. A
+    device with no flows to show on any interface (silent, or a hidden
+    sender) is named as the reason instead, and no port is marked.
 14. Devices → forget device: asks first, shows the refusal for a device
     that is still reporting, and on success drops it from the rail and
     goes back to the fleet table without it (every request stubbed).

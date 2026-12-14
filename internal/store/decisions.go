@@ -81,9 +81,16 @@ const sqlApprovalMode = `(SELECT argMax(value_json, updated_at) FROM app_setting
 // the device counts, the exporter_silent and device_unreachable rules
 // and the SNMP scheduler all read it, so they cannot disagree about
 // which senders are devices. Use it as
-// `exporter NOT IN (` + SQLHiddenExporters + `)`. Flow-level queries
-// do not use it: a hidden sender's data is still stored and still
-// counted there.
+// `exporter NOT IN (` + SQLHiddenExporters + `)`.
+//
+// The API's flow queries use it too (sqlNotHidden in queries.go): the
+// summary, the source breakdown, the top-N lists, Investigate and its
+// export, the flow and TCP-flag timeseries, the live tail and the
+// interface list leave out a hidden sender's rows, so those screens
+// cover the same devices as the Devices list. Its data is still stored
+// (storage health counts it), the Discovered inbox still reads it, an
+// alert's linked flows still show it (the rules read every sender), and
+// a sender that stops being hidden is shown again with its history.
 const SQLHiddenExporters = `
 SELECT exporter FROM (` + SQLForgottenExporters + `)
 UNION ALL

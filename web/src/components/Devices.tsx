@@ -1280,7 +1280,8 @@ function WalkNowButton({ exporter }: { exporter: string }) {
 // ForgetDeviceButton removes a device that is gone for good: the api
 // deletes its SNMP credential (so walks stop), and hides it from the
 // Devices list until it is heard from again or a credential is bound
-// to it. Flow history is kept. It asks first, in the app's own dialog.
+// to it. Flow history is kept, but the flow screens leave it out for as
+// long as the device is hidden. It asks first, in the app's own dialog.
 //
 // The dialog has two ways to go ahead. "Forget" lasts until the device
 // sends again, so the server refuses it for one that is still
@@ -1309,7 +1310,8 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
       body: (
         <>
           FlowScope deletes this device's SNMP credential, stops walking it, and removes it from the
-          Devices list. Its flow history is kept.
+          Devices list. Its flow history is kept, but is left out of Overview and Flows until the
+          device is back.
           <br />
           <br />
           {approval
@@ -1351,8 +1353,10 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
       writeDeviceToURL(null)
       window.dispatchEvent(new PopStateEvent('popstate'))
     }
-    void qc.invalidateQueries({ queryKey: ['devices'] })
-    void qc.invalidateQueries({ queryKey: ['discovered'] })
+    // Everything, not only the device lists: the Overview and Flows
+    // queries leave a hidden device out, and on a frozen time range
+    // nothing else would refetch them.
+    void qc.invalidateQueries()
   }
   return (
     <>
