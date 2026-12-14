@@ -6,7 +6,9 @@ import { recordConsoleErrors } from './helpers'
 // the physical port an operator reaches for first often has no flows
 // of its own. The picker marks such interfaces and lists the busy ones
 // first, and an empty result names the interface and offers the ones
-// that did carry flows.
+// that did carry flows. When the device has no flows to show on any
+// interface (it is silent, or it is a forgotten, ignored or pending
+// sender, which the flow screens leave out), neither blames a port.
 //
 // Inventory, per-interface totals and the flow list are stubbed: the
 // names and numbers are known on any stack.
@@ -53,11 +55,11 @@ const TOP = {
   window: '5m0s',
 }
 
-async function stub(page: Page) {
+async function stub(page: Page, top: typeof TOP = TOP) {
   await page.route(`**/api/devices/${EXPORTER}/inventory`, (route) => route.fulfill({ json: INVENTORY }))
   await page.route(
     (url) => url.pathname === '/api/top/interfaces',
-    (route) => route.fulfill({ json: TOP }),
+    (route) => route.fulfill({ json: top }),
   )
   await page.route(
     (url) => url.pathname === '/api/flows/list',
@@ -117,5 +119,27 @@ test('an empty result for an interface without flows names it and offers the bus
   // The port-channel has flows out, so the table being empty (the stub
   // returns no rows) is no longer this interface's doing.
   await expect(hint).toHaveCount(0)
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+test('a device with no flows to show is named as the reason, not the interface', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  // What /api/top/interfaces answers for a hidden sender, or a silent one.
+  await stub(page, { ...TOP, count: 0, rows: [] })
+  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}&output_ifindex=1`)
+
+  await expect(page.getByTestId('investigate-noflows-device')).toContainText(EXPORTER)
+  await expect(page.getByTestId('investigate-noflows-iface')).toHaveCount(0)
+
+  // The picker marks no interface either way. Without the chip the
+  // input is back; the totals are fetched when the list opens, so wait
+  // for that answer before counting notes.
+  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}`)
+  const totals = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/top/interfaces')
+  await page.getByTestId('filter-interface-input').focus()
+  await totals
+  await expect(page.getByTestId('iface-option-1')).toBeVisible()
+  await expect(page.getByTestId('iface-option-noflows-1')).toHaveCount(0)
+  await expect(page.getByTestId('iface-option-flows-1001000')).toHaveCount(0)
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })

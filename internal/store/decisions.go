@@ -88,7 +88,8 @@ const sqlApprovalMode = `(SELECT argMax(value_json, updated_at) FROM app_setting
 // export, the flow and TCP-flag timeseries, the live tail and the
 // interface list leave out a hidden sender's rows, so those screens
 // cover the same devices as the Devices list. Its data is still stored
-// (storage health counts it), the Discovered inbox still reads it, and
+// (storage health counts it), the Discovered inbox still reads it, an
+// alert's linked flows still show it (the rules read every sender), and
 // a sender that stops being hidden is shown again with its history.
 const SQLHiddenExporters = `
 SELECT exporter FROM (` + SQLForgottenExporters + `)

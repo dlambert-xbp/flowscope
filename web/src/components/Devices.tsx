@@ -1353,8 +1353,10 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
       writeDeviceToURL(null)
       window.dispatchEvent(new PopStateEvent('popstate'))
     }
-    void qc.invalidateQueries({ queryKey: ['devices'] })
-    void qc.invalidateQueries({ queryKey: ['discovered'] })
+    // Everything, not only the device lists: the Overview and Flows
+    // queries leave a hidden device out, and on a frozen time range
+    // nothing else would refetch them.
+    void qc.invalidateQueries()
   }
   return (
     <>

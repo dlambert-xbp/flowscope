@@ -372,6 +372,38 @@ func TestFlowQueries_LeaveOutHiddenSenders(t *testing.T) {
 	if len(page.Rows) != 1 || page.Rows[0].Exporter != "192.0.2.13" || page.Rows[0].Flows5m != 2 {
 		t.Fatalf("pending inbox = %+v, want 192.0.2.13 with its 2 flows", page.Rows)
 	}
+	// The alert rules read every sender, so an alert can be about a
+	// pending one. Its detail still shows the flows that opened it,
+	// which Investigate with the same filter leaves out.
+	insertAlertRows(ctx, t, conn, alertRow{
+		ts: now.Add(-35 * time.Second), ruleID: "heavy_talker", instanceID: "seed_heavy_talker", state: "opened",
+		scope: "198.51.100.13->198.51.100.200", groupKey: "198.51.100.13->198.51.100.200", title: "heavy talker",
+		labels: map[string]string{"src_addr": "198.51.100.13", "dst_addr": "198.51.100.200"},
+	})
+	open := listAlerts(ctx, t, conn, "open")
+	if len(open) != 1 {
+		t.Fatalf("open alerts = %d, want the 1 inserted", len(open))
+	}
+	detail, err := store.QueryAlertDetail(ctx, conn, open[0].ID)
+	if err != nil {
+		t.Fatalf("QueryAlertDetail: %v", err)
+	}
+	if detail.FlowsSource != "labels" || len(detail.Flows) != 2 {
+		t.Fatalf("alert about pending .13: flows_source = %q with %d flows, want labels with its 2 flows", detail.FlowsSource, len(detail.Flows))
+	}
+	for _, f := range detail.Flows {
+		if f.Exporter != "192.0.2.13" {
+			t.Errorf("alert about pending .13 links a flow from %s", f.Exporter)
+		}
+	}
+	screen, err := store.QueryFlowsList(ctx, conn, tr, 500, 0, store.FlowsListSortBytes, store.FlowsListDirDesc,
+		store.FlowFilter{SrcAddr: "198.51.100.13", DstAddr: "198.51.100.200"})
+	if err != nil {
+		t.Fatalf("QueryFlowsList(src .13): %v", err)
+	}
+	if len(screen) != 0 {
+		t.Errorf("Investigate shows %d flows of pending .13, want 0", len(screen))
+	}
 	decide(ctx, t, conn, store.DecisionAdded, time.Now().UTC().Add(time.Second), "192.0.2.13")
 	check(".13 added", "192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13")
 }

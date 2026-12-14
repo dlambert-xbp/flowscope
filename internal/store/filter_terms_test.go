@@ -241,3 +241,33 @@ func TestFlowsListSQL_NoAliasShadowsHiddenSubquery(t *testing.T) {
 		}
 	}
 }
+
+// An alert's linked flows are read with buildWhereAllSenders: the same
+// time range, filter terms and args as the flow screens' builder, minus
+// the hidden-senders term, because the alert rules read every sender.
+func TestBuildWhereAllSenders_SameFilterWithoutHiddenTerm(t *testing.T) {
+	tr := AbsoluteRange(time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 4, 0, 0, 0, time.UTC))
+	f := FlowFilter{Exporter: "192.0.2.13", SrcAddr: "198.51.100.7", DstAddr: "198.51.100.8"}
+	for _, qualifier := range []string{"", "f."} {
+		all, allArgs, err := buildWhereAllSenders(qualifier, tr, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(all, "NOT IN") {
+			t.Errorf("qualifier %q: buildWhereAllSenders carries a hidden-senders term: %q", qualifier, all)
+		}
+		listed, listedArgs, err := buildWhereQualified(qualifier, tr, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := all + " AND " + sqlNotHidden(qualifier); listed != want {
+			t.Errorf("qualifier %q: buildWhereQualified = %q\n want %q", qualifier, listed, want)
+		}
+		if !reflect.DeepEqual(allArgs, listedArgs) {
+			t.Errorf("qualifier %q: args differ: %#v vs %#v", qualifier, allArgs, listedArgs)
+		}
+	}
+	if _, _, err := buildWhereAllSenders("f.", tr, FlowFilter{SrcAddr: "not-an-address"}); err == nil {
+		t.Error("buildWhereAllSenders accepted an address that does not parse")
+	}
+}

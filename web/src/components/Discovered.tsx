@@ -179,7 +179,10 @@ export function DiscoveredPanel() {
     await qc.invalidateQueries({ queryKey: ['discovered'] })
     setGone(new Set())
     setBusy(false)
-    void qc.invalidateQueries({ queryKey: ['devices'] })
+    // Everything else too, not only the device lists: the Overview and
+    // Flows queries leave a hidden sender out, and on a frozen time
+    // range nothing else would refetch them.
+    void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'discovered' })
   }
 
   const toggle = (exporter: string) =>

@@ -1145,6 +1145,14 @@ type FlowFilter struct {
 // the host query, so the server runs it once per query, not per row;
 // it binds no args.
 //
+// Hidden is judged as of now, not as of each flow's time, and a forget
+// counts again once the proof the device came back is gone:
+// exporter_last_seen keeps 30 days (migration 000022) and
+// device_forgotten has no TTL. A device that was forgotten, came back
+// and then went silent for 30 days is forgotten again, here as on the
+// Devices list, so with flow retention above 30 days its older flows
+// drop off the flow screens while still stored.
+//
 // ClickHouse aliases are global within a SELECT, and the subquery reads
 // exporter_last_seen.last_seen: a SELECT that carries this term must
 // not alias anything as last_seen (see QueryExporterHealth), nor as any
@@ -1167,13 +1175,25 @@ func buildWhere(tr TimeRange, f FlowFilter) (string, []any, error) {
 // qualifier, for a query that joins flows to a table carrying the same
 // column names (see filterTerms).
 func buildWhereQualified(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error) {
+	where, args, err := buildWhereAllSenders(qualifier, tr, f)
+	if err != nil {
+		return "", nil, err
+	}
+	return where + " AND " + sqlNotHidden(qualifier), args, nil
+}
+
+// buildWhereAllSenders is buildWhereQualified without the
+// hidden-senders term: the time range and the filter only. It is for a
+// reader that must see what the alert rules see, which read every
+// sender (queryAlertLinkedFlows); the flow screens use buildWhere or
+// buildWhereQualified.
+func buildWhereAllSenders(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error) {
 	pred, args := tr.Predicate(qualifier + "observed")
 	terms, fargs, err := filterTerms(qualifier, f)
 	if err != nil {
 		return "", nil, err
 	}
 	where := append([]string{pred}, terms...)
-	where = append(where, sqlNotHidden(qualifier))
 	return strings.Join(where, " AND "), append(args, fargs...), nil
 }
 
@@ -1753,6 +1773,22 @@ func QueryFlowsList(
 	dir FlowsListDir,
 	f FlowFilter,
 ) ([]RecentFlow, error) {
+	return queryFlowsList(ctx, conn, tr, limit, offset, sort, dir, f, buildWhereQualified)
+}
+
+// queryFlowsList is QueryFlowsList with the WHERE builder chosen by the
+// caller: buildWhereQualified for the flow screens, which leave hidden
+// senders out, or buildWhereAllSenders for an alert's linked flows.
+func queryFlowsList(
+	ctx context.Context,
+	conn driver.Conn,
+	tr TimeRange,
+	limit, offset int,
+	sort FlowsListSort,
+	dir FlowsListDir,
+	f FlowFilter,
+	where func(qualifier string, tr TimeRange, f FlowFilter) (string, []any, error),
+) ([]RecentFlow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1765,7 +1801,7 @@ func QueryFlowsList(
 	if offset > 100_000 {
 		offset = 100_000
 	}
-	whereSQL, args, err := buildWhereQualified("f.", tr, f)
+	whereSQL, args, err := where("f.", tr, f)
 	if err != nil {
 		return nil, err
 	}
