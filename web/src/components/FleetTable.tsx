@@ -9,12 +9,15 @@ import {
   FLEET_COLUMNS,
   FLEET_PAGE_SIZE,
   FLEET_STATE_FILTERS,
+  FLEET_VENDOR_UNKNOWN,
   buildFleetRows,
   devicesHref,
   filterFleet,
   filterUnlisted,
   fleetCSV,
+  fleetModel,
   fleetName,
+  fleetVendors,
   fmtLossPct,
   formatAgo,
   isPlainClick,
@@ -71,6 +74,7 @@ function viewIsDefault(v: FleetView): boolean {
   return (
     v.q === '' &&
     v.state === 'all' &&
+    v.vendor === '' &&
     !v.alerting &&
     !v.loss &&
     !v.attention &&
@@ -172,6 +176,15 @@ export function FleetTable({
   const start = (page - 1) * FLEET_PAGE_SIZE
   const visible = sorted.slice(start, start + FLEET_PAGE_SIZE)
   const counts = useMemo(() => countDeviceStates(devices, serverNowMs), [devices, serverNowMs])
+  // The vendors present, for the vendor filter. A vendor a link names
+  // that no device is of is still listed, so the filter shows what it
+  // is set to.
+  const vendors = useMemo(() => {
+    const present = fleetVendors(rows)
+    return view.vendor === '' || present.some((v) => v.vendor === view.vendor)
+      ? present
+      : [...present, { vendor: view.vendor, count: 0 }]
+  }, [rows, view.vendor])
   // Senders with datagram counts that are not listed devices, under the
   // same filters. Not worked out until the device list is in: before
   // that every sender would look unlisted.
@@ -219,8 +232,8 @@ export function FleetTable({
             type="search"
             value={view.q}
             onChange={(e) => setView({ q: e.target.value })}
-            placeholder="filter by name, address or location…"
-            aria-label="Filter devices by name, address or location"
+            placeholder="filter by name, address, location or model…"
+            aria-label="Filter devices by name, address, location, vendor or model"
             data-testid="fleet-filter-text"
             className="h-7 w-[280px] max-w-full px-2 bg-ink border border-line text-[12.5px] outline-none focus:border-accent"
           />
@@ -241,6 +254,24 @@ export function FleetTable({
               </button>
             ))}
           </div>
+          <select
+            value={view.vendor}
+            onChange={(e) => setView({ vendor: e.target.value })}
+            aria-label="Filter by vendor"
+            data-testid="fleet-vendor-filter"
+            title="Only devices of one vendor, as named by the sysObjectID SNMP read"
+            className={`font-mono text-[11px] h-7 px-1.5 bg-ink border outline-none focus:border-accent ${
+              view.vendor ? 'border-accent text-accent' : 'border-line text-dim'
+            }`}
+          >
+            <option value="">all vendors</option>
+            {vendors.map((v) => (
+              <option key={v.vendor} value={v.vendor} data-testid="fleet-vendor-option">
+                {(v.vendor === FLEET_VENDOR_UNKNOWN ? 'unknown vendor' : v.vendor) +
+                  (loading || failed ? '' : ` · ${fmt.num(v.count)}`)}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             aria-pressed={view.alerting}
@@ -386,10 +417,18 @@ export function FleetTable({
               {(view.alerting || view.attention) && !alertsKnown && ' · alerts could not be checked'}
             </div>
           ) : (
-            <DataTable id="devices-fleet" className="w-full">
+            // Thirteen columns: "dense" halves the padding between them
+            // (index.css), which is what pays for the model column.
+            <DataTable id="devices-fleet" className="w-full dense">
               <thead>
                 <tr>
                   <Th {...th('name')}>name</Th>
+                  <Th
+                    {...th('model')}
+                    title="Vendor and model, from the sysObjectID and sysDescr SNMP last read"
+                  >
+                    model
+                  </Th>
                   <Th {...th('address')}>address</Th>
                   <Th {...th('location')}>location</Th>
                   <Th {...th('state')}>state</Th>
@@ -401,7 +440,7 @@ export function FleetTable({
                     align="r"
                     title="Interfaces that sent counter samples in the selected range"
                   >
-                    interfaces
+                    ifaces
                   </Th>
                   <Th
                     {...th('loss')}
@@ -416,7 +455,9 @@ export function FleetTable({
                   <Th {...th('alerts')} align="r" title="Open and acknowledged alerts about the device">
                     alerts
                   </Th>
-                  <Th {...th('last_walked')} align="r">snmp walk</Th>
+                  <Th {...th('last_walked')} align="r" title="When SNMP last walked the device">
+                    walk
+                  </Th>
                 </tr>
               </thead>
               <tbody>
@@ -531,6 +572,8 @@ function FleetTableRow({
   const walked = isEpoch(d.last_walked) ? null : new Date(d.last_walked).getTime()
   const loss = r.loss
   const alerts = r.alerts
+  const model = fleetModel(r)
+  const descr = (d.sys_descr ?? '').trim()
   const alertTone = !alerts
     ? 'text-faint'
     : alerts.worst.severity === 'critical'
@@ -549,7 +592,7 @@ function FleetTableRow({
         if (isPlainClick(e)) onSelect(d.exporter)
       }}
     >
-      <td className="whitespace-nowrap font-mono max-w-[280px] truncate">
+      <td className="whitespace-nowrap font-mono max-w-[220px] truncate">
         {/* The link makes the row reachable from the keyboard; its
             plain click is the row's. */}
         <a
@@ -564,10 +607,37 @@ function FleetTableRow({
           {d.sys_name || '—'}
         </a>
       </td>
+      <td
+        className={`whitespace-nowrap max-w-[200px] truncate ${model ? 'text-dim' : 'text-faint'}`}
+        data-testid="fleet-model"
+        title={
+          descr ||
+          (isEpoch(d.last_walked)
+            ? 'SNMP has not walked this device'
+            : d.sys_object_id
+              ? `sysObjectID ${d.sys_object_id}`
+              : 'the device reported no sysObjectID')
+        }
+      >
+        {r.model ? (
+          // When the cell is too narrow for both, the vendor gives way
+          // first: the model is what tells two rows apart. The space
+          // between them is the margin; the text node keeps the
+          // cell's text "vendor model".
+          <span className="flex">
+            <span className="min-w-0 shrink-[9999] truncate">{r.vendor}</span>{' '}
+            <span className="min-w-0 ml-[0.3em] truncate" data-testid="fleet-model-name">
+              {r.model}
+            </span>
+          </span>
+        ) : (
+          model || '—'
+        )}
+      </td>
       <td className="whitespace-nowrap font-mono text-dim" data-testid="fleet-address">
         {d.exporter}
       </td>
-      <td className="whitespace-nowrap text-dim max-w-[160px] truncate" data-testid="fleet-location" title={d.sys_location || undefined}>
+      <td className="whitespace-nowrap text-dim max-w-[120px] truncate" data-testid="fleet-location" title={d.sys_location || undefined}>
         {d.sys_location.trim() || '—'}
       </td>
       <td
@@ -584,8 +654,8 @@ function FleetTableRow({
       <td className="whitespace-nowrap r n" data-testid="fleet-bytes" title={`${fmt.num(d.bytes)} bytes`}>
         {fmt.bytes(d.bytes)}
       </td>
-      <td className="whitespace-nowrap r n" data-testid="fleet-packets">
-        {fmt.num(d.packets)}
+      <td className="whitespace-nowrap r n" data-testid="fleet-packets" title={`${fmt.num(d.packets)} packets`}>
+        {fmt.compact(d.packets)}
       </td>
       <td className="whitespace-nowrap r n" data-testid="fleet-interfaces">
         {fmt.num(d.iface_count)}

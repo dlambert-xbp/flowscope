@@ -8,6 +8,7 @@
 import { fmt, isEpoch } from '../api'
 import type { Alert, Device, ExporterHealthRow } from '../api'
 import { DEVICE_STATE_LABEL, deviceState, type DeviceState } from './deviceState'
+import { deviceVendorModel, vendorModelLabel } from './oidModels'
 
 /* --------------------------------- Rows --------------------------------- */
 
@@ -47,6 +48,9 @@ export type AttentionReason = { kind: AttentionKind; text: string }
 export type FleetRow = {
   device: Device
   state: DeviceState
+  // From the latest SNMP walk (lib/oidModels); '' when not known.
+  vendor: string
+  model: string
   // undefined: the figures could not be loaded (see FleetInputs), which
   // is not the same as none. null: loaded, and this device has none.
   loss: FleetLoss | null | undefined
@@ -196,12 +200,27 @@ export function buildFleetRows(inp: FleetInputs): FleetRow[] {
     const state = deviceState(d.last_heard, inp.nowMs)
     const l = loss ? (loss.get(d.exporter) ?? null) : undefined
     const a = alerts ? (alerts.get(d.exporter) ?? null) : undefined
-    return { device: d, state, loss: l, alerts: a, reasons: reasonsFor(state, d, l, a, inp.pinned) }
+    const vm = deviceVendorModel(d.sys_object_id, d.sys_descr)
+    return {
+      device: d,
+      state,
+      vendor: vm.vendor,
+      model: vm.model,
+      loss: l,
+      alerts: a,
+      reasons: reasonsFor(state, d, l, a, inp.pinned),
+    }
   })
 }
 
 export function fleetName(r: FleetRow): string {
   return r.device.sys_name || r.device.exporter
+}
+
+// fleetModel is a row's vendor and model as one text, '' when SNMP has
+// not said.
+export function fleetModel(r: FleetRow): string {
+  return vendorModelLabel(r)
 }
 
 // A sender with datagram counts that is not a listed device. sFlow
@@ -299,6 +318,7 @@ function stateSortValue(s: DeviceState): number {
 
 export const FLEET_COLUMNS = {
   name: { get: (r) => r.device.sys_name || null, first: 'asc' },
+  model: { get: (r) => fleetModel(r) || null, first: 'asc' },
   address: { get: (r) => r.device.exporter, first: 'asc' },
   location: { get: (r) => r.device.sys_location.trim() || null, first: 'asc' },
   state: { get: (r) => stateSortValue(r.state), first: 'asc' },
@@ -325,12 +345,39 @@ export type FleetStateFilter = 'all' | DeviceState['kind']
 
 export const FLEET_STATE_FILTERS: FleetStateFilter[] = ['all', 'reporting', 'down', 'snmp_only']
 
+// The vendor filter's value for devices with no vendor: SNMP has not
+// walked them, or their enterprise number is not a listed one. No
+// vendor is named this.
+export const FLEET_VENDOR_UNKNOWN = 'unknown'
+
+// One entry of the vendor filter: a vendor present in the fleet and how
+// many devices are its.
+export type FleetVendorCount = { vendor: string; count: number }
+
+// fleetVendors lists the vendors present, most devices first, with the
+// devices of no known vendor last as FLEET_VENDOR_UNKNOWN.
+export function fleetVendors(rows: FleetRow[]): FleetVendorCount[] {
+  const counts = new Map<string, number>()
+  let unknown = 0
+  for (const r of rows) {
+    if (r.vendor) counts.set(r.vendor, (counts.get(r.vendor) ?? 0) + 1)
+    else unknown++
+  }
+  const out = [...counts]
+    .map(([vendor, count]) => ({ vendor, count }))
+    .sort((a, b) => b.count - a.count || a.vendor.localeCompare(b.vendor))
+  if (unknown > 0) out.push({ vendor: FLEET_VENDOR_UNKNOWN, count: unknown })
+  return out
+}
+
 // FleetView is everything about the fleet table an operator can
 // change, and so everything a link to it can carry.
 export type FleetView = {
-  // Text matched against name, address and location.
+  // Text matched against name, address, location, vendor and model.
   q: string
   state: FleetStateFilter
+  // '' is every vendor; a vendor's name; or FLEET_VENDOR_UNKNOWN.
+  vendor: string
   alerting: boolean
   loss: boolean
   // Only devices that need attention: down, alerting or losing.
@@ -346,6 +393,7 @@ export type FleetView = {
 export const DEFAULT_FLEET_VIEW: FleetView = {
   q: '',
   state: 'all',
+  vendor: '',
   alerting: false,
   loss: false,
   attention: false,
@@ -360,6 +408,7 @@ export function filterFleet(rows: FleetRow[], v: FleetView): FleetRow[] {
   const needle = v.q.trim().toLowerCase()
   return rows.filter((r) => {
     if (v.state !== 'all' && r.state.kind !== v.state) return false
+    if (v.vendor !== '' && (r.vendor || FLEET_VENDOR_UNKNOWN) !== v.vendor) return false
     if (v.alerting && !r.alerts) return false
     if (v.loss && !hasLoss(r)) return false
     if (v.attention && !needsAttention(r)) return false
@@ -368,16 +417,18 @@ export function filterFleet(rows: FleetRow[], v: FleetView): FleetRow[] {
     return (
       d.exporter.toLowerCase().includes(needle) ||
       d.sys_name.toLowerCase().includes(needle) ||
-      d.sys_location.toLowerCase().includes(needle)
+      d.sys_location.toLowerCase().includes(needle) ||
+      fleetModel(r).toLowerCase().includes(needle)
     )
   })
 }
 
 // filterUnlisted applies the fleet table's filters to the unlisted
 // senders. All that is known of one is its address and its loss, so it
-// matches the text filter by address, and no state or alert filter.
+// matches the text filter by address, and no state, vendor or alert
+// filter.
 export function filterUnlisted(unlisted: UnlistedLoss[], v: FleetView): UnlistedLoss[] {
-  if (v.state !== 'all' || v.alerting) return []
+  if (v.state !== 'all' || v.vendor !== '' || v.alerting) return []
   const needle = v.q.trim().toLowerCase()
   return unlisted.filter((u) => {
     if ((v.loss || v.attention) && u.loss.seq_gaps === 0) return false
@@ -413,6 +464,7 @@ export function pageCount(total: number): number {
 const P = {
   q: 'dq',
   state: 'dstate',
+  vendor: 'dvendor',
   alerting: 'dalerting',
   loss: 'dloss',
   attention: 'dattention',
@@ -443,6 +495,7 @@ export function readFleetView(search: string = window.location.search): FleetVie
   return {
     q: sp.get(P.q) ?? '',
     state: (FLEET_STATE_FILTERS as string[]).includes(state ?? '') ? (state as FleetStateFilter) : 'all',
+    vendor: sp.get(P.vendor) ?? '',
     alerting: sp.get(P.alerting) === '1',
     loss: sp.get(P.loss) === '1',
     attention: sp.get(P.attention) === '1',
@@ -458,6 +511,7 @@ function applyFleetView(sp: URLSearchParams, v: Partial<FleetView>): void {
   for (const p of FLEET_PARAMS) sp.delete(p)
   if (v.q) sp.set(P.q, v.q)
   if (v.state && v.state !== 'all') sp.set(P.state, v.state)
+  if (v.vendor) sp.set(P.vendor, v.vendor)
   if (v.alerting) sp.set(P.alerting, '1')
   if (v.loss) sp.set(P.loss, '1')
   if (v.attention) sp.set(P.attention, '1')
@@ -512,6 +566,8 @@ export const FLEET_CSV_COLUMNS = [
   'name',
   'address',
   'location',
+  'vendor',
+  'model',
   'state',
   'last_heard',
   'flows',
@@ -585,6 +641,8 @@ export function fleetCSV(rows: FleetRow[], unlisted: UnlistedLoss[] = []): strin
       csvText(d.sys_name),
       d.exporter,
       csvText(d.sys_location),
+      csvText(r.vendor),
+      csvText(r.model),
       DEVICE_STATE_LABEL[r.state.kind],
       csvTime(d.last_heard),
       String(d.flows),
@@ -603,6 +661,7 @@ export function fleetCSV(rows: FleetRow[], unlisted: UnlistedLoss[] = []): strin
       '',
       csvText(u.exporter),
       '',
+      ...['', ''],
       UNLISTED_STATE_LABEL,
       ...['', '', '', '', ''],
       ...csvLossCells(u.loss),

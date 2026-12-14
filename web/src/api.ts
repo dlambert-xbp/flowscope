@@ -74,6 +74,12 @@ export type Device = {
   // walked the exporter; the Devices left-rail uses it to group
   // exporters by site (see lib/deviceGroups.ts).
   sys_location: string
+  // sys_object_id and sys_descr are the latest walked sysObjectID and
+  // sysDescr: lib/oidModels.ts names the vendor and model from them.
+  // Empty when SNMP has not walked the device; absent from an api
+  // older than the fields.
+  sys_object_id?: string
+  sys_descr?: string
   flows: number
   bytes: number
   packets: number

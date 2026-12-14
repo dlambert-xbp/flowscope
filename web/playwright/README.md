@@ -114,7 +114,12 @@ notice immediately if broken:
     50 rows a page over 120 devices, sort and filters over all of them,
     filter, sort and page in the URL, a row opens its device and the
     way back keeps the view, and the CSV export holds the filtered
-    rows with formula-like names made safe. A rail group lists 50
+    rows with formula-like names made safe. Each row names the device's
+    vendor and model from its sysObjectID and sysDescr (the exact model
+    for Arista, shown whole, "—" when SNMP has not said); a vendor filter lists the
+    vendors present with counts and is kept in the URL (`dvendor`), the
+    text filter matches vendor and model, the column sorts, and the CSV
+    has both. A rail group lists 50
     devices until asked for all; the rail filter searches every device.
 19. Header search (`/api/search`, the device list, the device and its
     interfaces stubbed): Ctrl+K and "/" focus the box, one character is
