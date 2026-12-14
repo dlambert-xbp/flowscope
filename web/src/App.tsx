@@ -444,7 +444,7 @@ function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
         <span className="relative w-4 h-4 border-[1.5px] border-accent">
           <span className="absolute inset-[3px] bg-accent" />
         </span>
-        <span className="font-semibold tracking-tight text-[14px]">
+        <span className="font-semibold tracking-tight text-[14px]" data-testid="brand-name">
           {getConfig().display_name}
           <span className="text-accent">.</span>
         </span>

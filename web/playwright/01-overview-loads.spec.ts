@@ -16,9 +16,14 @@ test('overview loads with brand bar and health panel', async ({ page }) => {
 
   await page.goto('/')
 
-  // Brand text from /api/config/effective → default "FlowScope".
-  // Lives in the bar to the left of the tabs.
-  await expect(page.getByText('FlowScope', { exact: false })).toBeVisible()
+  // The brand in the bar is whatever Settings > General names this
+  // install (default "FlowScope"), followed by the accent dot; the
+  // browser tab carries the same name.
+  const brand = page.getByTestId('brand-name')
+  await expect(brand).toBeVisible()
+  const name = ((await brand.textContent()) ?? '').replace(/\.$/, '')
+  expect(name.trim().length).toBeGreaterThan(0)
+  await expect(page).toHaveTitle(name)
 
   // Overview is the default tab on first paint; aria-selected reflects
   // it. We look up by data-testid so a future label rename doesn't

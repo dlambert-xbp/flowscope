@@ -34,6 +34,9 @@ export async function hydrateConfig(): Promise<void> {
     if (!r.ok) return
     const body = (await r.json()) as Partial<EffectiveConfig>
     cached = { ...DEFAULTS, ...body }
+    // The browser tab carries the install's name too, so a test and a
+    // production instance open side by side can be told apart.
+    if (cached.display_name.trim()) document.title = cached.display_name
   } catch {
     // network error / timeout / abort — keep defaults
   }
