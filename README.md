@@ -276,7 +276,7 @@ All services are configured with environment variables. Secret-bearing variables
 - **Data residency.** The only outbound traffic is what you configure: webhook URLs and the devices you poll.
 - **Supply chain.** Third-party GitHub Actions are pinned to commit SHAs. Service and web images are signed with cosign (keyless) on `main` and on release tags.
 
-To report a vulnerability, please contact the maintainer privately rather than opening a public issue. A formal `SECURITY.md` is tracked in [#86](https://github.com/dlambert-xbp/flowscope/issues/86).
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) rather than opening a public issue.
 
 ## REST API
 
@@ -385,7 +385,6 @@ Workflows run on every pull request and on pushes to `main`.
 | [#83](https://github.com/dlambert-xbp/flowscope/issues/83) | Bring CLAUDE.md, BUILD.md and TASKS.md up to date |
 | [#84](https://github.com/dlambert-xbp/flowscope/issues/84) | WebSocket live stream (`/api/stream`) |
 | [#85](https://github.com/dlambert-xbp/flowscope/issues/85) | gNMI streaming telemetry (Phase 3) |
-| [#86](https://github.com/dlambert-xbp/flowscope/issues/86) | SECURITY.md, CONTRIBUTING.md, templates and Dependabot |
 
 Longer-term direction (multi-replica ClickHouse with Keeper, cold-tier storage, Flows and Monitoring workspaces, GeoIP enrichment) is described in [VISION.md](VISION.md).
 
@@ -407,9 +406,9 @@ Longer-term direction (multi-replica ClickHouse with Keeper, cold-tier storage, 
 
 ## Contributing
 
-1. Branch from `main` and open a pull request; all CI workflows must pass.
+1. Branch from `main` and open a pull request; all CI workflows must pass. See [CONTRIBUTING.md](CONTRIBUTING.md).
 2. Follow the [working agreement](CLAUDE.md#working-agreement): race-clean tests, golden tests for parsers, migrations with tests, a counter for every new failure mode.
-3. Report bugs and feature requests in [Issues](https://github.com/dlambert-xbp/flowscope/issues).
+3. Report bugs and feature requests in [Issues](https://github.com/dlambert-xbp/flowscope/issues); report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

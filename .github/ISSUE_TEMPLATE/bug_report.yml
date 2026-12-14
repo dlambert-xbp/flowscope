@@ -1,0 +1,58 @@
+name: Bug report
+description: Something FlowScope does wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here; use the private reporting link on the new-issue page.
+        Remove real hostnames, addresses, tokens and SNMP credentials before posting.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - ingest (NetFlow / IPFIX / sFlow)
+        - api
+        - alert
+        - snmp
+        - web UI
+        - deployment (compose / Helm / infra)
+        - other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Commit SHA or image tag.
+    validations:
+      required: true
+  - type: input
+    id: deployment
+    attributes:
+      label: Deployment
+      description: Docker Compose, Helm, or something else; exporter vendor and flow protocol if relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and metrics
+      description: Relevant service logs or `/metrics` counters, redacted.
+      render: text
