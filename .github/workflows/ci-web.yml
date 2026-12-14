@@ -1,12 +1,12 @@
 # Web CI — install, typecheck, lint, vitest, build.
 #
-# Scripts in web/package.json today (verified at PR time):
-#   dev, build, preview, lint
-# `lint` is `tsc --noEmit` (acts as typecheck today).
-# `test` (vitest) and `typecheck` are not wired yet — they're called out
-# in CLAUDE.md as expected scripts. We run them conditionally so the
-# workflow passes today and becomes a hard gate the moment they land in
-# package.json.
+# Every step runs a script from web/package.json and is a hard gate:
+#   typecheck  tsc --noEmit
+#   lint       tsc --noEmit (the same check today; kept as its own step
+#              so the two gate independently once lint is a linter)
+#   test       vitest run — the unit tests in web/src/**/*.test.{ts,tsx}
+#   build      tsc --noEmit && vite build
+# The Playwright specs in web/playwright/ run in ci-e2e-playwright.yml.
 #
 # Pin third-party actions to commit SHAs (tag comment next to each pin).
 
@@ -58,31 +58,16 @@ jobs:
           fi
 
       - name: Typecheck
-        # `lint` is `tsc --noEmit` today, so it doubles as the typecheck.
-        # Once a real `typecheck` script lands we'll prefer it; until
-        # then this is the canonical type check.
-        #
-        # `node -p` parses package.json so we don't depend on the exact
-        # whitespace of `npm run`'s table output.
-        run: |
-          if node -e "process.exit(require('./package.json').scripts?.typecheck ? 0 : 1)"; then
-            npm run typecheck
-          else
-            echo "No 'typecheck' script yet — falling back to 'lint' (tsc --noEmit)."
-            npm run lint
-          fi
+        run: npm run typecheck
 
       - name: Lint
-        # Distinct from the typecheck step above so that once `lint`
-        # becomes an ESLint invocation and `typecheck` becomes `tsc`,
-        # both gate independently.
+        # The same `tsc --noEmit` as the typecheck today. A separate step
+        # so that once `lint` becomes an ESLint invocation both gate
+        # independently.
         run: npm run lint
 
       - name: Unit tests (vitest)
-        # `test` isn't in package.json yet. When it is, this becomes a
-        # hard gate. `--if-present` keeps npm quiet if the script is
-        # missing.
-        run: npm test --if-present
+        run: npm test
 
       - name: Build
         # `build` is `tsc --noEmit && vite build` per package.json.

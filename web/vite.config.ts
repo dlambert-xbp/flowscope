@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -21,5 +22,13 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: true,
+  },
+  // Vitest (`npm run test`). Only src/**/*.test.{ts,tsx} are unit tests:
+  // the Playwright specs in playwright/ are run by `npm run e2e`. Tests
+  // run in Node; one that needs a DOM opts in with a
+  // `// @vitest-environment jsdom` comment at the top of the file.
+  test: {
+    include: ['src/**/*.test.{ts,tsx}'],
+    environment: 'node',
   },
 })
