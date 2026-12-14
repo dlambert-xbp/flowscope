@@ -193,19 +193,24 @@ describe('column width maths', () => {
 })
 
 describe('parseSavedWidths', () => {
-  it('reads the saved object, whichever column it names as flexible', () => {
-    expect(parseSavedWidths('{"w":[100,120,80],"f":1}', 3)).toEqual([100, 120, 80])
+  it('reads the saved object, which names the last column as the flexible one', () => {
     expect(parseSavedWidths('{"w":[100,120,80],"f":2}', 3)).toEqual([100, 120, 80])
-    expect(parseSavedWidths('{"w":[100,120,80]}', 3)).toEqual([100, 120, 80])
   })
 
-  it('reads the first format, a bare array', () => {
-    expect(parseSavedWidths('[100,120,80]', 3)).toEqual([100, 120, 80])
+  it('ignores widths saved when another column took up the slack', () => {
+    // The build before this one: f is the widest column, or missing,
+    // and the width saved for that column was never drawn.
+    expect(parseSavedWidths('{"w":[100,120,80],"f":1}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,120,80],"f":0}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,120,80],"f":null}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,120,80]}', 3)).toBeNull()
+    // The first format, a bare array.
+    expect(parseSavedWidths('[100,120,80]', 3)).toBeNull()
   })
 
-  it('keeps widths saved under the old 40px minimum and pulls in the extremes', () => {
-    expect(parseSavedWidths('{"w":[100,40,9000],"f":0}', 3)).toEqual([100, 40, 4000])
-    expect(parseSavedWidths('[100,4,80]', 3)).toEqual([100, 16, 80])
+  it('keeps widths under the minimum a drag stops at and pulls in the extremes', () => {
+    expect(parseSavedWidths('{"w":[100,40,9000],"f":2}', 3)).toEqual([100, 40, 4000])
+    expect(parseSavedWidths('{"w":[100,4,80],"f":2}', 3)).toEqual([100, 16, 80])
   })
 
   it('ignores anything else instead of throwing', () => {
@@ -214,14 +219,15 @@ describe('parseSavedWidths', () => {
     expect(parseSavedWidths('not json', 3)).toBeNull()
     expect(parseSavedWidths('null', 3)).toBeNull()
     expect(parseSavedWidths('42', 3)).toBeNull()
-    expect(parseSavedWidths('{"w":"nope"}', 3)).toBeNull()
-    expect(parseSavedWidths('{"w":[100,"x",80]}', 3)).toBeNull()
-    expect(parseSavedWidths('{"w":[100,-5,80]}', 3)).toBeNull()
-    expect(parseSavedWidths('{"w":[100,0,80]}', 3)).toBeNull()
-    expect(parseSavedWidths('{"w":[100,1e999,80]}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":"nope","f":2}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,"x",80],"f":2}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,-5,80],"f":2}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,0,80],"f":2}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,1e999,80],"f":2}', 3)).toBeNull()
     // Saved for another column count.
-    expect(parseSavedWidths('[100,120,80]', 4)).toBeNull()
-    expect(parseSavedWidths('[]', 0)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,120],"f":2}', 3)).toBeNull()
+    expect(parseSavedWidths('{"w":[100,120,80],"f":2}', 4)).toBeNull()
+    expect(parseSavedWidths('{"w":[],"f":-1}', 0)).toBeNull()
   })
 })
 
@@ -292,6 +298,7 @@ describe('isRowClick', () => {
 
 describe('DataTable', () => {
   const KEY = 'flowscope.table.unit.3'
+  const SAVED = '{"w":[100,120,80],"f":2}'
 
   function renderTable(props: { pinLast?: number } = {}) {
     const { container } = render(
@@ -337,11 +344,20 @@ describe('DataTable', () => {
   })
 
   it('fixes every column but the last at its saved width', () => {
-    localStorage.setItem(KEY, '{"w":[100,120,80],"f":1}')
+    localStorage.setItem(KEY, SAVED)
     const { table, colWidths } = renderTable()
     // The last column has no width: it takes what the table leaves.
     expect(colWidths()).toEqual(['100px', '120px', ''])
     expect(table.classList.contains('fs-sized')).toBe(true)
+  })
+
+  it('lays itself out over widths an earlier build saved, and leaves them stored', () => {
+    // f: 1 is that build's flexible column, the widest.
+    localStorage.setItem(KEY, '{"w":[100,120,80],"f":1}')
+    const { table, colWidths } = renderTable()
+    expect(colWidths()).toEqual([])
+    expect(table.classList.contains('fs-sized')).toBe(false)
+    expect(localStorage.getItem(KEY)).toBe('{"w":[100,120,80],"f":1}')
   })
 
   it('ignores saved widths it cannot read', () => {
@@ -357,7 +373,7 @@ describe('DataTable', () => {
   })
 
   it('resizes the focused handle\'s column with the arrow keys and saves it', () => {
-    localStorage.setItem(KEY, '[100,120,80]')
+    localStorage.setItem(KEY, SAVED)
     const { colWidths } = renderTable()
     const handle = screen.getByTestId('col-resize-a')
     // One step is 8px.
@@ -374,20 +390,72 @@ describe('DataTable', () => {
   })
 
   it('does not resize the last column, which takes the slack', () => {
-    localStorage.setItem(KEY, '[100,120,80]')
+    localStorage.setItem(KEY, SAVED)
     const { colWidths } = renderTable()
     fireEvent.keyDown(screen.getByTestId('col-resize-2'), { key: 'ArrowRight' })
     expect(colWidths()).toEqual(['100px', '120px', ''])
-    expect(localStorage.getItem(KEY)).toBe('[100,120,80]')
+    expect(localStorage.getItem(KEY)).toBe(SAVED)
   })
 
   it('goes back to the automatic layout and forgets the widths on Delete', () => {
-    localStorage.setItem(KEY, '[100,120,80]')
+    localStorage.setItem(KEY, SAVED)
     const { table, colWidths } = renderTable()
     fireEvent.keyDown(screen.getByTestId('col-resize-b'), { key: 'Delete' })
     expect(colWidths()).toEqual([])
     expect(table.classList.contains('fs-sized')).toBe(false)
     expect(localStorage.getItem(KEY)).toBeNull()
+  })
+
+  it('fits a column on a double-click and keeps the wrapper where it was scrolled', () => {
+    localStorage.setItem(KEY, SAVED)
+    const { colWidths } = renderTable()
+    const wrap = screen.getByTestId('table-unit-scroll')
+    const handle = screen.getByTestId('col-resize-a')
+    const th = handle.closest('th') as HTMLTableCellElement
+    wrap.scrollLeft = 900
+    // What a browser does while the column is measured: the table is
+    // narrower for the reading, so the scroll position is pulled in.
+    th.getBoundingClientRect = () => {
+      wrap.scrollLeft = 100
+      return { width: 150.2 } as DOMRect
+    }
+    fireEvent.doubleClick(handle)
+    expect(wrap.scrollLeft).toBe(900)
+    // 150.2px of content, rounded up.
+    expect(colWidths()).toEqual(['151px', '120px', ''])
+    expect(localStorage.getItem(KEY)).toBe('{"w":[151,120,80],"f":2}')
+  })
+
+  it('holds the scroll width of a wrapper scrolled sideways for the length of a drag', () => {
+    localStorage.setItem(KEY, SAVED)
+    const { colWidths } = renderTable()
+    const wrap = screen.getByTestId('table-unit-scroll')
+    const handle = screen.getByTestId('col-resize-a')
+    Object.defineProperty(wrap, 'scrollWidth', { configurable: true, value: 2192 })
+    wrap.scrollLeft = 1192
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 500 })
+    const hold = wrap.querySelector('[data-fs-hold]') as HTMLElement
+    expect(hold.style.width).toBe('2192px')
+    // 30px to the left: 100 - 30.
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 470 })
+    expect(colWidths()).toEqual(['70px', '120px', ''])
+    expect(wrap.querySelector('[data-fs-hold]')).toBe(hold)
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 470 })
+    expect(wrap.querySelector('[data-fs-hold]')).toBeNull()
+    expect(localStorage.getItem(KEY)).toBe('{"w":[70,120,80],"f":2}')
+  })
+
+  it('adds nothing to a wrapper that is not scrolled', () => {
+    localStorage.setItem(KEY, SAVED)
+    const { colWidths } = renderTable()
+    const wrap = screen.getByTestId('table-unit-scroll')
+    const handle = screen.getByTestId('col-resize-a')
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 500 })
+    expect(wrap.querySelector('[data-fs-hold]')).toBeNull()
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 540 })
+    expect(colWidths()).toEqual(['140px', '120px', ''])
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 540 })
+    expect(localStorage.getItem(KEY)).toBe('{"w":[140,120,80],"f":2}')
   })
 
   it('leaves a table that is not laid out alone', () => {

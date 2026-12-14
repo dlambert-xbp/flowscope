@@ -11,7 +11,12 @@ import { recordConsoleErrors } from './helpers'
 // Alt + double-click puts every column back. The "inspect →" button is
 // pinned to the right edge, so it is in view however far the table is
 // scrolled, and a click on a row outside its filter values opens the
-// same drawer.
+// same drawer; a double-click there leaves it open. The handle beside
+// the pinned column works across its whole width, a column narrowed
+// with the table scrolled fully right still follows the pointer, and
+// fitting a column there leaves the table scrolled. A header cell too
+// narrow for its two sort buttons cuts them off instead of drawing
+// them over the next header.
 //
 // /api/flows/list is stubbed, so the rows are the same on any stack.
 
@@ -22,6 +27,9 @@ const VIEW_WIDTH = 1280
 const WIDTHS_KEY = 'flowscope.table.flows-investigate.8'
 // Wider than the page by a long way (2192px), so the table scrolls.
 const WIDE = { w: [300, 400, 600, 200, 200, 200, 200, 92], f: 7 }
+// The default widths with src → dst, the third column, at the 56px a
+// drag stops at: too narrow for "src ↕ → dst ↕".
+const NARROW_SRC = { w: [110, 240, 56, 70, 90, 90, 100, 92], f: 7 }
 
 // clearTables empties the saved table widths once per test, then saves
 // preset if given: the tests reload to prove a width persists, and the
@@ -57,6 +65,7 @@ function flow(n: number) {
     src_as: 0,
     dst_as: 0,
     tcp_flags: 24,
+    sampling_rate: 0,
     source: 'sflow.v5',
   }
 }
@@ -169,6 +178,89 @@ test('the inspect button stays in view however far the table is scrolled', async
   // time cell, which is plain text.
   await page.getByTestId('investigate-row').first().click({ position: { x: 20, y: 8 } })
   await expect(drawer).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toBeHidden()
+
+  // A double-click there opens it and leaves it open: the second click
+  // lands on the drawer's backdrop, which does not take it for a close.
+  await page.getByTestId('investigate-row').first().dblclick({ position: { x: 20, y: 8 } })
+  await expect(drawer).toBeVisible()
+})
+
+test('the handle beside the pinned column follows the pointer with the table scrolled right', async ({
+  page,
+}) => {
+  const errors = recordConsoleErrors(page)
+  await clearTables(page, JSON.stringify(WIDE))
+  await stubList(page)
+  const table = await openInvestigate(page)
+
+  const scroll = page.getByTestId('table-flows-investigate-scroll')
+  await expect
+    .poll(() => scroll.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeGreaterThan(200)
+  await scroll.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth
+  })
+  await expect.poll(async () => (await headerBox(page, 'observed')).x).toBeLessThan(0)
+
+  const handle = table.getByTestId('col-resize-bytes')
+  const before = await handle.boundingBox()
+  if (!before) throw new Error('col-resize-bytes has no box')
+  const bytesBefore = await headerWidth(page, 'bytes')
+
+  // Pressed two pixels inside the strip's right end: the pinned header
+  // cell starts at this column's edge and must not lie over the strip.
+  const x = before.x + before.width - 2
+  const y = before.y + before.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x - 30, y, { steps: 5 })
+  await page.mouse.move(x - 60, y, { steps: 5 })
+
+  // Mid-drag the column is 60px narrower and its handle has moved 60px
+  // left with the pointer: the wrapper has not scrolled back under it.
+  await expect
+    .poll(async () => Math.abs((await headerWidth(page, 'bytes')) - (bytesBefore - 60)))
+    .toBeLessThanOrEqual(2)
+  const during = await handle.boundingBox()
+  if (!during) throw new Error('col-resize-bytes has no box mid-drag')
+  expect(Math.abs(during.x - (before.x - 60))).toBeLessThanOrEqual(2)
+  await page.mouse.up()
+
+  await expect
+    .poll(async () => Math.abs((await headerWidth(page, 'bytes')) - (bytesBefore - 60)))
+    .toBeLessThanOrEqual(2)
+  expect(await inspectOutside(page)).toBe(0)
+
+  // Fitting the column from here leaves the table scrolled to its
+  // right end, not thrown back toward the start.
+  await handle.dblclick()
+  await expect.poll(() => headerWidth(page, 'bytes')).toBeLessThan(bytesBefore - 62)
+  await expect
+    .poll(() => scroll.evaluate((el) => el.scrollWidth - el.clientWidth - el.scrollLeft))
+    .toBeLessThanOrEqual(1)
+  expect(await scroll.evaluate((el) => el.scrollLeft)).toBeGreaterThan(200)
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+test('a header too narrow for its two sort buttons does not run into the next', async ({
+  page,
+}) => {
+  const errors = recordConsoleErrors(page)
+  await clearTables(page, JSON.stringify(NARROW_SRC))
+  await stubList(page)
+  await openInvestigate(page)
+
+  // Fixed at the saved widths: the first button of each of the two
+  // cells starts one 56px column apart (224px before any are fixed).
+  await expect
+    .poll(async () => (await headerBox(page, 'proto')).x - (await headerBox(page, 'src')).x)
+    .toBeLessThanOrEqual(58)
+  const dst = await headerBox(page, 'dst')
+  const proto = await headerBox(page, 'proto')
+  expect(dst.x + dst.width).toBeLessThanOrEqual(proto.x + 1)
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })
 
 test('a dragged column follows the pointer, keeps the sort, and survives a reload', async ({

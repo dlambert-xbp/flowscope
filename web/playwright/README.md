@@ -153,7 +153,12 @@ notice immediately if broken:
     column handle 90px makes that column 90px wider and leaves the
     column before it where it was, does not re-sort, and the width
     survives a reload; a double-click fits the column to its content,
-    Alt + double-click puts every column back.
+    Alt + double-click puts every column back. A double-click on a row
+    leaves the drawer open. With the table scrolled fully right, the
+    handle beside the pinned column takes a press at its right end,
+    follows the pointer while its column is narrowed, and a fit leaves
+    the table scrolled. A src → dst header saved at 56px keeps its
+    second sort button out of the next header.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

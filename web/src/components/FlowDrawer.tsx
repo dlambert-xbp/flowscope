@@ -79,7 +79,12 @@ export function FlowDrawer({
     >
       <button
         aria-label="Close drawer"
-        onClick={onClose}
+        // Not the second click of a double-click: the first may be the
+        // one that opened the drawer (a double-click on a row), and
+        // this one would shut it again at once.
+        onClick={(e) => {
+          if (e.detail < 2) onClose()
+        }}
         className="absolute inset-0 bg-ink/60 backdrop-blur-[2px] cursor-default"
       />
       <aside className="absolute right-0 top-0 h-full w-full max-w-[820px] bg-ink border-l border-line flex flex-col shadow-2xl">

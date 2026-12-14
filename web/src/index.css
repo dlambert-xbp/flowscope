@@ -226,6 +226,17 @@ table.fs-sized > thead > tr > th > .th-label {
   white-space: nowrap;
 }
 table.fs-sized > thead > tr > th > .th-label { display: block; }
+/* A cell of several sort buttons (Investigate: src → dst): the buttons
+   shorten like a lone one and what still does not fit is cut off at
+   the cell, not drawn over the next header. */
+table.fs-sized > thead > tr > th > .th-multi {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+table.fs-sized > thead > tr > th > .th-multi > .th-sort { min-width: 0; }
+table.fs-sized > thead > tr > th > .th-multi > :not(.th-sort) { flex: none; }
 table.fs-sized > thead > tr > th .th-arrow { flex: none; }
 table.fs-sized > tbody > tr > td:not([colspan]) {
   overflow: hidden;
@@ -257,6 +268,20 @@ table.fs-pin > tbody > tr > td:last-child:not([colspan]) {
 }
 /* Above the resize handles of the header cells scrolled under it. */
 table.fs-pin > thead > tr > th:last-child { z-index: 2; }
+/* Which would hide the half of the handle before it that reaches over
+   the edge between them: that one handle lies wholly inside its own
+   column instead, its line on the edge. */
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize { right: 0; }
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize::after { left: 11px; }
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:hover::after,
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:focus-visible::after,
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize.is-dragging::after { left: 10px; }
+@media (pointer: coarse) {
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize::after { left: 23px; }
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:hover::after,
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:focus-visible::after,
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize.is-dragging::after { left: 22px; }
+}
 table.fs-pin > tbody > tr.bg-accent-wash > td:last-child:not([colspan]) {
   background-image: linear-gradient(var(--color-accent-wash), var(--color-accent-wash));
 }

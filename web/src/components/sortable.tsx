@@ -123,11 +123,14 @@ export function tableMinWidth(widths: number[], last?: number): number {
 }
 
 // parseSavedWidths reads what saveWidths wrote for a table of cols
-// columns: {w: widths, f: index}. f named the column that took up the
-// slack when any column could; the last column always does now, so f
-// is ignored. A bare array, the first format, is read too. Anything
-// else (another column count, a value that is not a positive number,
-// text that is not JSON) is null, and the table lays itself out.
+// columns: {w: widths, f: index of the last column}. Anything else is
+// null, and the table lays itself out: another column count, a value
+// that is not a positive number, text that is not JSON, and widths
+// saved when another column took up the slack (f is some other column
+// or missing, or the value is a bare array). That column was the
+// widest; the width saved for it was measured once and never drawn,
+// so fixing it there now would open a table that used to fit wider
+// than its container.
 export function parseSavedWidths(raw: string | null | undefined, cols: number): number[] | null {
   if (!raw || cols <= 0) return null
   let v: unknown
@@ -136,11 +139,9 @@ export function parseSavedWidths(raw: string | null | undefined, cols: number): 
   } catch {
     return null
   }
-  const w: unknown = Array.isArray(v)
-    ? v
-    : v !== null && typeof v === 'object'
-      ? (v as { w?: unknown }).w
-      : null
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return null
+  const { w, f } = v as { w?: unknown; f?: unknown }
+  if (f !== cols - 1) return null
   if (!Array.isArray(w) || w.length !== cols) return null
   if (!w.every((x) => typeof x === 'number' && Number.isFinite(x) && x > 0)) return null
   return (w as number[]).map((x) => clampWidth(x, SAVED_MIN, COL_MAX))
@@ -201,7 +202,8 @@ function loadWidths(id: string, cols: number): number[] | null {
 
 // Saved as {w: widths, f: index of the last column}: f is what a build
 // from before the last column always took the slack reads as the
-// column that does, so its tables open the same from these widths.
+// column that does, so its tables open the same from these widths,
+// and what parseSavedWidths tells these widths from that build's by.
 function saveWidths(id: string, widths: number[]) {
   try {
     localStorage.setItem(
@@ -248,11 +250,29 @@ function measureColumns(table: HTMLTableElement): number[] | null {
   return widths.length > 0 && widths.every((w) => w > 0) ? widths : null
 }
 
+// holdScroll notes how far every ancestor of el is scrolled and returns
+// what scrolls them back there. A layout read while the table is
+// narrower or shorter than it is drawn can pull a scroll position in
+// to fit; this undoes it.
+function holdScroll(el: Element): () => void {
+  const held: Array<[Element, number, number]> = []
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (p.scrollLeft !== 0 || p.scrollTop !== 0) held.push([p, p.scrollLeft, p.scrollTop])
+  }
+  return () => {
+    for (const [p, left, top] of held) {
+      if (p.scrollLeft !== left) p.scrollLeft = left
+      if (p.scrollTop !== top) p.scrollTop = top
+    }
+  }
+}
+
 // naturalWidth measures how wide column i's content is: its header and
 // every row now in the table, each on one line, padding included. The
 // table is switched to the automatic layout at its content's width for
 // the reading and put back before the browser paints. Rows that span
 // columns (an open chart) are left out: they are not column content.
+// Whatever was scrolled, the wrapper or the page, stays where it was.
 function naturalWidth(table: HTMLTableElement, i: number): number | null {
   const cell = headerCells(table)[i]
   if (!cell) return null
@@ -269,14 +289,16 @@ function naturalWidth(table: HTMLTableElement, i: number): number | null {
   const hadSized = table.classList.contains('fs-sized')
   // fs-sized keeps every cell on one line (index.css).
   if (!hadSized) table.classList.add('fs-sized')
+  const restoreScroll = holdScroll(table)
   let w = 0
   try {
     set(table, 'table-layout', 'auto')
     set(table, 'width', 'max-content')
     set(table, 'min-width', '0')
-    table.querySelectorAll<HTMLElement>(':scope > colgroup > col').forEach((c) => {
-      set(c, 'width', 'auto')
-    })
+    for (const group of Array.from(table.children)) {
+      if (group.tagName !== 'COLGROUP') continue
+      for (const col of Array.from(group.children)) set(col as HTMLElement, 'width', 'auto')
+    }
     for (const body of Array.from(table.tBodies)) {
       for (const row of Array.from(body.rows)) {
         for (const td of Array.from(row.cells)) {
@@ -288,6 +310,7 @@ function naturalWidth(table: HTMLTableElement, i: number): number | null {
   } finally {
     for (let k = undo.length - 1; k >= 0; k--) undo[k]()
     if (!hadSized) table.classList.remove('fs-sized')
+    restoreScroll()
   }
   return w > 0 ? w : null
 }
@@ -302,8 +325,10 @@ function naturalWidth(table: HTMLTableElement, i: number): number | null {
 // or shrinks with it and scrolls sideways once it is wider than its
 // container. While the columns add up to less than the container the
 // last column takes the rest (it has no handle of its own); no other
-// column's width ever changes. Widths persist in localStorage under
-// id, per column count.
+// column's width ever changes. A column narrowed while the wrapper is
+// scrolled sideways still follows the pointer: the wrapper keeps its
+// scroll width until the drag ends. Widths persist in localStorage
+// under id, per column count.
 //
 // On a handle: double-click fits the column to its content (header and
 // the rows now shown, up to FIT_MAX); Alt + double-click puts every
@@ -437,6 +462,21 @@ export function DataTable({
           // No capture (a synthetic event): the window listeners below
           // still follow the pointer.
         }
+        // A wrapper scrolled sideways keeps its scroll width for the
+        // length of the drag: were it to shrink with the column, the
+        // browser would pull the scroll position in by as much and the
+        // handle would stay put under a pointer that had moved. An
+        // empty block as wide as the wrapper's content holds it; the
+        // wrapper settles when the drag ends.
+        const wrap = wrapRef.current
+        let hold: HTMLDivElement | null = null
+        if (wrap && wrap.scrollLeft > 0) {
+          hold = document.createElement('div')
+          hold.setAttribute('data-fs-hold', '')
+          hold.setAttribute('aria-hidden', 'true')
+          hold.style.cssText = `width:${wrap.scrollWidth}px;height:0;pointer-events:none`
+          wrap.appendChild(hold)
+        }
         const startX = e.clientX
         const startW = base[i]
         let latest: number[] | null = null
@@ -463,9 +503,19 @@ export function DataTable({
           handle.classList.remove('is-dragging')
           document.body.classList.remove('col-resizing')
           if (endDrag.current === end) endDrag.current = null
-          if (!latest) return
-          if (keep) saveWidths(id, latest)
-          else setWidths(before)
+          if (latest) {
+            if (keep) saveWidths(id, latest)
+            else setWidths(before)
+          }
+          if (hold) {
+            hold.remove()
+            hold = null
+            // The table may fit its wrapper now without having changed
+            // size since the block went: the observer would not say so.
+            if (wrap && wrap.hasAttribute('data-fs-overflow')) {
+              wrap.toggleAttribute('data-fs-overflow', wrap.scrollWidth > wrap.clientWidth + 1)
+            }
+          }
         }
         const onUp = (ev: PointerEvent) => {
           if (ev.pointerId === pointerId) end(true)

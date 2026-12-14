@@ -2889,36 +2889,39 @@ function ServerTh({
   // A lone button fills its cell (.th-sort); side by side, each takes
   // only the width of its text.
   const fit = sorts.length > 1 ? { width: 'auto' } : undefined
+  const buttons = sorts.map((s, i) => {
+    const isActive = active === s.key
+    return (
+      <Fragment key={s.key}>
+        {i > 0 && (
+          <span aria-hidden className="mx-1.5">
+            →
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={() => onToggle(s.key)}
+          data-testid={`investigate-sort-${s.key}`}
+          title={s.title}
+          style={fit}
+          className={`th-sort ${align === 'r' ? 'th-sort-r' : ''} ${isActive ? 'is-active' : ''}`}
+        >
+          <span>{s.label}</span>
+          <span className="th-arrow" aria-hidden>
+            {isActive ? (dir === 'asc' ? '▲' : '▼') : '↕'}
+          </span>
+        </button>
+      </Fragment>
+    )
+  })
   return (
     <th
       className={className}
       aria-sort={sorted ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}
     >
-      {sorts.map((s, i) => {
-        const isActive = active === s.key
-        return (
-          <Fragment key={s.key}>
-            {i > 0 && (
-              <span aria-hidden className="mx-1.5">
-                →
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => onToggle(s.key)}
-              data-testid={`investigate-sort-${s.key}`}
-              title={s.title}
-              style={fit}
-              className={`th-sort ${align === 'r' ? 'th-sort-r' : ''} ${isActive ? 'is-active' : ''}`}
-            >
-              <span>{s.label}</span>
-              <span className="th-arrow" aria-hidden>
-                {isActive ? (dir === 'asc' ? '▲' : '▼') : '↕'}
-              </span>
-            </button>
-          </Fragment>
-        )
-      })}
+      {/* Several buttons share a box that cuts them off at the cell
+          once the columns are fixed (.th-multi in index.css). */}
+      {sorts.length > 1 ? <span className="th-multi">{buttons}</span> : buttons}
       <ColumnResizer name={sorts[0]?.key} />
     </th>
   )
