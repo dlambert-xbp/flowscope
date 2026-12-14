@@ -126,7 +126,6 @@ notice immediately if broken:
     the typed text rules out is listed. On Flows → Investigate (flow
     list stubbed) Enter on a search row does not also open a flow, and
     under the flow drawer the shortcuts leave the focus alone.
-    error row, not "no matches".
 20. Flows → Live tail follows the filter chips (/api/flows/recent
     stubbed): with a chip in the URL the request carries it and the
     tail says it is filtered, without chips it says "all exporters";
