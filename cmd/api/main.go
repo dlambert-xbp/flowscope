@@ -139,12 +139,6 @@ func run() error {
 		authCfg.Sessions = sessAdp
 	}
 
-	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Recoverer)
-	r.Use(requestLogger)
-
 	// Webhook test endpoint reuses the dispatcher's delivery pipeline.
 	// Only available when crypter is configured because endpoint
 	// secrets are sealed. The dispatcher itself runs in cmd/alert, not
@@ -188,6 +182,39 @@ func run() error {
 	if creds != nil {
 		h.scans = newScanRegistry()
 	}
+	r := newRouter(authCfg, h)
+
+	srv := &http.Server{
+		Addr:              httpAddr,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	slog.Info("flowscope api started", "addr", httpAddr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http: %w", err)
+	}
+	return nil
+}
+
+// newRouter builds the api's HTTP router: the middleware stack and every
+// route with its auth tier. Split out of run() so the OpenAPI contract
+// test (openapi_contract_test.go) walks the real route table, not a copy
+// of it. A route added here must also be added to api/openapi.yaml.
+func newRouter(authCfg authz.Config, h *handlers) chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(requestLogger)
+
 	// /healthz is the k8s liveness probe — never gated. Same for the
 	// static dashboard mount and the /metrics scrape endpoint below.
 	r.Get("/healthz", h.health)
@@ -303,24 +330,7 @@ func run() error {
 	// binary is self-contained.
 	r.Mount("/", staticHandler())
 
-	srv := &http.Server{
-		Addr:              httpAddr,
-		Handler:           r,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		_ = srv.Shutdown(shutdownCtx)
-	}()
-
-	slog.Info("flowscope api started", "addr", httpAddr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("http: %w", err)
-	}
-	return nil
+	return r
 }
 
 // requestLogger emits one structured log entry per request.
