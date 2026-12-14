@@ -10,7 +10,7 @@ There are three levels you can build at, in increasing fidelity:
 | **2 — Local Docker stack** | ClickHouse + all four Go services + the SPA, real end-to-end | ~1 min | Docker Desktop |
 | **3 — Self-hosted ClickHouse on Azure** | Production data tier on a Premium SSD VM | 3–5 min | Azure CLI, an Azure subscription |
 
-Level 3 is the **data tier only** — there is no Bicep / Helm yet for the Go services or the SPA. To run those in production, you build the container images from this repo and ship them yourself; the Helm chart is in [TASKS.md](TASKS.md).
+Level 3 is the **data tier only**. To run the Go services and the SPA on Kubernetes, build the container images from this repo and install the Helm chart in [`deploy/helm/flowscope/`](deploy/helm/flowscope/README.md); the chart renders in CI, but the completed chart has not been smoke-tested on a cluster yet.
 
 ---
 
@@ -125,7 +125,7 @@ docker compose down -v
 
 Provisions a `Standard_D8s_v5` VM with a Premium SSD v2 data disk, Ubuntu 24.04, and cloud-init that installs ClickHouse, mounts the data disk, applies kernel tuning, disables transparent hugepages, and starts the systemd service. See [`deploy/infra/clickhouse-vm.bicep`](deploy/infra/clickhouse-vm.bicep) and [`deploy/infra/cloud-init.yaml`](deploy/infra/cloud-init.yaml).
 
-This level provisions the **data tier**. The Go services and the SPA still run from container images you build from this repo (compose locally, or hand-rolled VM / AKS deployment until the Helm chart lands).
+This level provisions the **data tier**. The Go services and the SPA still run from container images you build from this repo (compose locally, or the [Helm chart](deploy/helm/flowscope/README.md) on AKS, which is not yet proven on a cluster).
 
 **Prerequisites:** an Azure subscription, the `az` CLI logged in, an existing VNet + subnet for FlowScope.
 
@@ -182,7 +182,7 @@ The two static design mocks in [`mock/`](mock/) are historical — they were the
 ## What is *not* yet buildable
 
 - **`cmd/gnmi`** — streaming-telemetry ingest (Phase 3 in [VISION.md](VISION.md))
-- **Helm chart for AKS** — [`deploy/helm/flowscope/`](deploy/helm/flowscope/) doesn't exist yet; production deploys must hand-roll Deployments / Services
+- **Helm chart for AKS, end to end** — [`deploy/helm/flowscope/`](deploy/helm/flowscope/) has templates for every service and renders in CI, but the kind smoke test in its [README](deploy/helm/flowscope/README.md) has not been run and the `web` image is not built in CI
 - **OpenAPI-generated TypeScript client** — [CLAUDE.md](CLAUDE.md) describes `api/openapi.yaml` as the source of truth and `make gen-client` as the regen target, but the spec file and the Makefile target don't exist; the TS client in [web/src/api.ts](web/src/api.ts) is hand-written
 - **`internal/secrets`** — Key Vault / file / env loader is described in [CLAUDE.md](CLAUDE.md) but not yet implemented; `FLOWSCOPE_SNMP_KEY` is read directly from the env today
 - **GitHub Actions workflow files** — [`.github/workflows/`](.github/workflows/) is empty; `go test -race`, `golangci-lint`, `vitest`, `playwright`, `helm lint`, and container build + sign are intended gates but nothing enforces them

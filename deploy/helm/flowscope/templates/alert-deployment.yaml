@@ -29,7 +29,13 @@ spec:
       labels:
         {{- include "flowscope.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: alert
+        {{- if and (eq .Values.secrets.backend "kv") .Values.secrets.workloadIdentity.enabled }}
+        # Required pod label for the Azure Workload Identity mutating
+        # webhook to inject AZURE_* env vars + the projected token.
+        azure.workload.identity/use: "true"
+        {{- end }}
     spec:
+      serviceAccountName: {{ include "flowscope.serviceAccountName" . }}
       # Block on schema migrations + retention TTL applying so the
       # leader_lease table exists before the alert pod tries to read
       # it.
@@ -51,10 +57,18 @@ spec:
               value: "{{ .Values.alert.leaderLease.ttlSeconds }}s"
             - name: FLOWSCOPE_ALERT_LEASE_RENEW
               value: "{{ .Values.alert.leaderLease.renewIntervalSeconds }}s"
+            # The webhook dispatcher decrypts endpoint secrets with the
+            # same master key as api and snmp (cmd/alert/main.go);
+            # without it, endpoints that store a secret are skipped.
+            {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
             {{- range $k, $v := .Values.alert.env }}
             - name: {{ $k }}
               value: {{ include "flowscope.envValue" $v }}
             {{- end }}
+          {{- with (include "flowscope.snmpKeyVolumeMount" . | trim) }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
           # No HTTP liveness — alert serves only /metrics. Use a TCP
           # probe so kubelet restarts on a wedged process rather than
           # waiting for the lease to expire and a follower to take
@@ -71,3 +85,28 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.alert.resources | nindent 12 }}
+      {{- with (include "flowscope.snmpKeyVolume" . | trim) }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
+---
+# Prometheus /metrics on a cluster-internal Service. alert takes no
+# other inbound traffic. Followers answer here too, so this Service is
+# for scraping, not for finding the leader.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flowscope.fullname" . }}-alert-metrics
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alert
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: 9101
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "flowscope.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: alert

@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "flowscope.fullname" . }}-snmp
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snmp
+spec:
+  # Keep this at 1. The scheduler (internal/snmpx/scheduler.go) tracks
+  # in-flight walks and last-walk times in process memory and takes no
+  # leader lease, so every extra replica walks every device again on
+  # the same cadence. Scale walk throughput with FLOWSCOPE_SNMP_WORKERS
+  # (snmp.env), not with replicas.
+  replicas: {{ .Values.snmp.replicaCount }}
+  # Recreate so an upgrade never runs the old and the new scheduler
+  # side by side, which would double-walk every device for the length
+  # of the rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "flowscope.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: snmp
+  template:
+    metadata:
+      labels:
+        {{- include "flowscope.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: snmp
+        {{- if and (eq .Values.secrets.backend "kv") .Values.secrets.workloadIdentity.enabled }}
+        # Required pod label for the Azure Workload Identity mutating
+        # webhook to inject AZURE_* env vars + the projected token.
+        azure.workload.identity/use: "true"
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "flowscope.serviceAccountName" . }}
+      # Block on schema migrations + retention TTL applying, as the
+      # other services do.
+      initContainers:
+        {{- include "flowscope.initContainer" . | nindent 8 }}
+      containers:
+        - name: snmp
+          image: "{{ if .Values.global.imageRegistry }}{{ .Values.global.imageRegistry }}/{{ end }}{{ .Values.snmp.image.repository }}:{{ default .Values.image.tag .Values.snmp.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          ports:
+            - name: metrics
+              containerPort: 9102
+          env:
+            - name: FLOWSCOPE_CLICKHOUSE_DSN
+              value: {{ .Values.global.clickhouseDSN | quote }}
+            - name: FLOWSCOPE_LOG_LEVEL
+              value: {{ .Values.global.logLevel | quote }}
+            {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
+            {{- range $k, $v := .Values.snmp.env }}
+            - name: {{ $k }}
+              value: {{ include "flowscope.envValue" $v }}
+            {{- end }}
+          {{- with (include "flowscope.snmpKeyVolumeMount" . | trim) }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+          # The metrics listener (internal/obs.ServeMetrics) also
+          # answers /healthz. snmp has no other inbound port.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.snmp.resources | nindent 12 }}
+      {{- with (include "flowscope.snmpKeyVolume" . | trim) }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
+---
+# Prometheus /metrics on a cluster-internal Service. snmp only makes
+# outbound SNMP requests, so this is its only Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flowscope.fullname" . }}-snmp-metrics
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snmp
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: 9102
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "flowscope.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: snmp

@@ -7,6 +7,9 @@
 # `helm template` is the canonical way to catch templating regressions
 # without needing a real cluster. We upload the rendered YAML as an
 # artifact so reviewers can eyeball the diff on a PR.
+#
+# Nothing here installs the chart: the kind smoke test is a manual
+# recipe in deploy/helm/flowscope/README.md.
 
 name: ci-helm
 
@@ -55,11 +58,39 @@ jobs:
           helm template flowscope deploy/helm/flowscope > _out/rendered.yaml
           echo "rendered $(wc -l < _out/rendered.yaml) lines"
 
+      # The default render only walks the default branches of the
+      # templates. Render the other secret backends and the optional
+      # knobs too, so a templating slip behind an `if` fails the PR
+      # instead of an operator's install. The values are placeholders.
+      - name: helm template (non-default values)
+        run: |
+          helm template flowscope deploy/helm/flowscope \
+            --set secrets.backend=file \
+            --set secrets.snmpMasterRef=file:/etc/flowscope/secrets/snmp_master \
+            > _out/rendered-file.yaml
+          helm template edge deploy/helm/flowscope \
+            --set secrets.backend=kv \
+            --set secrets.snmpMasterRef=kv:https://example.vault.azure.net/secrets/flowscope-snmp-master \
+            --set secrets.workloadIdentity.enabled=true \
+            --set secrets.workloadIdentity.clientID=00000000-0000-0000-0000-000000000000 \
+            > _out/rendered-kv.yaml
+          helm template flowscope deploy/helm/flowscope \
+            --set api.autoscaling.enabled=false \
+            --set api.pdb.enabled=false \
+            --set ingest.pdb.enabled=false \
+            --set ingest.service.type=NodePort \
+            --set ingest.service.sessionAffinity=ClientIP \
+            --set api.authToken.secretName=flowscope-auth \
+            --set api.sessionKey.ref=env:FLOWSCOPE_SESSION_KEY \
+            --set api.sessionKey.secretName=flowscope-session \
+            > _out/rendered-options.yaml
+          wc -l _out/rendered-*.yaml
+
       - name: Upload rendered manifest
         if: always()
         uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         continue-on-error: true
         with:
           name: helm-rendered
-          path: _out/rendered.yaml
+          path: _out/
           retention-days: 14

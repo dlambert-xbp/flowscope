@@ -6,7 +6,9 @@ metadata:
     {{- include "flowscope.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
 spec:
+  {{- if not .Values.api.autoscaling.enabled }}
   replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "flowscope.selectorLabels" . | nindent 6 }}
@@ -48,6 +50,27 @@ spec:
             - name: FLOWSCOPE_INGEST_HEALTH_URL
               value: "http://{{ include "flowscope.fullname" . }}-ingest-metrics:9100/health/ingest"
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
+            {{- if .Values.api.authToken.secretName }}
+            # Shared X-Auth-Token, read by cmd/api as a plain env var.
+            - name: FLOWSCOPE_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.authToken.secretName | quote }}
+                  key: {{ .Values.api.authToken.secretKey | quote }}
+            {{- end }}
+            {{- if .Values.api.sessionKey.ref }}
+            # OIDC session-cookie signing key, resolved by
+            # internal/secrets.ResolveSessionKey.
+            - name: FLOWSCOPE_SESSION_KEY_REF
+              value: {{ .Values.api.sessionKey.ref | quote }}
+            {{- end }}
+            {{- if .Values.api.sessionKey.secretName }}
+            - name: FLOWSCOPE_SESSION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.api.sessionKey.secretName | quote }}
+                  key: {{ .Values.api.sessionKey.secretKey | quote }}
+            {{- end }}
             {{- range $k, $v := .Values.api.env }}
             - name: {{ $k }}
               value: {{ include "flowscope.envValue" $v }}
