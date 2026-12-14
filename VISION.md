@@ -15,7 +15,7 @@ A self-hostable, Azure-native appliance that gives an enterprise network team **
 
 The product is organised around two jobs an operator actually has:
 
-- **Flows — "where is the traffic going, and why?"** Find and follow *any* flow, enriched with hostnames, countries, ASNs, owners and your own site/application tags, and dig into it with graphing at least as deep as the best dedicated flow tools.
+- **Flows — "where is the traffic going, and why?"** Find and follow *any* flow, enriched with hostnames, countries, ASNs, owners, applications and your own site tags, and dig into it with graphing at least as deep as the best dedicated flow tools.
 - **Monitoring — "is every device healthy, and what is about to break?"** Everything about a device — SNMP, gNMI streaming telemetry, sFlow counters, BGP, LLDP — in one place, with baselines and topology-aware alerting that say something meaningful instead of the threshold noise of a traditional NMS.
 
 Both share one device inventory, one alert engine and one graphing language, so a saturated interface in Monitoring is one click from *who* is saturating it in Flows.
@@ -159,7 +159,8 @@ Enrichment happens **once, at ingest**, and is stored on the record — never co
 |---|---|---|
 | Country / city (src + dst) | Offline GeoIP database file — **DB-IP Lite** (free, no account; CC BY 4.0, so the UI carries an attribution), refreshed monthly. MaxMind GeoLite2 or a commercial database are drop-in alternatives. | Columns on the flow and in rollups |
 | ASN + organisation (src + dst) | Offline ASN database file; BGP-learned origin AS where available | Columns on the flow and in rollups |
-| Site / application / zone tags | Operator-defined subnet → tag mappings (Settings) | Columns on the flow and in rollups |
+| Site / zone tags | Operator-defined subnet → tag mappings (Settings) | Columns on the flow and in rollups |
+| Application (src + dst) | Application catalog: operator-defined applications, then published provider IP ranges, then ASN (see *Application identification* below) | Columns on the flow and in rollups |
 | Exporter + interface names | Device inventory (SNMP / gNMI) | Joined at query time from a dictionary |
 | Hostnames | In priority order: operator-maintained IP / subnet → name mappings (edited in Settings, bulk CSV import); device inventory (sysName and interface addresses of every polled device); optional IPAM / DHCP export import; reverse DNS last, best-effort | ClickHouse dictionary; searchable (`*.amazonaws.com`, `*-sql-*`) |
 
@@ -170,6 +171,30 @@ Rules:
 - **No flow-time network calls.** GeoIP/ASN are local files; rDNS runs asynchronously off the hot path and never blocks ingest.
 - **No data leaves the tenant.** Database files are pulled in; nothing about the customer's traffic is sent out to look anything up.
 - Every enrichment miss or resolver failure increments a counter, like every other failure.
+
+#### Application identification
+
+Flow records carry addresses, ports and protocols — no hostnames, no URLs, no TLS server names. FlowScope therefore identifies an application by **who owns the address**, never by inspecting traffic, and says so in the UI.
+
+One **application catalog** holds built-in and operator-defined entries. Each entry has a name, a category, a logo and match rules. At ingest each side of a flow is matched in this order, most specific first, and the result is stored as `src_app` / `dst_app`:
+
+1. **Operator-defined applications** — a subnet, optionally narrowed by protocol and port (`10.40.8.0/24` tcp/1433 → "Payroll DB"). Edited in Settings, with bulk CSV import. These always win.
+2. **Published provider ranges** — the address lists that AWS, Azure, Google Cloud, Microsoft 365, Cloudflare, GitHub, Zoom and others publish, including the per-service and per-region breakdown where the provider gives one.
+3. **ASN** — the organisation that originates the address (AS2906 → Netflix), from the same offline ASN database as above.
+
+Every label records which of the three produced it, and the UI shows that on hover — the same rule as hostnames.
+
+**What this cannot do, and the UI must not pretend otherwise:**
+
+- Services that share address space are not separable. YouTube is labelled "Google (incl. YouTube)", not "YouTube".
+- Traffic served from caches inside ISP networks, or from a CDN, is labelled as the ISP or the CDN — not as the service behind it. Netflix is only partly visible for this reason.
+- A provider range says whose cloud it is, not whose workload. "AWS · EC2 · us-east-1" is the honest label for a third party's site hosted there.
+
+Exporter-supplied application IDs (Cisco NBAR2 over IPFIX) are a later, optional source for exporters that send them; nothing depends on them, because most of the fleet does not.
+
+**Range data.** Provider range files ship with each release, so identification works with no outbound access. Refreshing them between releases is opt-in — a scheduled download from the providers' own URLs, or a manual file upload — and is the only network traffic involved; nothing about the customer's traffic is sent anywhere. A stale or failed refresh is counted and shown in FlowScope's own health view.
+
+**Logos.** Built-in logos are bundled in the web application as SVG; the browser never fetches a logo from an external service, because that request would reveal which applications the customer talks to. Operators can upload a logo (SVG or PNG, size-capped, SVG sanitised) for any application, built-in or their own. An application without a logo gets a coloured monogram tile, so the catalog never looks half-finished. Brand logos are trademarks: each bundled logo is checked against its owner's usage terms before it ships, and a brand that does not permit it gets the monogram.
 
 ---
 
@@ -201,11 +226,11 @@ There is no separate "Overview" tab. The fleet-health summary is the **home page
 
 ### 5.2 Flows — "find it, follow it, explain it"
 
-**Explore.** A dashboard of top-N panels — talkers, conversations, services, protocols, countries, ASNs, interfaces, site/application tags — every one rendered from rollups and every row clickable.
+**Explore.** A dashboard of top-N panels — talkers, conversations, services, protocols, countries, ASNs, applications (with logos), interfaces, site/zone tags — every one rendered from rollups and every row clickable.
 
-**Filter in place.** Clicking any value offers *filter to* or *exclude*; filter chips at the top hold the active set and the URL holds the whole view, so every view is shareable and deep-linkable, and the matching flows download as CSV. Filters work on enriched fields: hostname patterns, country, ASN/organisation, tags, exporter and interface by name.
+**Filter in place.** Clicking any value offers *filter to* or *exclude*; filter chips at the top hold the active set and the URL holds the whole view, so every view is shareable and deep-linkable, and the matching flows download as CSV. Filters work on enriched fields: hostname patterns, country, ASN/organisation, application, tags, exporter and interface by name.
 
-**Investigate any flow.** From any row, open the conversation: both directions, over time, with bytes/packets/flows timelines, TCP-flag mix, the exporters and interfaces it traversed, src/dst enrichment (hostname, country, ASN, owner, tags) and a comparison against the previous period. Saved searches let an operator come back to "that flow" tomorrow.
+**Investigate any flow.** From any row, open the conversation: both directions, over time, with bytes/packets/flows timelines, TCP-flag mix, the exporters and interfaces it traversed, src/dst enrichment (hostname, country, ASN, owner, application, tags) and a comparison against the previous period. Saved searches let an operator come back to "that flow" tomorrow.
 
 **Graphing.** The bar is the best dedicated flow-analytics tools, delivered with FlowScope's own design language:
 
@@ -404,7 +429,8 @@ Not yet built, despite being described above: the gNMI service, the WebSocket pu
 ### Phase 4 — *Enrichment*
 - GeoIP + ASN at ingest from DB-IP Lite (§4.5)
 - Hostname dictionary: operator mappings + CSV import, device inventory, optional IPAM import, rDNS best-effort
-- Operator-defined subnet → site / application / zone tags
+- Operator-defined subnet → site / zone tags
+- Application identification: catalog of built-in + operator-defined applications with logos, matched by operator rules → provider ranges → ASN (§4.5)
 - Device and interface names everywhere an ID appears today
 
 ### Phase 5 — *Flows workspace*
