@@ -417,7 +417,9 @@ export function FleetTable({
               {(view.alerting || view.attention) && !alertsKnown && ' · alerts could not be checked'}
             </div>
           ) : (
-            <DataTable id="devices-fleet" className="w-full">
+            // Thirteen columns: "dense" halves the padding between them
+            // (index.css), which is what pays for the model column.
+            <DataTable id="devices-fleet" className="w-full dense">
               <thead>
                 <tr>
                   <Th {...th('name')}>name</Th>
@@ -453,7 +455,9 @@ export function FleetTable({
                   <Th {...th('alerts')} align="r" title="Open and acknowledged alerts about the device">
                     alerts
                   </Th>
-                  <Th {...th('last_walked')} align="r">snmp walk</Th>
+                  <Th {...th('last_walked')} align="r" title="When SNMP last walked the device">
+                    walk
+                  </Th>
                 </tr>
               </thead>
               <tbody>
@@ -604,7 +608,7 @@ function FleetTableRow({
         </a>
       </td>
       <td
-        className={`whitespace-nowrap max-w-[168px] truncate ${model ? 'text-dim' : 'text-faint'}`}
+        className={`whitespace-nowrap max-w-[200px] truncate ${model ? 'text-dim' : 'text-faint'}`}
         data-testid="fleet-model"
         title={
           descr ||
@@ -615,7 +619,20 @@ function FleetTableRow({
               : 'the device reported no sysObjectID')
         }
       >
-        {model || '—'}
+        {r.model ? (
+          // When the cell is too narrow for both, the vendor gives way
+          // first: the model is what tells two rows apart. The space
+          // between them is the margin; the text node keeps the
+          // cell's text "vendor model".
+          <span className="flex">
+            <span className="min-w-0 shrink-[9999] truncate">{r.vendor}</span>{' '}
+            <span className="min-w-0 ml-[0.3em] truncate" data-testid="fleet-model-name">
+              {r.model}
+            </span>
+          </span>
+        ) : (
+          model || '—'
+        )}
       </td>
       <td className="whitespace-nowrap font-mono text-dim" data-testid="fleet-address">
         {d.exporter}

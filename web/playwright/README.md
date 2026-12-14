@@ -116,7 +116,7 @@ notice immediately if broken:
     way back keeps the view, and the CSV export holds the filtered
     rows with formula-like names made safe. Each row names the device's
     vendor and model from its sysObjectID and sysDescr (the exact model
-    for Arista, "—" when SNMP has not said); a vendor filter lists the
+    for Arista, shown whole, "—" when SNMP has not said); a vendor filter lists the
     vendors present with counts and is kept in the URL (`dvendor`), the
     text filter matches vendor and model, the column sorts, and the CSV
     has both. A rail group lists 50

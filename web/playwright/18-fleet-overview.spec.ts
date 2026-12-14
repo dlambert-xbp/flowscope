@@ -739,6 +739,11 @@ test('fleet table: vendor and model per device, a vendor filter kept in the URL,
   await expect(name(page, 0)).toHaveText('sw-001')
   await expect(model(0)).toHaveText('Arista DCS-7050SX3-48YC8')
   await expect(model(0)).toHaveAttribute('title', ARISTA_DESCR)
+  // The model is shown whole: in a cell short of room it is the vendor
+  // that gives way, not the end of the model.
+  const modelName = model(0).getByTestId('fleet-model-name')
+  await expect(modelName).toHaveText('DCS-7050SX3-48YC8')
+  expect(await modelName.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
   await expect(model(39)).toHaveText('Arista 7050 series')
   await expect(model(40)).toHaveText('Cisco Catalyst 9300')
   await expect(model(40)).toHaveAttribute('title', CISCO_DESCR)
