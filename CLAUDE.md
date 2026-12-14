@@ -77,7 +77,9 @@ go run ./cmd/api                            # Run api locally
 cd web && npm install
 cd web && npm run dev                       # Vite dev server with HMR
 cd web && npm run build                     # tsc --noEmit, then the production bundle
-cd web && npm run lint                      # tsc --noEmit (the typecheck)
+cd web && npm run typecheck                 # tsc --noEmit
+cd web && npm run lint                      # tsc --noEmit (same check today)
+cd web && npm run test                      # Vitest unit tests (src/**/*.test.ts[x])
 cd web && npm run e2e:install               # First-time: Playwright Chromium
 cd web && npm run e2e                       # Playwright (requires the compose stack running)
 
@@ -93,9 +95,9 @@ helm template deploy/helm/flowscope > /tmp/rendered.yaml
 go run ./cmd/synth --target 127.0.0.1:2055 --rate 50000 --duration 60s
 ```
 
-Not available yet: `npm run typecheck` and `npm run test` (Vitest) — `web/package.json` has no such scripts on this branch (issue #81) — and `make gen-client` (issue #80).
+Not available yet: `make gen-client` (issue #80).
 
-CI gates (every PR): `go vet`, `go test -race`, `golangci-lint` (new issues only), integration tests, the web typecheck and build, `playwright` against an ephemeral compose stack, `helm lint` + `helm template`, container image build (images are pushed and signed on `main` and tags, not on PRs). The `vitest` step runs `npm test --if-present` and is a no-op until issue #81 adds the script.
+CI gates (every PR): `go vet`, `go test -race`, `golangci-lint` (new issues only), integration tests, the web typecheck, `vitest` and build, `playwright` against an ephemeral compose stack, `helm lint` + `helm template`, container image build (images are pushed and signed on `main` and tags, not on PRs).
 
 ## Configuration surface
 
