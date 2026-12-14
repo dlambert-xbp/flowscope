@@ -137,3 +137,28 @@ func TestBuildWhere_TimeRangeThenUnqualifiedTerms(t *testing.T) {
 		t.Errorf("invalid src_addr: err = %v, want one naming filter.src_addr", err)
 	}
 }
+
+// An IP protocol number is 8 bits. A wider value must not be narrowed
+// into a different protocol (262 -> 6) or into "proto = 0" (256): it
+// yields no term, like an unset one.
+func TestFilterTerms_ProtoOutOfRangeIsIgnored(t *testing.T) {
+	for _, proto := range []uint16{256, 262, 65535} {
+		terms, args, err := filterTerms("f.", FlowFilter{Proto: proto})
+		if err != nil {
+			t.Fatalf("proto %d: %v", proto, err)
+		}
+		if len(terms) != 0 || len(args) != 0 {
+			t.Errorf("proto %d: terms = %q, args = %#v; want none", proto, terms, args)
+		}
+	}
+	terms, args, err := filterTerms("", FlowFilter{Proto: 255})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"proto = ?"}; !reflect.DeepEqual(terms, want) {
+		t.Errorf("proto 255: terms = %q, want %q", terms, want)
+	}
+	if want := []any{uint8(255)}; !reflect.DeepEqual(args, want) {
+		t.Errorf("proto 255: args = %#v, want %#v", args, want)
+	}
+}

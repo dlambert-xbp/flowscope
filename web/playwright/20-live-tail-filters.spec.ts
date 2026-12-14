@@ -13,9 +13,13 @@ import { recordConsoleErrors } from './helpers'
 const EXPORTER = '192.0.2.10'
 const SRC = '198.51.100.1'
 
-function flow(src: string, srcPort: number, dstPort: number, proto: number) {
+// The tail sorts newest first, so each stub row carries its own age: the
+// row order must not depend on two clock reads landing in one millisecond.
+const NOW = Date.now()
+
+function flow(src: string, srcPort: number, dstPort: number, proto: number, ageMs: number) {
   return {
-    observed: new Date().toISOString(),
+    observed: new Date(NOW - ageMs).toISOString(),
     exporter: EXPORTER,
     exporter_name: 'edge-01',
     src_addr: src,
@@ -35,7 +39,8 @@ function flow(src: string, srcPort: number, dstPort: number, proto: number) {
   }
 }
 
-const FLOWS = [flow(SRC, 50001, 443, 6), flow('198.51.100.2', 50002, 53, 17)]
+// SRC is the newest row, so it is the first one rendered.
+const FLOWS = [flow(SRC, 50001, 443, 6, 0), flow('198.51.100.2', 50002, 53, 17, 1000)]
 
 // stubRecent answers every /api/flows/recent with flows and returns
 // the query parameters of each request, in order.

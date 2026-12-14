@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/netip"
 	"strings"
 	"time"
@@ -1184,7 +1185,9 @@ func filterTerms(qualifier string, f FlowFilter) ([]string, []any, error) {
 	if f.DstPort != 0 {
 		add("dst_port", f.DstPort)
 	}
-	if f.Proto != 0 {
+	// An IP protocol number is 8 bits. A wider value is ignored like an
+	// unset one: narrowing it would filter on a different protocol.
+	if f.Proto != 0 && f.Proto <= math.MaxUint8 {
 		add("proto", uint8(f.Proto))
 	}
 	if f.InputIfIndex != 0 {
