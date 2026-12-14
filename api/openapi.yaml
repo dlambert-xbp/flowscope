@@ -715,7 +715,6 @@ paths:
       x-flowscope-scope: write
       parameters:
         - $ref: "#/components/parameters/ExporterPath"
-        - $ref: "#/components/parameters/Operator"
         - name: ignore
           in: query
           description: "1 or true also records the device as ignored, so ingest drops what it sends."
@@ -1114,7 +1113,11 @@ paths:
               schema:
                 type: string
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: "The query failed before the first row was read, so nothing had been sent. Plain text, as is the auth middleware's own failure ('auth error')."
+          content:
+            text/plain:
+              schema:
+                type: string
   /api/flows/export/count:
     get:
       operationId: countFlowsExport
@@ -1149,13 +1152,13 @@ paths:
                     format: int64
                     description: Matching flow rows.
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/flows/flags-timeseries:
     get:
       operationId: getFlowsFlagsTimeseries
@@ -1194,17 +1197,18 @@ paths:
                       $ref: "#/components/schemas/FlagsBucket"
                   bucket_seconds:
                     type: integer
+                    description: "The bucket parameter as sent, or the width picked automatically. The buckets are never wider than 3600 seconds, whatever this says."
                   window:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/flows/list:
     get:
       operationId: listFlows
@@ -1273,13 +1277,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/flows/recent:
     get:
       operationId: listRecentFlows
@@ -1325,13 +1329,13 @@ paths:
                     type: integer
                     description: Length of the window searched (600).
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/flows/timeseries:
     get:
       operationId: getFlowsTimeseries
@@ -1370,17 +1374,18 @@ paths:
                       $ref: "#/components/schemas/FlowTimeseriesPoint"
                   bucket_seconds:
                     type: integer
+                    description: "The bucket parameter as sent, or the width picked automatically. The buckets are never wider than 3600 seconds, whatever this says."
                   window:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/health/exporters:
     get:
       operationId: getHealthExporters
@@ -1538,13 +1543,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/interfaces/{exporter}/{ifindex}/timeseries:
     get:
       operationId: getInterfaceTimeseries
@@ -2968,13 +2973,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/top/conversations:
     get:
       operationId: getTopConversations
@@ -3024,13 +3029,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/top/interfaces:
     get:
       operationId: getTopInterfaces
@@ -3080,13 +3085,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/top/protocols:
     get:
       operationId: getTopProtocols
@@ -3135,13 +3140,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/top/services:
     get:
       operationId: getTopServices
@@ -3191,13 +3196,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/top/talkers:
     get:
       operationId: getTopTalkers
@@ -3247,13 +3252,13 @@ paths:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/BadRequestOrQueryFailed"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          $ref: "#/components/responses/AuthStoreError"
   /api/topology:
     get:
       operationId: getTopology
@@ -3552,7 +3557,7 @@ components:
     Bucket:
       name: bucket
       in: query
-      description: "Bucket width in seconds. Missing, 0 or negative picks one automatically from the range (1, 5, 15, 30, 60, 300, 900 or 3600)."
+      description: "Bucket width in seconds. Missing, 0 or negative picks one automatically from the range (1, 5, 15, 30, 60, 300, 900 or 3600). A value above 3600 is not refused: the buckets are 3600 seconds wide, while bucket_seconds in the response still repeats the value sent."
       schema:
         type: integer
         minimum: 1
@@ -3673,6 +3678,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    BadRequestOrQueryFailed:
+      description: "The request was refused or the query failed. These handlers answer every error from the store with 400: an address filter that does not parse, and also a ClickHouse query that failed or timed out, so a 400 here is not always the caller's mistake."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    AuthStoreError:
+      description: "The auth middleware could not check the token (token store unreachable): the plain text 'auth error'. The handler itself never answers 500; its query failures are the 400."
+      content:
+        text/plain:
+          schema:
+            type: string
     Unauthorized:
       description: "No valid credential: the token is missing or wrong, or the session has expired (then WWW-Authenticate is set). Sent by the auth middleware as plain text."
       headers:

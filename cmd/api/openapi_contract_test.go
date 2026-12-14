@@ -22,8 +22,29 @@ const openAPISpecPath = "../../api/openapi.yaml"
 // notInContract lists the route patterns the api serves that are not
 // part of the REST contract, with the reason. Everything else newRouter
 // registers must be in api/openapi.yaml.
+//
+// An entry is a chi pattern as chi.Walk reports it. An entry that does
+// not end in a slash or a wildcard also covers the same pattern followed
+// by "/" and by "/*": mounting a plain http.Handler at /debug registers
+// /debug, /debug/ and /debug/*, and the one entry "/debug" excludes all
+// three.
 var notInContract = map[string]string{
 	"/*": "the embedded static dashboard mounted at /",
+}
+
+// excludedFromContract reports whether a chi pattern is covered by
+// notInContract.
+func excludedFromContract(pattern string) bool {
+	if _, ok := notInContract[pattern]; ok {
+		return true
+	}
+	for _, suffix := range []string{"/*", "/"} {
+		if base := strings.TrimSuffix(pattern, suffix); base != pattern && base != "" {
+			_, ok := notInContract[base]
+			return ok
+		}
+	}
+	return false
 }
 
 // openAPIMethods are the keys of a path item that are operations. A
@@ -39,15 +60,16 @@ var openAPIScopes = map[string]bool{"public": true, "read": true, "write": true,
 var pathParam = regexp.MustCompile(`\{([^}]+)\}`)
 
 // normaliseChiPattern turns a chi route pattern into the form an
-// OpenAPI path takes: {id:[0-9]+} becomes {id}, a trailing wildcard and
-// a trailing slash are dropped, and the doubled slash chi leaves where a
-// subrouter is mounted is collapsed.
+// OpenAPI path takes: {id:[0-9]+} becomes {id}, the doubled slash chi
+// leaves where a subrouter is mounted is collapsed, and a trailing slash
+// is dropped (a subrouter's own "/" route is walked as "/prefix/" and
+// serves "/prefix"). A wildcard is kept: OpenAPI has no path for a
+// subtree, so registeredRoutes reports such a route instead.
 func normaliseChiPattern(p string) string {
 	p = stripChiRegexes(p)
 	for strings.Contains(p, "//") {
 		p = strings.ReplaceAll(p, "//", "/")
 	}
-	p = strings.TrimSuffix(p, "*")
 	if len(p) > 1 {
 		p = strings.TrimSuffix(p, "/")
 	}
@@ -87,11 +109,11 @@ func TestNormaliseChiPattern(t *testing.T) {
 		"/api/alerts/{id}":          "/api/alerts/{id}",
 		"/api/alerts/{id:[0-9]+}":   "/api/alerts/{id}",
 		"/api/x/{a:[a-z]{2}}/{b}":   "/api/x/{a}/{b}",
-		"/files/*":                  "/files",
+		"/files/*":                  "/files/*",
 		"/api//devices/":            "/api/devices",
 		"/":                         "/",
 		"/api/flows/export.csv":     "/api/flows/export.csv",
-		"/api/x/{id:[0-9]+}/sub/*":  "/api/x/{id}/sub",
+		"/api/x/{id:[0-9]+}/sub/*":  "/api/x/{id}/sub/*",
 		"/api/y/{name:[^/]+}/thing": "/api/y/{name}/thing",
 	} {
 		if got := normaliseChiPattern(in); got != want {
@@ -101,23 +123,83 @@ func TestNormaliseChiPattern(t *testing.T) {
 }
 
 // registeredRoutes walks the router the api serves and returns its
-// routes as "METHOD /path" keys, less those in notInContract.
-func registeredRoutes(t *testing.T) map[string]bool {
+// routes as "METHOD /path" keys, less those in notInContract, with the
+// routes the spec cannot describe as problems.
+func registeredRoutes(t *testing.T) (map[string]bool, []string) {
 	t.Helper()
 	// The handlers are never called, so they need no collaborators.
-	router := newRouter(authz.Config{}, &handlers{})
+	return walkRoutes(t, newRouter(authz.Config{}, &handlers{}))
+}
+
+// walkRoutes is registeredRoutes for any router. Two kinds of route are
+// problems rather than keys: a wildcard route, which no OpenAPI path can
+// stand for, and a route whose key another pattern already has ("/x"
+// and "/x/"), since one operation in the spec would then pass for both.
+func walkRoutes(t *testing.T, router chi.Routes) (map[string]bool, []string) {
+	t.Helper()
 	routes := map[string]bool{}
+	from := map[string]string{} // key → the chi pattern it came from
+	var problems []string
 	err := chi.Walk(router, func(method, pattern string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
-		if _, skip := notInContract[pattern]; skip {
+		if excludedFromContract(pattern) {
 			return nil
 		}
-		routes[strings.ToUpper(method)+" "+normaliseChiPattern(pattern)] = true
+		method = strings.ToUpper(method)
+		norm := normaliseChiPattern(pattern)
+		if strings.Contains(norm, "*") {
+			problems = append(problems, fmt.Sprintf(
+				"route %s %s is a wildcard, which the spec cannot describe: list the pattern in notInContract with the reason", method, pattern))
+			return nil
+		}
+		key := method + " " + norm
+		if prev, ok := from[key]; ok && prev != pattern {
+			problems = append(problems, fmt.Sprintf(
+				"routes %s and %s are both %s in the spec: list one in notInContract with the reason", prev, pattern, key))
+		}
+		from[key] = pattern
+		routes[key] = true
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("walk router: %v", err)
 	}
-	return routes
+	return routes, problems
+}
+
+// TestWalkRoutes covers the routes the current router has none of: a
+// wildcard, a trailing-slash twin, a subrouter and a mounted handler.
+func TestWalkRoutes(t *testing.T) {
+	nop := func(http.ResponseWriter, *http.Request) {}
+	r := chi.NewRouter()
+	r.Get("/api/a", nop)
+	r.Get("/api/a/", nop) // same key as /api/a
+	r.Get("/api/b", nop)
+	r.Get("/api/b/*", nop) // a subtree beside the exact path
+	r.Route("/api/c", func(r chi.Router) {
+		r.Get("/", nop) // walked as /api/c/, serves /api/c
+		r.Get("/{id:[0-9]+}", nop)
+	})
+	r.Mount("/debug", http.HandlerFunc(nop)) // /debug, /debug/, /debug/* for every method
+
+	notInContract["/debug"] = "test"
+	defer delete(notInContract, "/debug")
+
+	routes, problems := walkRoutes(t, r)
+	var got []string
+	for k := range routes {
+		got = append(got, k)
+	}
+	sort.Strings(got)
+	want := []string{"GET /api/a", "GET /api/b", "GET /api/c", "GET /api/c/{id}"}
+	if strings.Join(got, ", ") != strings.Join(want, ", ") {
+		t.Errorf("routes = %v, want %v", got, want)
+	}
+	sort.Strings(problems)
+	if len(problems) != 2 ||
+		!strings.Contains(problems[0], "GET /api/b/* is a wildcard") ||
+		!strings.Contains(problems[1], "/api/a and /api/a/ are both GET /api/a") {
+		t.Errorf("problems = %q, want the /api/b/* wildcard and the /api/a twin", problems)
+	}
 }
 
 // loadOpenAPISpec parses api/openapi.yaml into generic maps.
@@ -171,11 +253,13 @@ func collectRefs(v any, at string, out map[string]string) {
 }
 
 // pathParamNames returns the names of an operation's path parameters,
-// following parameter references.
-func pathParamNames(doc map[string]any, op map[string]any) map[string]bool {
+// following parameter references. The path item's own parameters apply
+// to each of its operations, so they count too.
+func pathParamNames(doc map[string]any, item, op map[string]any) map[string]bool {
 	names := map[string]bool{}
-	params, _ := op["parameters"].([]any)
-	for _, p := range params {
+	params, _ := item["parameters"].([]any)
+	opParams, _ := op["parameters"].([]any)
+	for _, p := range append(append([]any{}, params...), opParams...) {
 		pm, _ := p.(map[string]any)
 		if ref, ok := pm["$ref"].(string); ok {
 			target, _ := resolveRef(doc, ref)
@@ -244,7 +328,7 @@ func TestOpenAPIContract(t *testing.T) {
 			if scope, _ := op["x-flowscope-scope"].(string); !openAPIScopes[scope] {
 				problems = append(problems, fmt.Sprintf("%s: x-flowscope-scope is %q, want public, read, write or admin", key, scope))
 			}
-			declared := pathParamNames(doc, op)
+			declared := pathParamNames(doc, itemMap, op)
 			inPath := map[string]bool{}
 			for _, m := range pathParam.FindAllStringSubmatch(path, -1) {
 				inPath[m[1]] = true
@@ -268,7 +352,8 @@ func TestOpenAPIContract(t *testing.T) {
 		}
 	}
 
-	routes := registeredRoutes(t)
+	routes, routeProblems := registeredRoutes(t)
+	problems = append(problems, routeProblems...)
 	for key := range routes {
 		if !specOps[key] {
 			problems = append(problems, "route not in the spec: "+key)
@@ -284,7 +369,7 @@ func TestOpenAPIContract(t *testing.T) {
 	if len(problems) > 0 {
 		sort.Strings(problems)
 		t.Fatalf("%s and the routes in cmd/api (newRouter) disagree, %d problem(s):\n  %s\n"+
-			"Change the spec and the router in the same commit.",
+			"Change the spec and the router in the same commit. A route that is not part of the REST contract goes in notInContract.",
 			openAPISpecPath, len(problems), strings.Join(problems, "\n  "))
 	}
 }
