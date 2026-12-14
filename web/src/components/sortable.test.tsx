@@ -296,6 +296,16 @@ describe('isRowClick', () => {
   })
 })
 
+// pointer sends a pointer event jsdom can carry. jsdom has no
+// PointerEvent, and the plain Event that fireEvent.pointerDown falls
+// back to drops button, clientX and pointerId; a MouseEvent of the same
+// type keeps the first two and pointerId is set on it.
+function pointer(target: Element | Window, type: string, clientX: number) {
+  const ev = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX })
+  Object.defineProperty(ev, 'pointerId', { value: 1 })
+  fireEvent(target, ev)
+}
+
 describe('DataTable', () => {
   const KEY = 'flowscope.table.unit.3'
   const SAVED = '{"w":[100,120,80],"f":2}'
@@ -433,14 +443,14 @@ describe('DataTable', () => {
     const handle = screen.getByTestId('col-resize-a')
     Object.defineProperty(wrap, 'scrollWidth', { configurable: true, value: 2192 })
     wrap.scrollLeft = 1192
-    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 500 })
+    pointer(handle, 'pointerdown', 500)
     const hold = wrap.querySelector('[data-fs-hold]') as HTMLElement
     expect(hold.style.width).toBe('2192px')
     // 30px to the left: 100 - 30.
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 470 })
+    pointer(window, 'pointermove', 470)
     expect(colWidths()).toEqual(['70px', '120px', ''])
     expect(wrap.querySelector('[data-fs-hold]')).toBe(hold)
-    fireEvent.pointerUp(window, { pointerId: 1, clientX: 470 })
+    pointer(window, 'pointerup', 470)
     expect(wrap.querySelector('[data-fs-hold]')).toBeNull()
     expect(localStorage.getItem(KEY)).toBe('{"w":[70,120,80],"f":2}')
   })
@@ -450,11 +460,11 @@ describe('DataTable', () => {
     const { colWidths } = renderTable()
     const wrap = screen.getByTestId('table-unit-scroll')
     const handle = screen.getByTestId('col-resize-a')
-    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 500 })
+    pointer(handle, 'pointerdown', 500)
     expect(wrap.querySelector('[data-fs-hold]')).toBeNull()
-    fireEvent.pointerMove(window, { pointerId: 1, clientX: 540 })
+    pointer(window, 'pointermove', 540)
     expect(colWidths()).toEqual(['140px', '120px', ''])
-    fireEvent.pointerUp(window, { pointerId: 1, clientX: 540 })
+    pointer(window, 'pointerup', 540)
     expect(localStorage.getItem(KEY)).toBe('{"w":[140,120,80],"f":2}')
   })
 
