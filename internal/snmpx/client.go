@@ -43,8 +43,9 @@ type Inventory struct {
 	// table was read or the device does not serve it.
 	ResourcesProblem string
 	// LagProblem says why port-channel membership could not be read. The
-	// interfaces are kept, each with LagIfIndex 0 (unknown). It does not
-	// change Status. Empty when membership was read or the device does
+	// interfaces are kept, each with LagIfIndex 0 (unknown), and so are
+	// the resource samples, which are walked first. It does not change
+	// Status. Empty when membership was read or the device does
 	// not report any.
 	LagProblem string
 	// SNMPVersion is the wire version the walk actually used. Tracked so
@@ -300,18 +301,6 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 	}
 	inv.Interfaces = ifaces // nil when err != nil
 
-	// Port-channel membership rides on the interface walk. It is extra:
-	// a device that does not report it, or a column that fails, leaves
-	// the interface table as walked, with membership unknown. The
-	// credential test (resources == false) has no use for it.
-	if resources && len(ifaces) > 0 {
-		lag, lerr := walkLagMembership(s, ifaces)
-		if lerr != nil {
-			inv.LagProblem = lerr.Error()
-		}
-		applyLagMembership(ifaces, lag)
-	}
-
 	// Resource walks (CPU / memory / storage / sensors / PSUs). All MIBs
 	// are optional: one the device does not implement yields no samples
 	// and leaves Status alone. A table that cannot be read whole yields
@@ -322,6 +311,26 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 		if rerr != nil {
 			inv.ResourcesProblem = rerr.Error()
 		}
+	}
+
+	// Port-channel membership rides on the interface walk. It is extra:
+	// a device that does not report it, or a column that fails, leaves
+	// the interface table as walked, with membership unknown. The
+	// credential test (resources == false) has no use for it.
+	//
+	// It is the last thing asked on this session, after the resource
+	// tables. A session that loses lostInARow replies in a row refuses
+	// every request after them, and a walk has one deadline: asked any
+	// earlier, a device that does not answer these columns would cost
+	// the walk its CPU, memory, storage and sensor samples. For the same
+	// reason a session that gave up during the resource tables leaves
+	// membership unknown for this walk, and LagProblem says so.
+	if resources && len(ifaces) > 0 {
+		lag, lerr := walkLagMembership(s, ifaces)
+		if lerr != nil {
+			inv.LagProblem = lerr.Error()
+		}
+		applyLagMembership(ifaces, lag)
 	}
 
 	inv.PollDurationMs = uint32(time.Since(start).Milliseconds())

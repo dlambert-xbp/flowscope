@@ -122,6 +122,33 @@ export function redirectNote(
   return { member: { ifindex: member.ifindex, name: ifaceName(member) }, lag }
 }
 
+// FlippedRedirect is what a swapped chip becomes when the operator
+// flips it to the other direction.
+//   lag, noted     the port-channel, still noted as picked via the member
+//   member         the member itself: it is not proven to have no flows
+//                  of its own that way
+//   lag, not noted the port-channel alone: the device's interfaces do
+//                  not confirm the member, so nothing is said of it
+export type FlippedRedirect =
+  | { show: 'lag'; noted: boolean }
+  | { show: 'member'; member: LagRef }
+
+// flipRedirect decides that. A swap was decided for one direction and
+// says nothing of the other: a member can report its own flows in and
+// none out. So the member is put through lagRedirect again, with what
+// is known of the new direction (seen).
+export function flipRedirect(
+  chipIfindex: number,
+  viaIfindex: number,
+  ifaces: LagIface[] | undefined,
+  seen: IfaceFlowsSeen,
+): FlippedRedirect {
+  const note = redirectNote(chipIfindex, viaIfindex, ifaces)
+  const member = note && ifaces?.find((i) => i.ifindex === viaIfindex)
+  if (!note || !member) return { show: 'lag', noted: false }
+  return lagRedirect(member, seen) ? { show: 'lag', noted: true } : { show: 'member', member: note.member }
+}
+
 // lagMemberNames lists the names of a port-channel's members, in
 // ifindex order, from the device's interfaces.
 export function lagMemberNames(lagIfindex: number, ifaces: LagIface[] | undefined): string[] {

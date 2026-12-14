@@ -31,7 +31,7 @@ type lagSnap struct {
 	lag     uint32
 }
 
-// insertLagSnaps writes one walk of exporter 10.9.0.1 with membership,
+// insertLagSnaps writes one walk of exporter 192.0.2.1 with membership,
 // naming the columns as the snmp scheduler's persist does.
 func insertLagSnaps(ctx context.Context, t *testing.T, conn driver.Conn, at time.Time, snaps ...lagSnap) {
 	t.Helper()
@@ -43,7 +43,7 @@ func insertLagSnaps(ctx context.Context, t *testing.T, conn driver.Conn, at time
 		t.Fatalf("prepare device_snmp_interfaces batch: %v", err)
 	}
 	for _, s := range snaps {
-		if err := batch.Append(at, toIPv6BytesT("10.9.0.1"), s.ifindex, s.descr, "", s.ifType,
+		if err := batch.Append(at, toIPv6BytesT("192.0.2.1"), s.ifindex, s.descr, "", s.ifType,
 			uint64(10_000_000_000), uint32(1500), "up", "up", uint64(0), uint64(0), uint64(0), uint64(0),
 			s.lag); err != nil {
 			t.Fatalf("append snapshot: %v", err)
@@ -81,9 +81,14 @@ GROUP BY exporter, ifindex`)
 }
 
 // TestIfaceLag_Migration: both tables have the column as UInt32
-// DEFAULT 0, a row written without it (every writer older than the
-// migration) reads 0 in both, replaying the migration changes neither,
-// and the view copies the column into the latest table.
+// DEFAULT 0, a row written before it reads 0 in both, replaying the
+// migration changes neither, and the view copies the column into the
+// latest table.
+//
+// It does not show that an snmp binary older than the migration can
+// still write: that scheduler's INSERT named no columns, and an insert
+// of 14 values into 15 columns is refused by the client. See the note
+// in the migration.
 func TestIfaceLag_Migration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -93,7 +98,7 @@ func TestIfaceLag_Migration(t *testing.T) {
 	conn := h.Conn
 
 	t0 := time.Now().UTC().Truncate(time.Millisecond)
-	// Written the way a writer older than the migration does.
+	// A row from before the migration.
 	insertIfaceSnaps(ctx, t, conn, ifaceSnap{at: t0.Add(-2 * time.Minute), ifindex: 1, descr: "Ethernet1", speed: 1_000_000_000, oper: "up"})
 
 	rerunMigration(ctx, t, conn, ifaceLagMigration)
@@ -129,8 +134,8 @@ func TestIfaceLag_Migration(t *testing.T) {
 	if got := latestLag(ctx, t, conn); !reflect.DeepEqual(got, want) {
 		t.Errorf("latest lag_ifindex = %v, want %v", got, want)
 	}
-	// A writer that does not name the column still inserts, and the
-	// view still copies its rows.
+	// An insert that names its columns and leaves this one out still
+	// works, and the view still copies its rows.
 	insertIfaceSnaps(ctx, t, conn, ifaceSnap{at: t0.Add(time.Minute), ifindex: 2, descr: "Ethernet2", speed: 1_000_000_000, oper: "up"})
 	if got := latestLag(ctx, t, conn); !reflect.DeepEqual(got, want) {
 		t.Errorf("latest lag_ifindex after an insert without the column = %v, want %v", got, want)
@@ -146,7 +151,7 @@ func TestQueryDeviceInventory_PortChannelMembership(t *testing.T) {
 	h := integration.StartClickHouse(t, ctx)
 	t.Cleanup(h.Cleanup)
 	h.Truncate(ctx, t)
-	exporter := netip.MustParseAddr("10.9.0.1")
+	exporter := netip.MustParseAddr("192.0.2.1")
 
 	t0 := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
 	insertInventory(ctx, t, h.Conn, t0, "ok", 4)

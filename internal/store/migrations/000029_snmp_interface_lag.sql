@@ -16,6 +16,18 @@
 --
 -- Forward-only and idempotent. Existing rows read 0 until the next
 -- walk of their device.
+--
+-- Rollout: the snmp binary of the release before this one inserts into
+-- device_snmp_interfaces without naming columns, so from this ALTER
+-- until that binary is replaced its walks fail to persist (14 values
+-- for 15 columns; counted in
+-- flowscope_snmp_walk_failures_total{stage="persist"}) and devices keep
+-- showing their previous walk. Nothing stored is lost and the first
+-- walk by the new binary repairs it. The Helm chart stops the old snmp
+-- pod first (strategy Recreate), which keeps the window to its
+-- shutdown; with the compose rollout script, deploy snmp straight
+-- after init. The scheduler names its columns from this release on,
+-- so a later column does not do this again.
 
 ALTER TABLE device_snmp_interfaces
     ADD COLUMN IF NOT EXISTS lag_ifindex UInt32 DEFAULT 0;

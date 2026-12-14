@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  flipRedirect,
   groupLagMembers,
   lagMemberNames,
   lagOf,
@@ -129,6 +130,30 @@ describe('redirectNote', () => {
   it('is null until the inventory has loaded, and for values that are not numbers', () => {
     expect(redirectNote(PC, 1, undefined)).toBeNull()
     expect(redirectNote(PC, Number('x'), ALL)).toBeNull()
+  })
+})
+
+describe('flipRedirect', () => {
+  it('keeps the port-channel and the note when the member has no flows the other way either', () => {
+    expect(flipRedirect(PC, 1, ALL, seen({ [PC]: 40 }))).toEqual({ show: 'lag', noted: true })
+    expect(flipRedirect(PC, 1, ALL, seen({ 1: 0, [PC]: 40 }))).toEqual({ show: 'lag', noted: true })
+  })
+  it('goes back to the member when it has flows of its own the other way', () => {
+    expect(flipRedirect(PC, 2, ALL, seen({ 2: 10, [PC]: 40 }))).toEqual({
+      show: 'member',
+      member: { ifindex: 2, name: 'Ethernet2' },
+    })
+  })
+  it('goes back to the member when nothing proves it has no flows the other way', () => {
+    const member = { show: 'member', member: { ifindex: 1, name: 'Ethernet1' } }
+    expect(flipRedirect(PC, 1, ALL, seen({}, { known: false }))).toEqual(member)
+    expect(flipRedirect(PC, 1, ALL, seen({ [PC]: 40 }, { complete: false }))).toEqual(member)
+  })
+  it('drops the note when the device does not confirm the member', () => {
+    const plain = { show: 'lag', noted: false }
+    expect(flipRedirect(PC, 3, ALL, seen({}))).toEqual(plain)
+    expect(flipRedirect(999, 1, ALL, seen({}))).toEqual(plain)
+    expect(flipRedirect(PC, 1, undefined, seen({}))).toEqual(plain)
   })
 })
 

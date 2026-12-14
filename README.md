@@ -54,7 +54,7 @@ FlowScope collects **NetFlow v5/v9, IPFIX and sFlow v5** from your switches and 
 |---|---|
 | **Flow ingest** | NetFlow v5, NetFlow v9, IPFIX (UDP 2055 and 4739) and sFlow v5 flow and counter samples (UDP 6343). Per-exporter template cache. Optional exporter allowlist. |
 | **Authoritative rates** | Interface bytes/sec come from sFlow counter-sample diffs and fall back to flow buckets only when no counters exist. Every response says which it used (`"source": "counters" \| "flows"`). |
-| **Device monitoring** | On-demand and scheduled SNMP v2c/v3 walks: inventory, interfaces, BGP peers (per VRF), LLDP neighbors, and CPU, memory and storage. Subnet scan and discovery. Reusable credential profiles. |
+| **Device monitoring** | On-demand and scheduled SNMP v2c/v3 walks: inventory, interfaces and which port-channel each is a member of, BGP peers (per VRF), LLDP neighbors, and CPU, memory and storage. Subnet scan and discovery. Reusable credential profiles. |
 | **Credential security** | SNMP and webhook secrets are encrypted at rest with AES-256-GCM under an HKDF-SHA256 key. The master key is resolved from `env:`, `file:` or Azure Key Vault (`kv:`). |
 | **Alerting** | 11 built-in rules (below) with per-instance scoping and parameters, preview before saving, dedup and grouping, ack/close, and Slack, Microsoft Teams, PagerDuty and generic HTTP webhooks with retry. A single active evaluator is chosen by a ClickHouse-backed leader lease. |
 | **Dashboard** | React 19 SPA with Overview, Flows, Devices, Alerts and Settings tabs; filters are kept in the URL; light and dark themes. |

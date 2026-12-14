@@ -11,7 +11,9 @@ import { recordConsoleErrors } from './helpers'
 //   - picking such a member filters on the port-channel instead, says
 //     so in one line, and offers the member itself;
 //   - a member that carries flows of its own is picked as before;
-//   - the empty result for a member names its port-channel;
+//   - flipping in/out on a swapped filter decides the swap again;
+//   - the empty result for a member names its port-channel, also when
+//     the totals are too long to prove the member had no flows;
 //   - the device's interface table shows which port-channel a port is
 //     in and which ports a port-channel is made of.
 //
@@ -200,12 +202,82 @@ test('a member that carries flows of its own is picked as before', async ({ page
 test('a note in the address that the device does not confirm is not shown', async ({ page }) => {
   const errors = recordConsoleErrors(page)
   await stubFlows(page)
-  // Ethernet3 is in no port-channel.
-  const inventory = page.waitForResponse((r) => new URL(r.url()).pathname === `/api/devices/${EXPORTER}/inventory`)
-  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}&output_ifindex=${PC}&_via_output_ifindex=3`)
-  await inventory
-  await expect(page.getByTestId('filter-iface-dir-out')).toBeVisible()
-  await expect(page.getByTestId('lag-redirect-note')).toHaveCount(0)
+  // Two swapped chips in one address. The in chip names Ethernet1, a
+  // member, and its note is the proof that the inventory has reached
+  // the page: both notes are decided in the same render. The out chip
+  // names Ethernet3, which is in no port-channel, and gets none.
+  await page.goto(
+    `/?tab=flows&fs=investigate&exporter=${EXPORTER}` +
+      `&input_ifindex=${PC}&_via_input_ifindex=1&output_ifindex=${PC}&_via_output_ifindex=3`,
+  )
+  const notes = page.getByTestId('lag-redirect-note')
+  await expect(notes.and(page.locator('[data-direction="in"]'))).toHaveText(/Ethernet1 is a member of Port-Channel10/)
+  await expect(notes).toHaveCount(1)
+  await expect(notes.and(page.locator('[data-direction="out"]'))).toHaveCount(0)
+  expectNoErrors(errors)
+})
+
+test('flipping in/out on a swapped chip decides the swap again for that direction', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stubFlows(page)
+  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}`)
+  const note = page.getByTestId('lag-redirect-note')
+
+  // Ethernet2 has no flows out, so picking it out shows Port-Channel10.
+  await page.getByTestId('filter-interface-input').focus()
+  await expect(page.getByTestId('iface-option-flows-1000010')).toBeVisible()
+  await page.getByTestId('iface-option-2').click()
+  await expect(page).toHaveURL(/[?&]output_ifindex=1000010(&|$)/)
+  await expect(page).toHaveURL(/[?&]_via_output_ifindex=2(&|$)/)
+  await expect(note).toHaveText(/Ethernet2 is a member of Port-Channel10/)
+
+  // It reports its own flows in. Flipped to in, the filter is Ethernet2
+  // itself and nothing says its traffic is under the port-channel.
+  await page.getByTestId('filter-iface-dir-in').click()
+  await expect(page).toHaveURL(/[?&]input_ifindex=2(&|$)/)
+  await expect(page).not.toHaveURL(/output_ifindex|_via_/)
+  await expect(note).toHaveCount(0)
+
+  // Ethernet1 has no flows either way: the swap and its note follow the
+  // flip.
+  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}`)
+  await page.getByTestId('filter-interface-input').focus()
+  await expect(page.getByTestId('iface-option-flows-1000010')).toBeVisible()
+  await page.getByTestId('iface-option-1').click()
+  await expect(page).toHaveURL(/[?&]_via_output_ifindex=1(&|$)/)
+  await page.getByTestId('filter-iface-dir-in').click()
+  await expect(page).toHaveURL(/[?&]input_ifindex=1000010(&|$)/)
+  await expect(page).toHaveURL(/[?&]_via_input_ifindex=1(&|$)/)
+  await expect(page).not.toHaveURL(/output_ifindex/)
+  await expect(note).toHaveAttribute('data-direction', 'in')
+  expectNoErrors(errors)
+})
+
+test('a member the totals may have left out still names its port-channel', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stubFlows(page)
+  // A full-length reply (200 rows) without Ethernet1: nothing proves it
+  // carried no flows, so the picker does not swap it.
+  const full = {
+    ...TOP,
+    count: 200,
+    rows: Array.from({ length: 200 }, (_, n) => topRow(5000 + n, `Ethernet9/${n + 1}`, 1_000_000, 1_000_000)),
+  }
+  await page.route(
+    (url) => url.pathname === '/api/top/interfaces',
+    (route) => route.fulfill({ json: full }),
+  )
+  await page.goto(`/?tab=flows&fs=investigate&exporter=${EXPORTER}&output_ifindex=1`)
+
+  // The empty table does not claim Ethernet1 had no flows, but it does
+  // say where a member's flows usually are, and offers it.
+  const hint = page.getByTestId('investigate-lag-hint')
+  await expect(hint).toContainText('Ethernet1 is a member of Port-Channel10')
+  await expect(page.getByTestId('investigate-noflows-iface')).toHaveCount(0)
+  await page.getByTestId('investigate-noflows-lag-pick').click()
+  await expect(page).toHaveURL(/[?&]output_ifindex=1000010(&|$)/)
+  await expect(page).toHaveURL(/[?&]_via_output_ifindex=1(&|$)/)
+  await expect(page.getByTestId('lag-redirect-note')).toHaveText(/Ethernet1 is a member of Port-Channel10/)
   expectNoErrors(errors)
 })
 

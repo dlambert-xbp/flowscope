@@ -27,6 +27,7 @@ import { labelExporter, labelInterface } from '../api'
 import { useFilters, toQuery, keyLabelFor, FILTER_KEYS, type Filter, type FilterKey } from '../filters'
 import { rangeLabel, toApi, useLiveInterval, type TimeRange } from '../timeRange'
 import {
+  flipRedirect,
   groupLagMembers,
   ifaceName,
   lagOf,
@@ -830,7 +831,11 @@ function InterfacePicker({
     refetchInterval: false,
   })
   const ifaces = inv.data?.interfaces ?? []
-  const seen = useExporterIfaceFlows(exporter, range, open)
+  // The totals are needed while the list is open, and while a chip
+  // swapped for a port-channel is set: flipping its direction is
+  // decided from them (chooseDirection).
+  const swapped = existing.some((x) => (x.key === 'input_ifindex' || x.key === 'output_ifindex') && !!x.via)
+  const seen = useExporterIfaceFlows(exporter, range, open || swapped)
   const t = text.trim().toLowerCase()
   // The in/out toggle shows the direction of the interface chip when
   // exactly one is set, and flipping it moves that chip to the other
@@ -881,13 +886,38 @@ function InterfacePicker({
       // Both are updates to the one chip list, so they land in a
       // single render and a single URL write.
       onClear(chipped)
-      onSubmit({
+      const plain: Filter = {
         key: next,
         value: directionChip.value,
         label: directionChip.label,
         keyLabel: IFACE_KEY_LABELS[next],
-        via: directionChip.via,
-      })
+      }
+      if (!directionChip.via) {
+        onSubmit(plain)
+        return
+      }
+      // A chip swapped for a port-channel was swapped for one direction.
+      // The member may carry flows of its own the other way, so the
+      // swap is decided again for the direction flipped to, from what is
+      // loaded now.
+      const flipped = flipRedirect(
+        Number(directionChip.value),
+        Number(directionChip.via),
+        inv.data?.interfaces,
+        ifaceFlowsSeen(seen, next),
+      )
+      onSubmit(
+        flipped.show === 'member'
+          ? {
+              key: next,
+              value: String(flipped.member.ifindex),
+              label: flipped.member.name,
+              keyLabel: IFACE_KEY_LABELS[next],
+            }
+          : flipped.noted
+            ? { ...plain, via: directionChip.via }
+            : plain,
+      )
     }
   }
   const clearChip = () => {
@@ -1079,7 +1109,9 @@ function IfaceFlowsNote({
 // interface chip is the reason: the device reported no flows on that
 // interface in that direction. It offers the interfaces that did carry
 // flows that way. It renders nothing when the interface has flows (so
-// another chip emptied the table) or the totals are unknown. When the
+// another chip emptied the table) or the totals are unknown. For an
+// interface the totals may have left out it says only what is known
+// without them: the port-channel it is a member of, if any. When the
 // device has no flows to show on any interface it says that instead,
 // and does not blame the interface.
 function NoFlowsForInterface({
@@ -1126,11 +1158,41 @@ function NoFlowsForInterface({
   }
   const row = seen.byIfindex.get(ifindex)
   if (ifaceDirFlows(row, direction) > 0) return null
-  if (!row && !seen.complete) return null
   const names = new Map((inv.data?.interfaces ?? []).map((i) => [i.ifindex, i.if_descr]))
   const name = names.get(ifindex) || row?.if_descr || `ifindex ${ifindex}`
   // The port-channel this interface is a member of, when SNMP read it.
   const lag = lagOf((inv.data?.interfaces ?? []).find((i) => i.ifindex === ifindex))
+  const lagPick = lag && (
+    <button
+      type="button"
+      data-testid="investigate-noflows-lag-pick"
+      onClick={() =>
+        onAdd({
+          key: direction,
+          value: String(lag.ifindex),
+          label: lag.name,
+          keyLabel: IFACE_KEY_LABELS[direction],
+          via: String(ifindex),
+        })
+      }
+      className="text-accent hover:underline"
+    >
+      show {lag.name}
+    </button>
+  )
+  if (!row && !seen.complete) {
+    // A full-length reply may have left this interface out, so nothing
+    // here proves it carried no flows. That it is a member of a
+    // port-channel is known all the same, and is the likeliest reason
+    // for an empty table on a device with this many interfaces.
+    if (!lag) return null
+    return (
+      <div className="mt-3 text-[12px] font-mono text-faint" data-testid="investigate-lag-hint">
+        <span className="text-text">{name}</span> is a member of <span className="text-text">{lag.name}</span>,
+        and a device usually reports a member's flows under its port-channel. {lagPick}
+      </div>
+    )
+  }
   const word = IFACE_DIR_WORD[direction]
   const other: IfaceKey = direction === 'input_ifindex' ? 'output_ifindex' : 'input_ifindex'
   const there = ifaceDirFlows(row, other)
@@ -1155,23 +1217,7 @@ function NoFlowsForInterface({
       {lag ? (
         <div className="mt-1 text-faint" data-testid="investigate-noflows-lag">
           {name} is a member of <span className="text-text">{lag.name}</span>, and a device usually reports
-          a member's flows under its port-channel.{' '}
-          <button
-            type="button"
-            data-testid="investigate-noflows-lag-pick"
-            onClick={() =>
-              onAdd({
-                key: direction,
-                value: String(lag.ifindex),
-                label: lag.name,
-                keyLabel: IFACE_KEY_LABELS[direction],
-                via: String(ifindex),
-              })
-            }
-            className="text-accent hover:underline"
-          >
-            show {lag.name}
-          </button>
+          a member's flows under its port-channel. {lagPick}
         </div>
       ) : (
         <div className="mt-1 text-faint">

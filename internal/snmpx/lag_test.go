@@ -222,9 +222,86 @@ func TestWalkKeepsInterfacesWhenMembershipFails(t *testing.T) {
 				t.Errorf("lag problem = %q; want the column that failed and why", inv.LagProblem)
 			}
 			if len(inv.Resources) != 1 {
-				t.Errorf("%d resource samples, want the CPU walked after membership", len(inv.Resources))
+				t.Errorf("%d resource samples, want the CPU; a membership failure must not cost them", len(inv.Resources))
 			}
 		})
+	}
+}
+
+// A device that never answers under a membership table (it, or a
+// filter in front of it, drops the request) makes the session give up
+// after three lost replies and refuse everything after. Membership is
+// asked last, so that costs the walk nothing else.
+func TestWalkKeepsResourcesWhenMembershipRepliesAreLost(t *testing.T) {
+	for _, tc := range []struct {
+		name, column, want string
+	}{
+		{"LAG MIB", OIDDot3adAggPortAttachedAggID, "dot3adAggPortAttachedAggID"},
+		{"ifStackTable", OIDIfStackStatus, "ifStackStatus"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// No LAG MIB rows, so the ifStackTable case reaches that table.
+			mib := mibOf(lagIfMIB(2), []gosnmp.SnmpPDU{
+				stackRow(lagTestIfIndex, 1, 1),
+				pduStr(OIDHrDeviceDescr+".1", "CPU0"), pduInt(OIDHrProcessorLoad+".1", 12),
+			})
+			agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mib})
+			agent.set(func(a *fakeAgent) {
+				a.lose = func(oid string) bool { return strings.HasPrefix(oid, "."+tc.column) }
+			})
+			inv, err := NewClient(agent.config("public", lossTimeout)).Walk(context.Background(), agentAddr)
+			if err != nil {
+				t.Fatalf("Walk: %v", err)
+			}
+			if inv.Status != "ok" || inv.Problem != "" {
+				t.Errorf("status %q (%s); a membership failure must leave the walk complete", inv.Status, inv.Problem)
+			}
+			if len(inv.Interfaces) != 3 {
+				t.Errorf("%d interfaces, want 3", len(inv.Interfaces))
+			}
+			if got := lagOf(inv.Interfaces); got != "" {
+				t.Errorf("members = %q; a column that was not read must leave membership unknown", got)
+			}
+			if !strings.Contains(inv.LagProblem, tc.want) || !strings.Contains(inv.LagProblem, "replies in a row lost") {
+				t.Errorf("lag problem = %q; want the column and the lost replies", inv.LagProblem)
+			}
+			if inv.ResourcesProblem != "" || len(inv.Resources) != 1 {
+				t.Errorf("%d resource samples (problem %q), want the CPU and no problem",
+					len(inv.Resources), inv.ResourcesProblem)
+			}
+		})
+	}
+}
+
+// The other way round: a session that gave up during the resource
+// tables asks nothing more, so membership is unknown for that walk and
+// the walk says so instead of reporting no port-channels.
+func TestWalkSaysMembershipWasNotReadWhenTheSessionGaveUp(t *testing.T) {
+	mib := mibOf(lagIfMIB(2), attachedRows(2, 1, 2), []gosnmp.SnmpPDU{
+		pduStr(OIDHrDeviceDescr+".1", "CPU0"), pduInt(OIDHrProcessorLoad+".1", 12),
+	})
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mib})
+	agent.set(func(a *fakeAgent) {
+		a.lose = func(oid string) bool { return strings.HasPrefix(oid, "."+OIDHrProcessorLoad) }
+	})
+	inv, err := NewClient(agent.config("public", lossTimeout)).Walk(context.Background(), agentAddr)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	if len(inv.Interfaces) != 3 || inv.Status != "ok" {
+		t.Errorf("%d interfaces, status %q; want 3 and ok", len(inv.Interfaces), inv.Status)
+	}
+	if inv.ResourcesProblem == "" {
+		t.Error("no resources problem; the test did not make the session give up")
+	}
+	if !strings.Contains(inv.LagProblem, "replies in a row lost") {
+		t.Errorf("lag problem = %q; want it to say membership was not read", inv.LagProblem)
+	}
+	if got := lagOf(inv.Interfaces); got != "" {
+		t.Errorf("members = %q, want none", got)
+	}
+	if requestedUnder(agent, OIDDot3adAggPortAttachedAggID) {
+		t.Error("membership was asked for after the session gave up")
 	}
 }
 

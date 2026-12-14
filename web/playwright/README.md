@@ -165,8 +165,10 @@ notice immediately if broken:
     labelled "member of …"; picking it filters on the port-channel,
     says so in one line that survives a reload (`_via_<key>` in the
     URL) and offers the member itself; a member with flows of its own
-    is picked as before; the empty result for a member names its
-    port-channel and offers it; a note the device does not confirm is
+    is picked as before; flipping in/out on a swapped filter decides
+    the swap again for that direction; the empty result for a member
+    names its port-channel and offers it, also when the totals are too
+    long to prove the member had no flows; a note the device does not confirm is
     not shown; and the device's interface table shows which
     port-channel a port is in and a port-channel's members.
 
