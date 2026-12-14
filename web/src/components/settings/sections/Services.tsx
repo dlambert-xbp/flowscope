@@ -237,7 +237,7 @@ function Library() {
           {/* Resizable but not sortable: the api pages this list (by
               port, then proto) and takes no sort, and sorting one page
               of it here would pass for sorting the whole library. */}
-          <DataTable id="settings-services-library" className="w-full">
+          <DataTable id="settings-services-library" className="w-full" wrapCells>
             <thead>
               {/* font-mono here: the header cells inherit it. Numeric headers
                   stay left like their cells (index.css's th/td rule beats

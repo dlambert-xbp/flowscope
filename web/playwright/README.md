@@ -71,8 +71,8 @@ notice immediately if broken:
 11. Tables sort and resize: Investigate's in/out toggle moves the
     interface chip (URL and query follow), its headers re-sort on the
     server, a client-sorted table (Settings → Exporters) flips its rows,
-    a dragged column width survives a reload and a double-click resets
-    it, the Devices rail folds and stays folded across a reload, and
+    a dragged column width survives a reload and Alt + double-click
+    resets it, the Devices rail folds and stays folded across a reload, and
     saving the first allowlist row asks before turning deny-by-default on.
 12. The top strip shows every interface with counter samples (not the
     capped list length) and exporters heard / devices known; a failed
@@ -145,6 +145,20 @@ notice immediately if broken:
     tail says it is filtered, without chips it says "all exporters";
     clicking a value in a row adds the chip and stays on Live tail; a
     filtered tail with no rows says nothing matched in the window.
+21. Column resizing and pinned row actions, on Flows → Investigate at
+    1280x800 (flow list stubbed): the "inspect →" button is on screen
+    without scrolling a table wider than the page, and stays there with
+    the table scrolled fully right and back; the button, and a click on
+    a row away from its filter values, open the flow drawer. Dragging a
+    column handle 90px makes that column 90px wider and leaves the
+    column before it where it was, does not re-sort, and the width
+    survives a reload; a double-click fits the column to its content,
+    Alt + double-click puts every column back. A double-click on a row
+    leaves the drawer open. With the table scrolled fully right, the
+    handle beside the pinned column takes a press at its right end,
+    follows the pointer while its column is narrowed, and a fit leaves
+    the table scrolled. A src → dst header saved at 56px keeps its
+    second sort button out of the next header.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

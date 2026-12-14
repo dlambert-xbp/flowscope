@@ -304,7 +304,7 @@ function savedWidths(page: Page) {
   return page.evaluate((k) => localStorage.getItem(k), EXPORTERS_WIDTHS)
 }
 
-test('a dragged column keeps its width across a reload; double-click restores it', async ({
+test('a dragged column keeps its width across a reload; Alt + double-click restores it', async ({
   page,
 }) => {
   const errors = recordConsoleErrors(page)
@@ -318,9 +318,9 @@ test('a dragged column keeps its width across a reload; double-click restores it
   })
   const before = await exporterColWidth(page)
 
-  const handle = table.getByTestId('col-resize').first()
+  const handle = table.getByTestId('col-resize-exporter')
   const box = await handle.boundingBox()
-  if (!box) throw new Error('col-resize has no box')
+  if (!box) throw new Error('col-resize-exporter has no box')
   const x = box.x + box.width / 2
   const y = box.y + box.height / 2
   await page.mouse.move(x, y)
@@ -340,7 +340,9 @@ test('a dragged column keeps its width across a reload; double-click restores it
   await expect(table).toBeVisible({ timeout: 10_000 })
   await expect.poll(async () => off(await exporterColWidth(page), widened)).toBeLessThanOrEqual(2)
 
-  await table.getByTestId('col-resize').first().dblclick()
+  // A plain double-click fits the column to its content (spec 21);
+  // with Alt it puts every column back to the automatic layout.
+  await table.getByTestId('col-resize-exporter').dblclick({ modifiers: ['Alt'] })
   await expect.poll(async () => off(await exporterColWidth(page), before)).toBeLessThanOrEqual(2)
   await expect.poll(() => savedWidths(page)).toBeNull()
   expectNoErrors(errors)

@@ -25,7 +25,7 @@ import {
   useTimeRange,
   type TimeRange,
 } from '../timeRange'
-import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
+import { DataTable, Th, isRowClick, useTableSort, type SortColumns } from './sortable'
 import { formatModel } from '../lib/oidModels'
 import { DEVICE_STATE_LABEL, deviceState } from '../lib/deviceState'
 import { useAppChoice } from './ui/appConfirm'
@@ -2310,6 +2310,9 @@ function InterfacesTab({
   // the search finds every interface SNMP has named. Say so rather
   // than land on a list that silently lacks the one asked for.
   const focusMissing = focusIfindex !== null && !focusListed && !q.isLoading && !q.error
+  // The pinned action column: "chart →" alone, or with "investigate →"
+  // beside it (shown on hover or focus) when the tab can open Flows.
+  const actionColPx = onInvestigate ? 176 : 80
   return (
     <div>
       {focusMissing && (
@@ -2374,7 +2377,7 @@ function InterfacesTab({
           </div>
         )
       ) : (
-        <DataTable id="devices-interfaces" className="w-full table-fixed">
+        <DataTable id="devices-interfaces" className="w-full table-fixed" pinLast={actionColPx}>
           <colgroup>
             <col style={{ width: '34%' }} />
             <col />
@@ -2382,7 +2385,7 @@ function InterfacesTab({
             <col />
             <col />
             <col style={{ width: '90px' }} />
-            <col style={{ width: '80px' }} />
+            <col style={{ width: `${actionColPx}px` }} />
           </colgroup>
           <thead>
             <tr>
@@ -2420,7 +2423,13 @@ function InterfacesTab({
                 <Fragment key={i.ifindex}>
                   <tr
                     ref={i.ifindex === focusIfindex ? focusRow : undefined}
-                    className={`hover:bg-surface group ${i.ifindex === focusIfindex ? 'bg-accent-wash' : ''}`}
+                    className={`hover:bg-surface group cursor-pointer ${i.ifindex === focusIfindex ? 'bg-accent-wash' : ''}`}
+                    // A click on the row that is not on the interface
+                    // name (which investigates it) or a button opens or
+                    // closes its chart.
+                    onClick={(e) => {
+                      if (isRowClick(e)) toggleChart(i.ifindex)
+                    }}
                     data-testid="device-iface-row"
                     data-ifindex={i.ifindex}
                     data-focused={i.ifindex === focusIfindex ? 'true' : undefined}
@@ -2445,17 +2454,20 @@ function InterfacesTab({
                     <td className="r n text-ok">{fmt.bps(i.out_bps_peak)}</td>
                     <td className="r n text-faint">{fmt.clock(i.last_seen)}</td>
                     <td className="r">
-                      <div className="inline-flex items-center gap-3">
+                      <div className="inline-flex items-center gap-3 whitespace-nowrap">
                         {investigate && (
                           <button
                             type="button"
                             onClick={investigate}
-                            className="text-[10.5px] font-mono tracking-[0.06em] text-accent opacity-0 group-hover:opacity-100 hover:underline"
+                            className="text-[10.5px] font-mono tracking-[0.06em] text-accent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:underline"
                           >
                             investigate →
                           </button>
                         )}
                         <button
+                          type="button"
+                          data-testid="device-iface-chart"
+                          aria-expanded={isActive}
                           className={`text-[11px] font-mono ${isActive ? 'text-text' : 'text-accent hover:underline'}`}
                           onClick={() => toggleChart(i.ifindex)}
                         >

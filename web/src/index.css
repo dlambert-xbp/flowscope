@@ -159,36 +159,142 @@ table.dense th:last-child, table.dense td:last-child { padding-right: 12px; }
 .th-sort.is-active .th-arrow { color: var(--color-accent); }
 
 /* Column resizing (DataTable in components/sortable.tsx). The handle
-   straddles the header cell's right edge and shows on hover or focus.
-   One column takes up whatever width the others leave. The last
-   column's handle would sit on the table's edge, so it is hidden. */
+   is a 12px grab strip centred on the header cell's right edge. Every
+   handle shows a hairline while the pointer is over the header, so the
+   edges that can be dragged are visible before one is found; the one
+   under the pointer, focused or being dragged is the accent, full
+   height. The last column takes up whatever width the others leave
+   and has no handle. */
 .th-resizable { position: relative; }
 .th-resize {
   position: absolute;
   top: 0;
-  right: -4px;
-  width: 8px;
+  right: -6px;
+  width: 12px;
   height: 100%;
   cursor: col-resize;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   z-index: 1;
 }
 .th-resize::after {
   content: '';
   position: absolute;
-  top: 20%;
-  bottom: 20%;
-  left: 3px;
-  width: 2px;
+  top: 25%;
+  bottom: 25%;
+  left: 5px;
+  width: 1px;
   background: transparent;
 }
-.th-resizable:hover .th-resize::after { background: var(--color-line); }
+thead:hover .th-resize::after { background: var(--color-faint); }
 .th-resize:hover::after,
-.th-resize:focus-visible::after { background: var(--color-accent); }
+.th-resize:focus-visible::after,
+.th-resize.is-dragging::after {
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 2px;
+  background: var(--color-accent);
+}
 .th-resize:focus-visible { outline: none; }
 .th-resizable:last-child .th-resize { display: none; }
+/* A finger needs a wider strip than a mouse. */
+@media (pointer: coarse) {
+  .th-resize { right: -12px; width: 24px; }
+  .th-resize::after,
+  .th-resize:hover::after,
+  .th-resize:focus-visible::after,
+  .th-resize.is-dragging::after { left: 11px; }
+}
 body.col-resizing,
 body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
+
+/* Once its columns are fixed (.fs-sized) a table keeps each cell on
+   one line and ends what does not fit in an ellipsis, rather than
+   letting it wrap or run into the next column. Header labels shorten
+   the same way, the sort arrow staying in view. Rows that span the
+   columns (an open chart) are left alone. .fs-wrap (DataTable's
+   wrapCells) lets prose wrap instead. */
+table.fs-sized > thead > tr > th { white-space: nowrap; }
+table.fs-sized > thead > tr > th .th-sort { overflow: hidden; }
+table.fs-sized > thead > tr > th .th-sort > span:first-child,
+table.fs-sized > thead > tr > th > .th-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+table.fs-sized > thead > tr > th > .th-label { display: block; }
+/* A cell of several sort buttons (Investigate: src → dst): the buttons
+   shorten like a lone one and what still does not fit is cut off at
+   the cell, not drawn over the next header. */
+table.fs-sized > thead > tr > th > .th-multi {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+table.fs-sized > thead > tr > th > .th-multi > .th-sort { min-width: 0; }
+table.fs-sized > thead > tr > th > .th-multi > :not(.th-sort) { flex: none; }
+table.fs-sized > thead > tr > th .th-arrow { flex: none; }
+table.fs-sized > tbody > tr > td:not([colspan]) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+table.fs-sized.fs-wrap > tbody > tr > td:not([colspan]) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Pinned action column (DataTable's pinLast): the last cell of the
+   header and of every row sticks to the right edge of the scrolling
+   wrapper. Sticky cells need borders of their own, so the table's
+   borders are separate with no gap — the same hairlines, since only
+   bottom borders are drawn. The cells are opaque, or the columns
+   scrolled under them would show through, and follow the row: ink at
+   rest, surface under the pointer (rows hover with hover:bg-surface),
+   the accent wash over ink on a highlighted row (bg-accent-wash). The
+   hairline on their left shows only while the table is wider than its
+   wrapper (data-fs-overflow, set by DataTable). */
+table.fs-pin { border-collapse: separate; border-spacing: 0; }
+table.fs-pin > thead > tr > th:last-child,
+table.fs-pin > tbody > tr > td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  background-color: var(--color-ink);
+}
+/* Above the resize handles of the header cells scrolled under it. */
+table.fs-pin > thead > tr > th:last-child { z-index: 2; }
+/* Which would hide the half of the handle before it that reaches over
+   the edge between them: that one handle lies wholly inside its own
+   column instead, its line on the edge. */
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize { right: 0; }
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize::after { left: 11px; }
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:hover::after,
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:focus-visible::after,
+table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize.is-dragging::after { left: 10px; }
+@media (pointer: coarse) {
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize::after { left: 23px; }
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:hover::after,
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize:focus-visible::after,
+  table.fs-pin > thead > tr > th:nth-last-child(2) > .th-resize.is-dragging::after { left: 22px; }
+}
+table.fs-pin > tbody > tr.bg-accent-wash > td:last-child:not([colspan]) {
+  background-image: linear-gradient(var(--color-accent-wash), var(--color-accent-wash));
+}
+@media (hover: hover) {
+  table.fs-pin > tbody > tr:hover > td:last-child:not([colspan]) {
+    background-color: var(--color-surface);
+    background-image: none;
+  }
+}
+[data-fs-overflow] > table.fs-pin > thead > tr > th:last-child,
+[data-fs-overflow] > table.fs-pin > tbody > tr > td:last-child:not([colspan]) {
+  box-shadow: inset 1px 0 0 var(--color-line);
+}
 
 /* uPlot drag-select rectangle — make it visible against the dark theme. */
 /* uPlot's default .u-select is barely visible on a dark background (it's */
