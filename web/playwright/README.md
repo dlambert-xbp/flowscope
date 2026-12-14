@@ -117,7 +117,9 @@ notice immediately if broken:
     listed device is counted on Overview and shown under the fleet
     table and in its CSV. The Devices tab opens on the fleet table:
     50 rows a page over 120 devices, sort and filters over all of them,
-    filter, sort and page in the URL, a row opens its device and the
+    filter, sort and page in the URL, the "show only" refinements each
+    counted over the whole fleet and the selected state segment shown
+    whole, a row opens its device and the
     way back keeps the view, and the CSV export holds the filtered
     rows with formula-like names made safe. Each row names the device's
     vendor and model from its sysObjectID and sysDescr (the exact model

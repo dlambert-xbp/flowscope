@@ -404,6 +404,39 @@ export const DEFAULT_FLEET_VIEW: FleetView = {
 
 export const FLEET_PAGE_SIZE = 50
 
+// How many devices of the whole fleet each "show only" refinement
+// matches on its own, whatever else is filtered. null: not known,
+// because the alerts or the loss it is counted from could not be
+// loaded (see FleetRow), which is not the same as none.
+export type FleetRefinementCounts = {
+  alerting: number | null
+  loss: number | null
+  // Counted from both: a count without one of them would be short.
+  attention: number | null
+}
+
+// countFleetRefinements counts the rows each of filterFleet's
+// alerting, loss and attention tests lets through.
+export function countFleetRefinements(rows: FleetRow[]): FleetRefinementCounts {
+  let alerting = 0
+  let loss = 0
+  let attention = 0
+  let alertsKnown = true
+  let lossKnown = true
+  for (const r of rows) {
+    if (r.alerts === undefined) alertsKnown = false
+    if (r.loss === undefined) lossKnown = false
+    if (r.alerts) alerting++
+    if (hasLoss(r)) loss++
+    if (needsAttention(r)) attention++
+  }
+  return {
+    alerting: alertsKnown ? alerting : null,
+    loss: lossKnown ? loss : null,
+    attention: alertsKnown && lossKnown ? attention : null,
+  }
+}
+
 export function filterFleet(rows: FleetRow[], v: FleetView): FleetRow[] {
   const needle = v.q.trim().toLowerCase()
   return rows.filter((r) => {

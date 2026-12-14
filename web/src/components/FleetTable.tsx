@@ -11,6 +11,7 @@ import {
   FLEET_STATE_FILTERS,
   FLEET_VENDOR_UNKNOWN,
   buildFleetRows,
+  countFleetRefinements,
   devicesHref,
   filterFleet,
   filterUnlisted,
@@ -83,12 +84,58 @@ function viewIsDefault(v: FleetView): boolean {
   )
 }
 
-const toggleBtn = (on: boolean) =>
-  `font-mono text-[11px] px-2 h-7 border ${
+// One segment of the state group. The segments overlap by a pixel so
+// they share a border; the pressed one (and the one under the pointer)
+// is raised above its neighbours, or the next segment would paint over
+// its right edge. The same height as the text input beside the group,
+// and one line whatever the width.
+const segmentBtn = (on: boolean) =>
+  `relative inline-flex items-center shrink-0 whitespace-nowrap font-mono text-[11px] leading-none px-2 h-7 border ${
     on
-      ? 'border-accent text-accent bg-accent-wash'
-      : 'border-line text-dim hover:border-accent hover:text-text'
+      ? 'z-10 border-accent text-accent bg-accent-wash'
+      : 'border-line text-dim hover:z-10 hover:border-accent hover:text-text'
   }`
+
+// RefineToggle is one "show only" refinement: a checkbox-like toggle,
+// lighter than the state segments it narrows, with how many devices of
+// the whole fleet it matches on its own (null: not known).
+function RefineToggle({
+  on,
+  onToggle,
+  label,
+  count,
+  title,
+  testId,
+}: {
+  on: boolean
+  onToggle: () => void
+  label: string
+  count: number | null
+  title: string
+  testId: string
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={onToggle}
+      data-testid={testId}
+      title={title}
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] leading-none h-7 px-1.5 hover:text-text ${
+        on ? 'text-text' : 'text-dim'
+      }`}
+    >
+      <span
+        aria-hidden="true"
+        className={`inline-block shrink-0 w-2.5 h-2.5 border ${on ? 'bg-accent border-accent' : 'border-line'}`}
+      />
+      {label}
+      <span className="text-faint tabular" data-testid={`${testId}-count`}>
+        {count === null ? '—' : fmt.num(count)}
+      </span>
+    </button>
+  )
+}
 
 // FleetTable is the Devices tab with no device selected: every listed
 // device in one table, with the per-device traffic, loss and alert
@@ -176,6 +223,9 @@ export function FleetTable({
   const start = (page - 1) * FLEET_PAGE_SIZE
   const visible = sorted.slice(start, start + FLEET_PAGE_SIZE)
   const counts = useMemo(() => countDeviceStates(devices, serverNowMs), [devices, serverNowMs])
+  // What each "show only" refinement would match on its own, over the
+  // whole fleet rather than the rows filtered to.
+  const refine = useMemo(() => countFleetRefinements(rows), [rows])
   // The vendors present, for the vendor filter. A vendor a link names
   // that no device is of is still listed, so the filter shows what it
   // is set to.
@@ -237,7 +287,7 @@ export function FleetTable({
             data-testid="fleet-filter-text"
             className="h-7 w-[280px] max-w-full px-2 bg-ink border border-line text-[12.5px] outline-none focus:border-accent"
           />
-          <div className="flex" role="group" aria-label="Filter by state">
+          <div className="flex" role="group" aria-label="Filter by state" data-testid="fleet-state-group">
             {FLEET_STATE_FILTERS.map((s) => (
               <button
                 key={s}
@@ -245,7 +295,7 @@ export function FleetTable({
                 aria-pressed={view.state === s}
                 onClick={() => setView({ state: s })}
                 data-testid={`fleet-state-${s}`}
-                className={`${toggleBtn(view.state === s)} -ml-px first:ml-0`}
+                className={`${segmentBtn(view.state === s)} -ml-px first:ml-0`}
               >
                 {STATE_FILTER_LABEL[s]}
                 <span className="ml-1.5 text-faint tabular">
@@ -254,65 +304,6 @@ export function FleetTable({
               </button>
             ))}
           </div>
-          <select
-            value={view.vendor}
-            onChange={(e) => setView({ vendor: e.target.value })}
-            aria-label="Filter by vendor"
-            data-testid="fleet-vendor-filter"
-            title="Only devices of one vendor, as named by the sysObjectID SNMP read"
-            className={`font-mono text-[11px] h-7 px-1.5 bg-ink border outline-none focus:border-accent ${
-              view.vendor ? 'border-accent text-accent' : 'border-line text-dim'
-            }`}
-          >
-            <option value="">all vendors</option>
-            {vendors.map((v) => (
-              <option key={v.vendor} value={v.vendor} data-testid="fleet-vendor-option">
-                {(v.vendor === FLEET_VENDOR_UNKNOWN ? 'unknown vendor' : v.vendor) +
-                  (loading || failed ? '' : ` · ${fmt.num(v.count)}`)}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            aria-pressed={view.alerting}
-            onClick={() => setView({ alerting: !view.alerting })}
-            data-testid="fleet-toggle-alerting"
-            title="Only devices with an open or acknowledged alert"
-            className={toggleBtn(view.alerting)}
-          >
-            alerting only
-          </button>
-          <button
-            type="button"
-            aria-pressed={view.loss}
-            onClick={() => setView({ loss: !view.loss })}
-            data-testid="fleet-toggle-loss"
-            title="Only devices with sequence gaps in the selected range"
-            className={toggleBtn(view.loss)}
-          >
-            with loss only
-          </button>
-          <button
-            type="button"
-            aria-pressed={view.attention}
-            onClick={() => setView({ attention: !view.attention })}
-            data-testid="fleet-toggle-attention"
-            title="Only devices that are down, have an open or acknowledged alert, or have sequence gaps"
-            className={toggleBtn(view.attention)}
-          >
-            needs attention only
-          </button>
-          {!viewIsDefault(view) && (
-            <button
-              type="button"
-              onClick={() => setView(DEFAULT_FLEET_VIEW)}
-              data-testid="fleet-reset"
-              title="Clear the filters and go back to the default order: devices that need attention first, then by bytes"
-              className="font-mono text-[11px] px-2 h-7 text-accent hover:underline"
-            >
-              reset view
-            </button>
-          )}
           <span className="ml-auto flex items-center gap-2">
             {exported !== null && (
               <span role="status" data-testid="fleet-export-status" className="font-mono text-[11px] text-faint">
@@ -332,6 +323,69 @@ export function FleetTable({
               export csv
             </button>
           </span>
+        </div>
+        {/* Refinements of the row above: lighter, and counted over the
+            whole fleet. */}
+        <div
+          className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1"
+          role="group"
+          aria-label="Show only"
+          data-testid="fleet-refinements"
+        >
+          <span className="font-mono text-[11px] text-faint">show only</span>
+          <RefineToggle
+            on={view.alerting}
+            onToggle={() => setView({ alerting: !view.alerting })}
+            label="alerting"
+            count={loading || failed ? null : refine.alerting}
+            title="Only devices with an open or acknowledged alert"
+            testId="fleet-toggle-alerting"
+          />
+          <RefineToggle
+            on={view.loss}
+            onToggle={() => setView({ loss: !view.loss })}
+            label="with loss"
+            count={loading || failed ? null : refine.loss}
+            title="Only devices with sequence gaps in the selected range"
+            testId="fleet-toggle-loss"
+          />
+          <RefineToggle
+            on={view.attention}
+            onToggle={() => setView({ attention: !view.attention })}
+            label="needs attention"
+            count={loading || failed ? null : refine.attention}
+            title="Only devices that are down, have an open or acknowledged alert, or have sequence gaps"
+            testId="fleet-toggle-attention"
+          />
+          <select
+            value={view.vendor}
+            onChange={(e) => setView({ vendor: e.target.value })}
+            aria-label="Filter by vendor"
+            data-testid="fleet-vendor-filter"
+            title="Only devices of one vendor, as named by the sysObjectID SNMP read"
+            className={`font-mono text-[11px] h-7 px-1.5 bg-ink border outline-none focus:border-accent ${
+              view.vendor ? 'border-accent text-accent' : 'border-line text-dim'
+            }`}
+          >
+            <option value="">all vendors</option>
+            {vendors.map((v) => (
+              <option key={v.vendor} value={v.vendor} data-testid="fleet-vendor-option">
+                {(v.vendor === FLEET_VENDOR_UNKNOWN ? 'unknown vendor' : v.vendor) +
+                  (loading || failed ? '' : ` · ${fmt.num(v.count)}`)}
+              </option>
+            ))}
+          </select>
+          {!viewIsDefault(view) && (
+            <button
+              type="button"
+              onClick={() => setView(DEFAULT_FLEET_VIEW)}
+              data-testid="fleet-reset"
+              title="Clear the filters and go back to the default order: devices that need attention first, then by bytes"
+              className="font-mono text-[11px] px-2 h-7 text-accent hover:underline"
+            >
+              reset view
+            </button>
+          )}
         </div>
       </header>
 

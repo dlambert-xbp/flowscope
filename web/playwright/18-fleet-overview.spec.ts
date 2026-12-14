@@ -578,7 +578,7 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await expect(rows).toHaveCount(50)
   await expect(page.getByTestId('fleet-reset')).toHaveCount(0)
 
-  // State filter, then "alerting only" on top of it.
+  // State filter, then "show only alerting" on top of it.
   await page.getByTestId('fleet-state-down').click()
   await expect(page).toHaveURL(/dstate=down/)
   await expect(rows).toHaveCount(12)
@@ -594,7 +594,7 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await page.getByTestId('fleet-state-reporting').click()
   await expect(page.getByTestId('fleet-filtered-count')).toHaveText('106')
 
-  // "with loss only": the two devices with sequence gaps.
+  // "show only with loss": the two devices with sequence gaps.
   await page.getByTestId('fleet-reset').click()
   await page.getByTestId('fleet-toggle-loss').click()
   await expect(page).toHaveURL(/dloss=1/)
@@ -602,6 +602,43 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await expect(name(page, 0)).toHaveText('sw-015')
   await expect(name(page, 1)).toHaveText('sw-005')
   await expect(rows.nth(1).getByTestId('fleet-loss')).toHaveText('1.00%')
+
+  // Each "show only" refinement says how many devices of the whole
+  // fleet it matches on its own, whatever is filtered now: two
+  // alerting (sw-007, sw-010), two with gaps (sw-005, sw-015), and
+  // fifteen needing attention (the twelve down, of which sw-010 is
+  // one, with sw-007, sw-005 and sw-015).
+  await expect(page.getByTestId('fleet-toggle-alerting-count')).toHaveText('2')
+  await expect(page.getByTestId('fleet-toggle-loss-count')).toHaveText('2')
+  await expect(page.getByTestId('fleet-toggle-attention-count')).toHaveText('15')
+  await expect(page.getByTestId('fleet-toggle-loss')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('fleet-toggle-attention')).toHaveAttribute('aria-pressed', 'false')
+  await page.getByTestId('fleet-toggle-loss').click()
+  await page.getByTestId('fleet-toggle-attention').click()
+  await expect(page.getByTestId('fleet-toggle-attention')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page).toHaveURL(/dattention=1/)
+  await expect(page.getByTestId('fleet-filtered-count')).toHaveText('15')
+  await expect(rows).toHaveCount(15)
+  await expect(page.getByTestId('fleet-toggle-alerting-count')).toHaveText('2')
+
+  // The selected state segment is shown whole: it lies inside the
+  // group, and its right edge, which the next segment overlaps by a
+  // pixel, is its own rather than painted over by that neighbour.
+  await page.getByTestId('fleet-state-reporting').click()
+  const selected = page.getByTestId('fleet-state-reporting')
+  await expect(selected).toHaveAttribute('aria-pressed', 'true')
+  const groupBox = await page.getByTestId('fleet-state-group').boundingBox()
+  const selectedBox = await selected.boundingBox()
+  expect(groupBox).not.toBeNull()
+  expect(selectedBox).not.toBeNull()
+  expect(selectedBox!.x).toBeGreaterThanOrEqual(groupBox!.x)
+  expect(selectedBox!.x + selectedBox!.width).toBeLessThanOrEqual(groupBox!.x + groupBox!.width)
+  expect(
+    await selected.evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      return el.contains(document.elementFromPoint(r.right - 0.5, r.top + r.height / 2))
+    }),
+  ).toBe(true)
   expectNoErrors(errors)
 })
 
