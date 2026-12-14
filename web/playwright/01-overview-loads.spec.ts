@@ -4,8 +4,7 @@ import { recordConsoleErrors } from './helpers'
 // Scenario 1: Overview loads.
 //
 // Hits `/` and verifies the SPA boots: the brand bar renders the
-// FlowScope wordmark (the default display_name from /api/config/
-// effective), the Overview tab is the active one on first load, and
+// FlowScope wordmark, the Overview tab is the active one on first load, and
 // the system-health panel renders. No JS errors in console.
 //
 // This is the canary for "did the bundle even ship?" — if it fails,
@@ -16,9 +15,9 @@ test('overview loads with brand bar and health panel', async ({ page }) => {
 
   await page.goto('/')
 
-  // Brand text from /api/config/effective → default "FlowScope".
-  // Lives in the bar to the left of the tabs.
-  await expect(page.getByText('FlowScope', { exact: false })).toBeVisible()
+  // The wordmark in the bar, left of the tabs: the product name and
+  // the accent dot. It is fixed, not a setting.
+  await expect(page.getByTestId('brand-name')).toHaveText('FlowScope.')
 
   // Overview is the default tab on first paint; aria-selected reflects
   // it. We look up by data-testid so a future label rename doesn't

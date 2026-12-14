@@ -320,7 +320,7 @@ function ProfileRow({
           {boundCount}
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {p.updated_at ? fmt.time(p.updated_at).slice(0, 19) : '—'}
+          {p.updated_at ? fmt.time(p.updated_at) : '—'}
           {p.updated_by ? ` · ${p.updated_by}` : ''}
         </td>
         <td className="px-3 py-1.5">
@@ -1051,7 +1051,7 @@ function CredentialRow({
           {Math.round(c.interval_sec / 60)}m
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {c.updated_at ? fmt.time(c.updated_at).slice(0, 19) : '—'}
+          {c.updated_at ? fmt.time(c.updated_at) : '—'}
           {c.updated_by ? ` · ${c.updated_by}` : ''}
         </td>
         <td className="px-3 py-1.5">

@@ -2597,7 +2597,7 @@ function InvestigateRow({
       ref={rowRef}
       className={`hover:bg-surface group ${highlighted ? 'bg-accent-wash' : ''}`}
     >
-      <td className="n text-faint">{fmt.time(f.observed).slice(11, 23)}</td>
+      <td className="n text-faint">{fmt.clock(f.observed)}</td>
       <td className="overflow-hidden">
         <FilterTrigger
           k="exporter"

@@ -2,6 +2,8 @@
 // in internal/store/queries.go. When api/openapi.yaml lands these
 // types should be regenerated from it instead of hand-maintained.
 
+import { clock, dateTime } from './lib/time'
+
 export type Summary = {
   window: number // nanoseconds (Go time.Duration JSON shape)
   flows: number
@@ -1631,14 +1633,10 @@ export const fmt = {
     }
     return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${u[i]}`
   },
-  time: (iso: string | null | undefined) => {
-    if (!iso) return '—'
-    try {
-      return new Date(iso).toISOString().replace('T', ' ').slice(0, 19) + 'Z'
-    } catch {
-      return iso
-    }
-  },
+  // A timestamp in the zone chosen in Settings > General.
+  time: (iso: string | null | undefined) => (iso ? dateTime(iso) : '—'),
+  // The time of day alone, in the same zone.
+  clock: (iso: string | null | undefined) => (iso ? clock(iso) : '—'),
   proto: (n: number) =>
     ({ 1: 'icmp', 6: 'tcp', 17: 'udp', 47: 'gre', 50: 'esp' } as Record<number, string>)[n] ??
     `p${n}`,

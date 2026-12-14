@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react'
 import { getConfig } from './config'
+import { dateTime, zoneLabel } from './lib/time'
 
 // PRESETS are the trailing-window options offered in the selector. The
 // values are Go-duration strings the API understands directly.
@@ -69,12 +70,9 @@ export function freshnessRefMs(r: TimeRange): number {
 // "1 hour", "May 7 14:00 → 15:00 UTC").
 export function rangeLabel(r: TimeRange): string {
   if (r.kind === 'preset') return PRESET_LABELS[r.window]
-  const f = (d: Date) =>
-    d
-      .toISOString()
-      .replace('T', ' ')
-      .slice(5, 16)
-  return `${f(r.from)} → ${f(r.to)} UTC`
+  // "12-13 14:00" in the display zone, with the zone named once.
+  const f = (d: Date) => dateTime(d).slice(5, 16)
+  return `${f(r.from)} → ${f(r.to)} ${zoneLabel(r.to)}`
 }
 
 const PRESET_LABELS: Record<Preset, string> = {

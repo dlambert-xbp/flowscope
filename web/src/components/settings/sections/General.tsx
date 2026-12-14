@@ -1,3 +1,4 @@
+import { hydrateConfig } from '../../../config'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from '../../../api'
@@ -9,7 +10,6 @@ import { Banner, Btn, Field, LoadError, SaveErrorBanner, Section, StyleScope } f
 // (validGeneralKey); this UI maps them to typed inputs.
 
 type Form = {
-  display_name: string
   default_time_range: '5m' | '15m' | '1h' | '6h' | '24h'
   default_theme: 'system' | 'dark' | 'light'
   timezone: string
@@ -18,12 +18,21 @@ type Form = {
 }
 
 const DEFAULTS: Form = {
-  display_name: 'FlowScope',
   default_time_range: '5m',
   default_theme: 'system',
   timezone: 'UTC',
   flow_retention_days: 30,
   counter_retention_days: 30,
+}
+
+// timeZoneOptions lists UTC, then every zone the browser knows. The
+// saved value is kept in the list even if this browser does not know
+// it, so opening the form never changes it silently.
+function timeZoneOptions(current: string): string[] {
+  const known =
+    typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []
+  const all = ['UTC', ...known.filter((tz) => tz !== 'UTC')]
+  return current && !all.includes(current) ? [current, ...all] : all
 }
 
 export function General() {
@@ -61,7 +70,12 @@ export function General() {
         await api.putGeneralSetting(key, value)
       }
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['app-settings'] }),
+    // Re-read the effective config so a new timezone or default shows
+    // on the next render without a page reload.
+    onSuccess: async () => {
+      await hydrateConfig()
+      return qc.invalidateQueries()
+    },
     // Failed save: mark the attempted keys dirty again so the next
     // refetch doesn't overwrite them and the operator can retry.
     onError: (_err, changes) =>
@@ -120,13 +134,6 @@ export function General() {
         {/* Save covers both Display and Retention fields. */}
         {save.error && <SaveErrorBanner error={save.error} need="write" />}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[780px]">
-          <Field label="display name" hint="rendered in the brand bar and emails">
-            <input
-              value={form.display_name}
-              onChange={(e) => set('display_name', e.target.value)}
-              className="s-input"
-            />
-          </Field>
           <Field label="default theme">
             <select
               value={form.default_theme}
@@ -151,21 +158,17 @@ export function General() {
               <option value="24h">24 hours</option>
             </select>
           </Field>
-          <Field label="timezone" hint="display only · queries always use UTC">
+          <Field label="timezone" hint="every time on screen is shown in this zone">
             <select
               value={form.timezone}
               onChange={(e) => set('timezone', e.target.value)}
               className="s-input"
             >
-              <option value="UTC">UTC</option>
-              <option value="America/New_York">America/New_York</option>
-              <option value="America/Chicago">America/Chicago</option>
-              <option value="America/Denver">America/Denver</option>
-              <option value="America/Los_Angeles">America/Los_Angeles</option>
-              <option value="Europe/London">Europe/London</option>
-              <option value="Europe/Berlin">Europe/Berlin</option>
-              <option value="Asia/Tokyo">Asia/Tokyo</option>
-              <option value="Australia/Sydney">Australia/Sydney</option>
+              {timeZoneOptions(form.timezone).map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
             </select>
           </Field>
         </div>

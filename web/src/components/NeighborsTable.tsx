@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 
-import { api, type Neighbor } from '../api'
+import { api, fmt, type Neighbor } from '../api'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 // epochMs reads an API timestamp as epoch milliseconds, null when it
@@ -108,7 +108,7 @@ function NeighborRow({ n }: { n: Neighbor }) {
       <td className="px-3 py-1.5 truncate text-faint">{n.remote_capabilities || '—'}</td>
       <td className="px-3 py-1.5 truncate text-faint">{n.remote_management_addr || '—'}</td>
       <td className="px-3 py-1.5 text-faint" title={n.first_seen}>
-        {n.last_seen.slice(11, 19)}Z
+        {fmt.clock(n.last_seen)}
       </td>
     </tr>
   )

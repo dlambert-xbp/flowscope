@@ -889,15 +889,15 @@ function FeatureHeader({
           </span>
         )}
         <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
-          last seen {d && !discovered ? fmt.time(d.last_seen).slice(11, 19) + 'Z' : '—'}
+          last seen {d && !discovered ? fmt.clock(d.last_seen) : '—'}
         </span>
         <WalkNowButton exporter={exporter} />
         <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
-          first seen {d && !discovered ? fmt.time(d.first_seen).slice(11, 19) + 'Z' : '—'}
+          first seen {d && !discovered ? fmt.clock(d.first_seen) : '—'}
         </span>
         {i && (
           <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
-            snmp {fmt.time(i.polled_at).slice(11, 19)}Z
+            snmp {fmt.clock(i.polled_at)}
           </span>
         )}
         {/* Keyed by exporter so a refusal shown for one device does not
@@ -1275,7 +1275,7 @@ function BGPPeersTable({ peers }: { peers: BGPPeerRow[] }) {
             </td>
             <td className="py-1.5 pr-3 text-dim">{p.peer_description || '—'}</td>
             <td className="py-1.5 pr-3 text-faint">
-              {isEpoch(p.last_change_at) ? '—' : new Date(p.last_change_at).toLocaleString()}
+              {isEpoch(p.last_change_at) ? '—' : fmt.time(p.last_change_at)}
             </td>
           </tr>
         ))}
@@ -1372,7 +1372,7 @@ function InventoryPanel({ exporter }: { exporter: string }) {
     { k: 'uptime', v: formatUptime(i.sys_uptime_ms) },
     { k: 'location', v: i.sys_location || '—' },
     { k: 'contact', v: i.sys_contact || '—' },
-    { k: 'last poll', v: fmt.time(i.polled_at).slice(11, 19) + 'Z', mono: true },
+    { k: 'last poll', v: fmt.clock(i.polled_at), mono: true },
     { k: 'poll status', v: i.poll_status, mono: true },
   ]
   return (
@@ -2111,7 +2111,7 @@ function InterfacesTab({
                     <td className="r n">{fmt.bps(i.out_bps_latest)}</td>
                     <td className="r n text-accent">{fmt.bps(i.in_bps_peak)}</td>
                     <td className="r n text-ok">{fmt.bps(i.out_bps_peak)}</td>
-                    <td className="r n text-faint">{fmt.time(i.last_seen).slice(11, 19)}</td>
+                    <td className="r n text-faint">{fmt.clock(i.last_seen)}</td>
                     <td className="r">
                       <div className="inline-flex items-center gap-3">
                         {investigate && (

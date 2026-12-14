@@ -1,3 +1,4 @@
+import { clock, displayTimeZone } from '../lib/time'
 import { useEffect, useRef, type ReactNode } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
@@ -228,6 +229,8 @@ function buildOpts({
       points: { size: 6 },
     },
     legend: { show: false },
+    // Axis labels in the display zone, not the browser's.
+    tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), displayTimeZone()),
     scales: {
       x: { time: true },
       y: {
@@ -287,7 +290,7 @@ function buildOpts({
     series: [
       {
         value: (_u, v) =>
-          v == null ? '—' : new Date(v * 1000).toLocaleTimeString(),
+          v == null ? '—' : clock(v * 1000),
       },
       ...series.map<uPlot.Series>((s) => ({
         label: s.label,

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useEffect, useState } from 'react'
-import { api, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
+import { api, fmt, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
@@ -223,10 +223,10 @@ function TokenRow({ t }: { t: APIToken }) {
         </td>
         <td className="px-3 py-1.5 text-[12px] font-mono text-faint">fls_{t.prefix}</td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {t.created_at?.slice(0, 19).replace('T', ' ')} {t.created_by ? `· ${t.created_by}` : ''}
+          {fmt.time(t.created_at)} {t.created_by ? `· ${t.created_by}` : ''}
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {usedAt ? usedAt.slice(0, 19).replace('T', ' ') : 'never'}
+          {usedAt ? fmt.time(usedAt) : 'never'}
         </td>
         <td className="px-3 py-1.5">
           {revoked ? <Tag tone="crit">revoked</Tag> : <Tag tone="ok">active</Tag>}

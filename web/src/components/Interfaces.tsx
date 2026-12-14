@@ -104,7 +104,7 @@ export function Interfaces({
                     <td className="r n">{fmt.bps(r.out_bps_latest)}</td>
                     <td className="r n text-accent">{fmt.bps(r.in_bps_peak)}</td>
                     <td className="r n text-ok">{fmt.bps(r.out_bps_peak)}</td>
-                    <td className="r n text-faint">{fmt.time(r.last_seen).slice(11, 19)}</td>
+                    <td className="r n text-faint">{fmt.clock(r.last_seen)}</td>
                     <td className="r">
                       <button
                         className={`text-[11px] font-mono ${isActive ? 'text-text' : 'text-accent hover:underline'}`}

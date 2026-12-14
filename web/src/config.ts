@@ -3,19 +3,16 @@
 // import order doesn't matter.
 //
 // Operator-set localStorage / URL values still win over these defaults
-// — the config seeds first-time visitors and provides a tenant-wide
-// brand name. See web/src/theme.tsx and web/src/timeRange.ts for
+// — the config seeds first-time visitors. See web/src/theme.tsx and web/src/timeRange.ts for
 // consumers.
 
 export type EffectiveConfig = {
-  display_name: string
   default_theme: 'light' | 'dark' | 'system'
   default_time_range: string
   timezone: string
 }
 
 const DEFAULTS: EffectiveConfig = {
-  display_name: 'FlowScope',
   default_theme: 'system',
   default_time_range: '5m',
   timezone: 'UTC',

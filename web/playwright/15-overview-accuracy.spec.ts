@@ -99,6 +99,12 @@ async function stubJSON(page: Page, pathname: string, json: () => unknown) {
 }
 
 test('overview shows device state, retention, unresolved alerts and gaps as they are', async ({ page }) => {
+  // Times are asserted in UTC whatever zone the install is set to.
+  await stubJSON(page, '/api/config/effective', () => ({
+    default_theme: 'system',
+    default_time_range: '5m',
+    timezone: 'UTC',
+  }))
   test.setTimeout(90_000)
   const errors = recordConsoleErrors(page)
 
@@ -178,7 +184,7 @@ test('overview shows device state, retention, unresolved alerts and gaps as they
   await expect(retentionTile).toContainText('about 7.7d')
   await expect(retentionTile).toContainText('TTL 7d')
   await expect(page.getByTestId('overview-storage-history')).toContainText('about 7.7d of 7d TTL')
-  await expect(page.getByTestId('overview-storage-oldest')).toContainText('about 2026-12-06')
+  await expect(page.getByTestId('overview-storage-oldest')).toContainText('about 2026-12-06 00:00:00 UTC')
 
   // 4. Acknowledged alerts are unresolved: counted, listed and marked,
   // with the rows the list leaves out counted too.

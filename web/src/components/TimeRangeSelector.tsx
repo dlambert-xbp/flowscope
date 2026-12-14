@@ -1,3 +1,4 @@
+import { fromInputValue, toInputValue, zoneLabel } from '../lib/time'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import {
   PRESETS,
@@ -110,14 +111,15 @@ const AbsolutePopover = ({
 }) => {
   const now = new Date()
   const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000)
-  const [fromStr, setFromStr] = useState(toLocal(initial?.from ?? oneHourAgo))
-  const [toStr, setToStr] = useState(toLocal(initial?.to ?? now))
+  const [fromStr, setFromStr] = useState(toInputValue(initial?.from ?? oneHourAgo))
+  const [toStr, setToStr] = useState(toInputValue(initial?.to ?? now))
   const [err, setErr] = useState<string | null>(null)
 
   const apply = () => {
-    const from = new Date(fromStr)
-    const to = new Date(toStr)
-    if (isNaN(from.getTime()) || isNaN(to.getTime())) {
+    // The inputs hold wall time in the display zone.
+    const from = fromInputValue(fromStr)
+    const to = fromInputValue(toStr)
+    if (!from || !to) {
       setErr('invalid timestamp')
       return
     }
@@ -139,7 +141,7 @@ const AbsolutePopover = ({
       className="absolute top-full right-0 mt-1 z-50 bg-surface border border-line shadow-lg p-3 min-w-[280px]"
     >
       <div className="text-[10px] uppercase tracking-[0.1em] text-faint font-semibold mb-2">
-        absolute range · local
+        absolute range · {zoneLabel()}
       </div>
       <Field label="from" value={fromStr} onChange={setFromStr} />
       <Field label="to" value={toStr} onChange={setToStr} />
@@ -187,11 +189,4 @@ function Field({
   )
 }
 
-// toLocal formats a Date for an HTML datetime-local input.
-function toLocal(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return (
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-  )
-}
+

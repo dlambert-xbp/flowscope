@@ -84,6 +84,9 @@ notice immediately if broken:
     clear" needs none, alert age is since the first open, the loss
     header names exporters with sequence gaps, and ingest drops are the
     change between polls.
+17. Timezone setting (config stubbed): the top strip clock is shown in
+    the zone from Settings > General, and a zone the browser does not
+    know falls back to UTC without breaking the page.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

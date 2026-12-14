@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useState } from 'react'
-import { api, type ExporterAllowlistEntry } from '../../../api'
+import { api, fmt, type ExporterAllowlistEntry } from '../../../api'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
@@ -150,7 +150,7 @@ function Row({ e, onEdit }: { e: ExporterAllowlistEntry; onEdit: () => void }) {
           {e.notes || '—'}
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {e.updated_at ? e.updated_at.slice(0, 19).replace('T', ' ') : '—'}
+          {fmt.time(e.updated_at)}
           {e.updated_by ? ` · ${e.updated_by}` : ''}
         </td>
         <td className="px-3 py-1.5">
