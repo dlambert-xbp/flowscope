@@ -2,7 +2,7 @@ import { dateTime } from './lib/time'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt } from './api'
-import { getConfig } from './config'
+import { EFFECTIVE_CONFIG_KEY, getConfig, hydrateConfig } from './config'
 import {
   Overview,
   TONE_TEXT,
@@ -341,10 +341,23 @@ function Strip() {
         ? 'paused'
         : 'live'
   // Persistent marker while the api serves requests unauthenticated
-  // (open mode, no credential configured). Read once: the config is
-  // hydrated before React mounts, so it changes only on a page load.
-  const cfg = getConfig()
-  const authOpen = cfg.auth_mode === 'open' && cfg.auth_open
+  // (open mode, no credential configured). The gate flips on the very
+  // next request after the first API token is minted, and back when
+  // the last one is revoked or expires, so the value hydrated before
+  // React mounted is only the starting point: Settings → Auth & tokens
+  // invalidates this query on every mint / revoke, and the interval
+  // catches changes made elsewhere (another tab, an expiry). A failed
+  // re-read keeps the last known value.
+  const authCfg = useQuery({
+    queryKey: EFFECTIVE_CONFIG_KEY,
+    queryFn: async () => {
+      await hydrateConfig()
+      return getConfig()
+    },
+    initialData: getConfig,
+    refetchInterval: 60_000,
+  })
+  const authOpen = authCfg.data.auth_mode === 'open' && authCfg.data.auth_open
   const statusDot =
     status === 'error'
       ? 'bg-crit'

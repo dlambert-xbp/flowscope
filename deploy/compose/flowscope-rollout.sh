@@ -47,6 +47,17 @@
 # the new schema until it is replaced (migration 000029 does this to
 # snmp).
 #
+# deploy changes images only; it never updates the compose file on the
+# host. If a release needs a new compose setting, edit the host's
+# compose file BEFORE deploying the image. One such release: the api
+# now defaults to FLOWSCOPE_AUTH_MODE=required and exits at startup
+# when no credential source exists (no FLOWSCOPE_AUTH_TOKEN_REF, no
+# FLOWSCOPE_SESSION_KEY_REF, no active API token). A host that runs
+# without any of those must first give the api service either a
+# credential or FLOWSCOPE_AUTH_MODE: "open" (as the repo's
+# docker-compose.yml does); otherwise the api rollout fails and is
+# reverted to the previous image.
+#
 # Tests (stub docker, no daemon needed): bash flowscope-rollout_test.sh
 set -euo pipefail
 

@@ -154,6 +154,11 @@ api:
     #              exists: no shared token (tokenRef below), no OIDC
     #              session key (FLOWSCOPE_SESSION_KEY_REF) and no active
     #              API token in ClickHouse.
+    #              API tokens alone are not a durable source: once the
+    #              last one is revoked or expires, the next pod restart
+    #              fails this check and the api does not start. Set
+    #              tokenRef (or a session key) so a restart never
+    #              depends on them.
     #   open     — requests are served WITHOUT authentication while no
     #              credential is configured. Not for production.
     mode: required

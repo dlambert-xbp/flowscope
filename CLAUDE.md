@@ -71,7 +71,7 @@ go test -race ./...                         # Unit tests with race detector (req
 go test -race -tags=integration ./...       # Integration tests (start ClickHouse in Docker via testcontainers)
 golangci-lint run                           # Lint
 go run ./cmd/ingest                         # Run ingest locally
-go run ./cmd/api                            # Run api locally
+FLOWSCOPE_AUTH_MODE=open go run ./cmd/api   # Run api locally (default mode "required" exits with no credential source)
 
 # Frontend
 cd web && npm install

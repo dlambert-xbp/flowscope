@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useEffect, useState } from 'react'
 import { api, fmt, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
+import { EFFECTIVE_CONFIG_KEY } from '../../../config'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
@@ -208,7 +209,12 @@ function TokenRow({ t }: { t: APIToken }) {
   const confirm = useAppConfirm()
   const revoke = useMutation({
     mutationFn: () => api.revokeToken(t.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['api-tokens'] }),
+    onSuccess: () => {
+      // Revoking the last token re-opens an open-mode api: have the
+      // strip re-read its "API open" marker.
+      qc.invalidateQueries({ queryKey: EFFECTIVE_CONFIG_KEY })
+      return qc.invalidateQueries({ queryKey: ['api-tokens'] })
+    },
   })
   const revoked = isRevoked(t)
   const usedAt = lastUsedAt(t)
@@ -274,6 +280,9 @@ function CreateForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
       // The list doesn't poll; refetch so the new token shows up
       // without a page reload.
       qc.invalidateQueries({ queryKey: ['api-tokens'] })
+      // The first token closes an open-mode api: have the strip
+      // re-read its "API open" marker.
+      qc.invalidateQueries({ queryKey: EFFECTIVE_CONFIG_KEY })
       onCreated(t as APIToken)
     },
     onError: (e: Error) => setError(errorText(e, 'admin')),
