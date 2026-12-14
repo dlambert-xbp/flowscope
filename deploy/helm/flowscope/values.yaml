@@ -94,13 +94,49 @@ init:
       memory: 128Mi
 
 api:
+  # Used only when autoscaling.enabled is false; otherwise the HPA
+  # owns the replica count.
   replicaCount: 2
   image:
     repository: flowscope-api
     tag: ""
   service:
     type: ClusterIP
+    # Also serves Prometheus /metrics, so api has no separate metrics
+    # Service. The web pods proxy to this Service by name and port.
     port: 8080
+  # CPU-based HorizontalPodAutoscaler. api is the only service that
+  # gets one: alert is a leader-elected singleton, snmp must stay at
+  # one replica, and resizing ingest moves exporters between replicas.
+  # Needs metrics-server; without it the HPA only holds minReplicas.
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  # PodDisruptionBudget: at most this many api pods down at once during
+  # voluntary disruptions (node drains, cluster upgrades).
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+  # Shared API token (X-Auth-Token). Never put the token here: name a
+  # K8s Secret that holds it and the chart wires it into
+  # FLOWSCOPE_AUTH_TOKEN. Empty secretName = not wired. Create it with:
+  #   kubectl create secret generic flowscope-auth \
+  #     --from-literal=token="$(openssl rand -hex 32)"
+  authToken:
+    secretName: ""
+    secretKey: "token"
+  # OIDC session-cookie signing key (FLOWSCOPE_SESSION_KEY_REF). Leave
+  # both empty to keep OIDC sign-in off. Two ways to supply it:
+  #   kv:  ref: "kv:https://my-vault.vault.azure.net/secrets/flowscope-session"
+  #        (needs secrets.backend=kv for the Workload Identity wiring)
+  #   env: ref: "env:FLOWSCOPE_SESSION_KEY" plus secretName / secretKey
+  #        of a K8s Secret the chart exposes as FLOWSCOPE_SESSION_KEY
+  sessionKey:
+    ref: ""
+    secretName: ""
+    secretKey: "session"
   resources:
     requests:
       cpu: 200m
@@ -124,6 +160,11 @@ ingest:
     # Restrict which networks may send flows, e.g. ["10.0.0.0/8"].
     # Empty = no restriction at the LB (rely on NSG / allowlist).
     loadBalancerSourceRanges: []
+    # None | ClientIP. ClientIP asks kube-proxy to keep each exporter
+    # address on one ingest pod rather than relying on the lifetime of
+    # a UDP connection-tracking entry (see the Service template for why
+    # that matters to NetFlow v9 / IPFIX templates).
+    sessionAffinity: None
     netflowPort: 2055
     sflowPort: 6343
     # IPFIX on its standard port. The netflow port accepts IPFIX too.
@@ -135,6 +176,12 @@ ingest:
     limits:
       cpu: 2000m
       memory: 1Gi
+  # PodDisruptionBudget: at most this many ingest pods down at once
+  # during voluntary disruptions. Exporters on a drained pod move to
+  # another replica and lose their template state until they resend it.
+  pdb:
+    enabled: true
+    maxUnavailable: 1
   # Listener addresses are derived from service.*Port in the template.
   env: {}
 
@@ -169,3 +216,48 @@ alert:
   leaderLease:
     ttlSeconds: 30
     renewIntervalSeconds: 10
+
+# snmp walks devices (inventory, interfaces, BGP, LLDP) on a schedule.
+# Keep replicaCount at 1: the scheduler dedupes in-flight walks and
+# tracks walk times in process memory and holds no leader lease, so a
+# second replica would walk every device a second time. Raise
+# FLOWSCOPE_SNMP_WORKERS to walk more devices in parallel.
+snmp:
+  replicaCount: 1
+  image:
+    repository: flowscope-snmp
+    tag: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Device credentials belong in Settings -> SNMP credentials, sealed
+  # with the master key from the secrets: block above. The legacy
+  # cluster-wide FLOWSCOPE_SNMP_COMMUNITY fallback is left unset here.
+  env:
+    FLOWSCOPE_SNMP_INTERVAL: "15m"
+    FLOWSCOPE_SNMP_WORKERS: "8"
+    FLOWSCOPE_METRICS_ADDR: ":9102"
+
+# web serves the React SPA from nginx and proxies /api, /auth, /healthz
+# and /metrics to the api Service. The chart mounts its own nginx site
+# config (templates/web-configmap.yaml) over the one in the image,
+# which is written for Docker Compose.
+web:
+  replicaCount: 2
+  image:
+    repository: flowscope-web
+    tag: ""
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi

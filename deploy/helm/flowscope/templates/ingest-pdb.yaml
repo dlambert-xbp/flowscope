@@ -1,0 +1,15 @@
+{{- if .Values.ingest.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "flowscope.fullname" . }}-ingest
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  maxUnavailable: {{ .Values.ingest.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "flowscope.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ingest
+{{- end }}

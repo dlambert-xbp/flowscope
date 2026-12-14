@@ -24,19 +24,15 @@ Last updated: 2026-05-15.
        needs Workload Identity wiring and a values.yaml story. Until
        this lands, prod has no way to consume the SNMP master without
        baking it into a K8s Secret by hand.
-3. [ ] **Helm chart shipping gaps.** `deploy/helm/flowscope/templates/`
-       has Deployments for `alert/api/ingest` + the `init` Job, but:
-   - **No `snmp-deployment.yaml`.** `cmd/snmp` exists (BGP, LLDP,
-     scheduler, per-device alerting) and would be silently absent
-     from any k8s install today.
-   - **No `Service` manifests.** Nothing inside the cluster can reach
-     api/ingest/alert by DNS, and ingest UDP needs `type=LoadBalancer`
-     to receive flows from exporters.
-   - **No HPA / PDB.** CLAUDE.md's working-agreement requires both
-     where applicable.
-
-   `helm lint` passes only because the chart never claims these. Until
-   they exist, "deploy via Helm" is a misleading bullet on the README.
+3. [ ] **Prove the Helm chart on a cluster.** `deploy/helm/flowscope`
+       now has templates for every service (Deployments, Services,
+       PDBs for api/ingest, an HPA for api) and renders in CI, but the
+       completed chart has not been smoke-tested. Remaining:
+   - Run the kind smoke test in `deploy/helm/flowscope/README.md` and
+     fix what it finds; then repeat on AKS with a real load balancer.
+   - Check that an exporter stays on one ingest replica behind the
+     UDP load balancer (template cache is per replica).
+   - The `web` image is not built in CI, so there is nothing to pull.
 
 ## P1 — high value, concrete scope
 

@@ -72,7 +72,22 @@ spec:
   # NetFlow / sFlow / IPFIX listeners are UDP and benefit from the 5-
   # tuple-hashed external load balancer described in CLAUDE.md so
   # template state stays colocated with data records.
+  #
+  # What this Service does and does not guarantee: the NetFlow v9 /
+  # IPFIX template cache is per ingest replica, so an exporter has to
+  # keep landing on the same pod. The cloud load balancer hashes each
+  # exporter's packets to a node, and kube-proxy then pins them to one
+  # local pod for as long as its UDP connection-tracking entry lives.
+  # Nothing here pins an exporter permanently: after an idle gap, a pod
+  # restart, a node change or a change in replica count it can land on
+  # another replica, whose data records are dropped and counted as
+  # template misses until the exporter next resends its templates.
+  # ingest.service.sessionAffinity=ClientIP asks kube-proxy to pin by
+  # exporter address instead.
   type: {{ .Values.ingest.service.type }}
+  {{- if eq (.Values.ingest.service.sessionAffinity | default "None") "ClientIP" }}
+  sessionAffinity: ClientIP
+  {{- end }}
   {{- if or (eq .Values.ingest.service.type "LoadBalancer") (eq .Values.ingest.service.type "NodePort") }}
   # Local preserves the exporter's source IP. The default (Cluster)
   # SNATs UDP to a node IP, so every router would appear as a node and

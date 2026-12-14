@@ -16,7 +16,7 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](web/package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](web/package.json)
 [![ClickHouse](https://img.shields.io/badge/ClickHouse-24.10-FFCC01?logo=clickhouse&logoColor=black)](docker-compose.yml)
-[![Helm chart](https://img.shields.io/badge/Helm%20chart-0.1.0%20(incomplete)-0F1689?logo=helm&logoColor=white)](deploy/helm/flowscope)
+[![Helm chart](https://img.shields.io/badge/Helm%20chart-0.1.0%20(untested)-0F1689?logo=helm&logoColor=white)](deploy/helm/flowscope)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#project-status)
 [![License](https://img.shields.io/badge/license-not%20yet%20chosen-lightgrey)](https://github.com/dlambert-xbp/flowscope/issues/77)
 [![Open issues](https://img.shields.io/github/issues/dlambert-xbp/flowscope)](https://github.com/dlambert-xbp/flowscope/issues)
@@ -28,7 +28,7 @@
 FlowScope collects **NetFlow v5/v9, IPFIX and sFlow v5** from your switches and routers, adds **on-demand SNMP v2c/v3** inventory, BGP, LLDP and resource data, stores everything in **ClickHouse**, evaluates **alert rules** with webhook notifications, and presents it in a **React dashboard**. It runs entirely inside your own environment: no SaaS callbacks and no telemetry sent back to a vendor.
 
 > [!NOTE]
-> FlowScope is **pre-release software** under active development. It runs end-to-end on Docker Compose and on a single-VM appliance. The Kubernetes (Helm) path is not complete yet. See [Project status](#project-status).
+> FlowScope is **pre-release software** under active development. It runs end-to-end on Docker Compose and on a single-VM appliance. The Kubernetes (Helm) chart covers every service but has not been proven on a cluster yet. See [Project status](#project-status).
 
 ## Table of contents
 
@@ -359,7 +359,7 @@ Workflows run on every pull request and on pushes to `main`.
 | [`ci-web`](.github/workflows/ci-web.yml) | `npm ci`, `npm run typecheck` and `npm run lint` (both `tsc --noEmit`), `npm test` (Vitest unit tests), production build |
 | [`ci-e2e-playwright`](.github/workflows/ci-e2e-playwright.yml) | Brings up the compose stack and runs the Playwright smoke suite ([`web/playwright/`](web/playwright)) |
 | [`ci-container`](.github/workflows/ci-container.yml) | Builds the service and web images; on `main` / `v*` tags pushes them to GHCR and signs them with cosign |
-| [`ci-helm`](.github/workflows/ci-helm.yml) | `helm lint` and `helm template` (runs only when the chart changes) |
+| [`ci-helm`](.github/workflows/ci-helm.yml) | `helm lint` and `helm template` with default and non-default values (runs only when the chart changes) |
 
 ## Deployment
 
@@ -368,7 +368,7 @@ Workflows run on every pull request and on pushes to `main`.
 | Docker Compose (dev / single host) | ✅ Supported | [`docker-compose.yml`](docker-compose.yml) |
 | Single-VM appliance with rolling updates | ✅ Supported | [`deploy/compose/flowscope-rollout.sh`](deploy/compose/flowscope-rollout.sh) |
 | ClickHouse data tier on an Azure VM | ✅ Supported | [`deploy/infra/`](deploy/infra) (Bicep + cloud-init), see [BUILD.md](BUILD.md#level-3--self-hosted-clickhouse-vm-on-azure) |
-| Kubernetes (AKS) via Helm | 🚧 Incomplete | [`deploy/helm/flowscope/`](deploy/helm/flowscope): no `snmp` or `web` Deployment and no Services yet ([#79](https://github.com/dlambert-xbp/flowscope/issues/79)) |
+| Kubernetes (AKS) via Helm | 🚧 Untested | [`deploy/helm/flowscope/`](deploy/helm/flowscope): templates for every service, rendered in CI; the completed chart has not been smoke-tested on a cluster yet; see the [chart README](deploy/helm/flowscope/README.md) ([#79](https://github.com/dlambert-xbp/flowscope/issues/79)) |
 
 ## Project status
 
@@ -380,7 +380,7 @@ Workflows run on every pull request and on pushes to `main`.
 |---|---|
 | [#77](https://github.com/dlambert-xbp/flowscope/issues/77) | Choose and add a license |
 | [#78](https://github.com/dlambert-xbp/flowscope/issues/78) | Fail-closed API auth; resolve the auth token through `internal/secrets` |
-| [#79](https://github.com/dlambert-xbp/flowscope/issues/79) | Complete the Helm chart |
+| [#79](https://github.com/dlambert-xbp/flowscope/issues/79) | Prove the Helm chart on a cluster (kind / AKS smoke test) |
 | [#80](https://github.com/dlambert-xbp/flowscope/issues/80) | OpenAPI spec, generated TypeScript client and contract test |
 | [#82](https://github.com/dlambert-xbp/flowscope/issues/82) | Build and sign the `web` image in CI |
 | [#83](https://github.com/dlambert-xbp/flowscope/issues/83) | Bring CLAUDE.md, BUILD.md and TASKS.md up to date |

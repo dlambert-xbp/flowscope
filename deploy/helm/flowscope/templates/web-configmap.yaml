@@ -1,0 +1,39 @@
+# nginx site config for the web pods, mounted over the one baked into
+# the image (web/nginx.conf). The baked-in file is written for Docker
+# Compose: it resolves the api through Docker's embedded DNS at
+# 127.0.0.11, which does not exist in a pod, and proxies to the Compose
+# host name `api`. Keep the locations below in step with web/nginx.conf.
+#
+# The api host is written straight into proxy_pass, so nginx resolves it
+# once at start-up through the pod's /etc/resolv.conf. That is safe
+# here because a Service's cluster IP stays the same while api pods come
+# and go. If the api Service itself is deleted and recreated, restart
+# the web Deployment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "flowscope.fullname" . }}-web
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+data:
+  default.conf: |
+    server {
+        listen 80;
+        server_name _;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        # SPA: all unmatched routes return index.html so client-side
+        # routing works on hard refresh.
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+
+        # Same-origin proxy to the api Service. No path after the port,
+        # so the client's URI and query string pass through unchanged.
+        location /api/     { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+        location /auth/    { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+        location /healthz  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+        location /metrics  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+    }
