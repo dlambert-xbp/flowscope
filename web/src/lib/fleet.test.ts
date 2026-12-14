@@ -5,6 +5,7 @@ import {
   FLEET_CSV_COLUMNS,
   attentionOrder,
   buildFleetRows,
+  countFleetRefinements,
   csvText,
   filterFleet,
   filterUnlisted,
@@ -227,6 +228,32 @@ describe('filterFleet', () => {
   it('applies every filter at once', () => {
     expect(filterFleet(rows, view({ alerting: true, state: 'down', q: 'edge' }))).toEqual([])
     expect(addresses(filterFleet(rows, view({ alerting: true, state: 'down', q: 'core' })))).toEqual(['192.0.2.2'])
+  })
+})
+
+describe('countFleetRefinements', () => {
+  it('counts the devices each refinement matches on its own', () => {
+    // edge and core have an unresolved alert; edge alone has sequence
+    // gaps; core is down as well. bare is none of these.
+    expect(countFleetRefinements(rows)).toEqual({ alerting: 2, loss: 1, attention: 2 })
+    expect(countFleetRefinements(rows).alerting).toBe(filterFleet(rows, view({ alerting: true })).length)
+    expect(countFleetRefinements(rows).loss).toBe(filterFleet(rows, view({ loss: true })).length)
+    expect(countFleetRefinements(rows).attention).toBe(filterFleet(rows, view({ attention: true })).length)
+  })
+
+  it('is zero for no devices', () => {
+    expect(countFleetRefinements([])).toEqual({ alerting: 0, loss: 0, attention: 0 })
+  })
+
+  it('does not count from figures that were not loaded', () => {
+    const unloaded = buildFleetRows({ devices, nowMs: NOW, health: undefined, alerts: undefined, pinned: false })
+    expect(countFleetRefinements(unloaded)).toEqual({ alerting: null, loss: null, attention: null })
+    // Loss loaded, alerts not: the loss count stands; the attention
+    // count would miss the alerting devices, so it is not given.
+    const noAlerts = buildFleetRows({ devices, nowMs: NOW, health, alerts: undefined, pinned: false })
+    expect(countFleetRefinements(noAlerts)).toEqual({ alerting: null, loss: 1, attention: null })
+    const noLoss = buildFleetRows({ devices, nowMs: NOW, health: undefined, alerts, pinned: false })
+    expect(countFleetRefinements(noLoss)).toEqual({ alerting: 2, loss: null, attention: null })
   })
 })
 
