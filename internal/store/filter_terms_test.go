@@ -104,9 +104,9 @@ func TestFilterTerms_InvalidAddressNamesTheKey(t *testing.T) {
 	}
 }
 
-// buildWhere is the time-range predicate followed by the unqualified
-// filter terms, args in the same order: what it produced before the
-// terms were split out.
+// buildWhere is the time-range predicate, the unqualified filter terms
+// with args in the same order, and last the term that leaves out
+// hidden senders, which binds no args.
 func TestBuildWhere_TimeRangeThenUnqualifiedTerms(t *testing.T) {
 	from := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 	tr := AbsoluteRange(from, from.Add(time.Hour))
@@ -116,7 +116,8 @@ func TestBuildWhere_TimeRangeThenUnqualifiedTerms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := pred + " AND exporter = ? AND dst_port = ? AND proto = ?"; where != want {
+	notHidden := " AND exporter NOT IN (" + SQLHiddenExporters + ")"
+	if want := pred + " AND exporter = ? AND dst_port = ? AND proto = ?" + notHidden; where != want {
 		t.Errorf("where = %q\n want %q", where, want)
 	}
 	wantArgs := append(append([]any{}, predArgs...), ip16("192.0.2.10"), uint16(443), uint8(6))
@@ -128,8 +129,8 @@ func TestBuildWhere_TimeRangeThenUnqualifiedTerms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if where != pred || !reflect.DeepEqual(args, append([]any{}, predArgs...)) {
-		t.Errorf("empty filter: where = %q, args = %#v; want the time range alone", where, args)
+	if where != pred+notHidden || !reflect.DeepEqual(args, append([]any{}, predArgs...)) {
+		t.Errorf("empty filter: where = %q, args = %#v; want the time range and the hidden-senders term", where, args)
 	}
 
 	if _, _, err := buildWhere(tr, FlowFilter{SrcAddr: "nope"}); err == nil ||
@@ -160,5 +161,83 @@ func TestFilterTerms_ProtoOutOfRangeIsIgnored(t *testing.T) {
 	}
 	if want := []any{uint8(255)}; !reflect.DeepEqual(args, want) {
 		t.Errorf("proto 255: args = %#v, want %#v", args, want)
+	}
+}
+
+// buildWhereQualified prefixes the time column, every filter column and
+// the hidden-senders term with the flows alias: a query that joins
+// flows to inventory, which has an exporter column too, needs all
+// three to name the flows side.
+func TestBuildWhereQualified_QualifiesEveryColumn(t *testing.T) {
+	notHidden := " AND f.exporter NOT IN (" + SQLHiddenExporters + ")"
+	for _, tr := range []TimeRange{
+		TrailingWindow(10 * time.Minute),
+		AbsoluteRange(time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 4, 0, 0, 0, time.UTC)),
+	} {
+		pred, predArgs := tr.Predicate("f.observed")
+		where, args, err := buildWhereQualified("f.", tr, FlowFilter{Exporter: "192.0.2.10", SrcAS: 64500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := pred + " AND f.exporter = ? AND f.src_as = ?" + notHidden; where != want {
+			t.Errorf("where = %q\n want %q", where, want)
+		}
+		wantArgs := append(append([]any{}, predArgs...), ip16("192.0.2.10"), uint32(64500))
+		if !reflect.DeepEqual(args, wantArgs) {
+			t.Errorf("args = %#v\n want %#v", args, wantArgs)
+		}
+	}
+}
+
+// The hidden-senders term is one uncorrelated NOT IN over the single
+// definition of "hidden", it appears exactly once per WHERE clause, and
+// it brings no placeholders: the bound args line up with the "?" marks
+// of the time range and the filter alone.
+func TestBuildWhere_HiddenTermOnceAndUnbound(t *testing.T) {
+	if strings.Contains(SQLHiddenExporters, "?") {
+		t.Fatal("SQLHiddenExporters contains a placeholder: every query embedding it would misalign its args")
+	}
+	for _, qualifier := range []string{"", "f."} {
+		term := sqlNotHidden(qualifier)
+		if want := qualifier + "exporter NOT IN (" + SQLHiddenExporters + ")"; term != want {
+			t.Errorf("sqlNotHidden(%q) = %q\n want %q", qualifier, term, want)
+		}
+		for _, f := range []FlowFilter{
+			{},
+			{Exporter: "192.0.2.10"},
+			{Exporter: "192.0.2.10", SrcAddr: "198.51.100.7", DstAddr: "198.51.100.8", SrcPort: 1, DstPort: 2,
+				Proto: 6, InputIfIndex: 3, OutputIfIndex: 4, SrcAS: 64500, DstAS: 64501},
+		} {
+			where, args, err := buildWhereQualified(qualifier, TrailingWindow(time.Minute), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(where, "NOT IN ("+SQLHiddenExporters+")"); n != 1 {
+				t.Errorf("qualifier %q, filter %+v: hidden-senders term appears %d times, want 1", qualifier, f, n)
+			}
+			if !strings.HasSuffix(where, " AND "+term) {
+				t.Errorf("qualifier %q, filter %+v: where does not end with the hidden-senders term: %q", qualifier, f, where)
+			}
+			if n := strings.Count(where, "?"); n != len(args) {
+				t.Errorf("qualifier %q, filter %+v: %d placeholders, %d args", qualifier, f, n, len(args))
+			}
+		}
+	}
+}
+
+// The subquery reads exporter_last_seen.last_seen, and ClickHouse
+// aliases are global within a SELECT: the flows-list SQL, which carries
+// the term next to a join and a list of output columns, must not alias
+// anything to a column the subquery reads.
+func TestFlowsListSQL_NoAliasShadowsHiddenSubquery(t *testing.T) {
+	where, _, err := buildWhereQualified("f.", TrailingWindow(time.Minute), FlowFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := strings.Replace(flowsListSQL(where, FlowsListSortObserved, FlowsListDirDesc), SQLHiddenExporters, "", 1)
+	for _, col := range []string{"last_seen", "forgotten_at", "updated_at", "decided_at", "decision", "decided_by", "source", "exporter", "value_json", "name"} {
+		if strings.Contains(q, " AS "+col+"\n") || strings.Contains(q, " AS "+col+",") || strings.Contains(q, " AS "+col+" ") {
+			t.Errorf("flows list SQL aliases a column as %q, which the hidden-exporters subquery reads", col)
+		}
 	}
 }

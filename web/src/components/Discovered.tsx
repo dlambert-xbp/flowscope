@@ -213,7 +213,7 @@ export function DiscoveredPanel() {
       <h2 className="text-[18px] font-semibold">Discovered</h2>
       <p className="text-[12.5px] text-dim mt-1 max-w-[80ch]" data-testid="discovered-mode" data-mode={mode}>
         {mode === 'approval'
-          ? 'New devices require approval: a sender that starts sending waits here until you add or ignore it. Its data is stored while it waits.'
+          ? 'New devices require approval: a sender that starts sending waits here until you add or ignore it. Its data is stored while it waits, and shows on Overview and Flows once you add it.'
           : 'New devices are added automatically, so nothing waits for approval. Ignored senders are listed here.'}{' '}
         <a href={SETTINGS_HREF} className="text-accent hover:underline" data-testid="discovered-settings-link">
           Settings → General → new devices
