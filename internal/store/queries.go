@@ -1132,8 +1132,32 @@ type FlowFilter struct {
 // the operator actually set.
 func buildWhere(tr TimeRange, f FlowFilter) (string, []any, error) {
 	pred, args := tr.Predicate("observed")
-	where := []string{pred}
+	terms, fargs, err := filterTerms("", f)
+	if err != nil {
+		return "", nil, err
+	}
+	where := append([]string{pred}, terms...)
+	return strings.Join(where, " AND "), append(args, fargs...), nil
+}
 
+// filterTerms returns one "column = ?" predicate per field set on f,
+// with the matching bound args in the same order, and no time-range
+// predicate. Each column is prefixed with qualifier (a table alias and
+// its dot, e.g. "f."; "" for a query that reads flows alone): a query
+// that joins flows to another table carrying the same column names
+// (inventory has exporter too) must pass one.
+//
+// An address that does not parse is an error naming the filter key, so
+// the handler can answer 400 rather than run a query that would fail.
+func filterTerms(qualifier string, f FlowFilter) ([]string, []any, error) {
+	var (
+		terms []string
+		args  []any
+	)
+	add := func(name string, arg any) {
+		terms = append(terms, qualifier+name+" = ?")
+		args = append(args, arg)
+	}
 	addAddr := func(name, raw string) error {
 		if raw == "" {
 			return nil
@@ -1142,48 +1166,40 @@ func buildWhere(tr TimeRange, f FlowFilter) (string, []any, error) {
 		if err != nil {
 			return fmt.Errorf("filter.%s: %w", name, err)
 		}
-		where = append(where, name+" = ?")
-		args = append(args, toIPv6(addr))
+		add(name, toIPv6(addr))
 		return nil
 	}
 	if err := addAddr("exporter", f.Exporter); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	if err := addAddr("src_addr", f.SrcAddr); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	if err := addAddr("dst_addr", f.DstAddr); err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	if f.SrcPort != 0 {
-		where = append(where, "src_port = ?")
-		args = append(args, f.SrcPort)
+		add("src_port", f.SrcPort)
 	}
 	if f.DstPort != 0 {
-		where = append(where, "dst_port = ?")
-		args = append(args, f.DstPort)
+		add("dst_port", f.DstPort)
 	}
 	if f.Proto != 0 {
-		where = append(where, "proto = ?")
-		args = append(args, uint8(f.Proto))
+		add("proto", uint8(f.Proto))
 	}
 	if f.InputIfIndex != 0 {
-		where = append(where, "input_ifindex = ?")
-		args = append(args, f.InputIfIndex)
+		add("input_ifindex", f.InputIfIndex)
 	}
 	if f.OutputIfIndex != 0 {
-		where = append(where, "output_ifindex = ?")
-		args = append(args, f.OutputIfIndex)
+		add("output_ifindex", f.OutputIfIndex)
 	}
 	if f.SrcAS != 0 {
-		where = append(where, "src_as = ?")
-		args = append(args, f.SrcAS)
+		add("src_as", f.SrcAS)
 	}
 	if f.DstAS != 0 {
-		where = append(where, "dst_as = ?")
-		args = append(args, f.DstAS)
+		add("dst_as", f.DstAS)
 	}
-	return strings.Join(where, " AND "), args, nil
+	return terms, args, nil
 }
 
 // TopTalker is a (src, dst) pair aggregated over a window. Returned by
@@ -1983,38 +1999,46 @@ ORDER BY ts ASC`
 	return out, rows.Err()
 }
 
-// QueryRecentFlows returns the most recent N rows from the flows table,
-// newest first. If exporter is non-empty, results are filtered to that
-// single exporter. Limit is clamped to [1, 1000].
+// RecentFlowsWindowSeconds is how far back QueryRecentFlows looks. The
+// API reports it as window_seconds so the UI can say what was searched.
+const RecentFlowsWindowSeconds = 600
+
+// QueryRecentFlows returns the most recent N rows from the flows table
+// that match filter, newest first. A zero FlowFilter matches every
+// flow. Limit is clamped to [1, 1000]. An address in filter that does
+// not parse is an error (see filterTerms).
 //
-// We anchor the query to a trailing recentFlowsWindow so the planner
-// can use the partition (PARTITION BY toYYYYMMDD(observed)) and the
-// primary-key prefix (toStartOfMinute(observed), …) to skip the rest
-// of the 7-day retention. Without this bound, ClickHouse scans every
-// partition just to find the top N by observed — which on a busy
+// We anchor the query to a trailing RecentFlowsWindowSeconds so the
+// planner can use the partition (PARTITION BY toYYYYMMDD(observed)) and
+// the primary-key prefix (toStartOfMinute(observed), …) to skip the
+// rest of the 7-day retention. Without this bound, ClickHouse scans
+// every partition just to find the top N by observed — which on a busy
 // collector (tens of millions of rows per day) is too slow to fit
 // under the front-door upstream timeout. A 10-minute window keeps the
 // live tail responsive while still giving plenty of headroom for
 // quiet periods.
-const recentFlowsWindow = "INTERVAL 10 MINUTE"
-
-func QueryRecentFlows(ctx context.Context, conn driver.Conn, limit int, exporter string) ([]RecentFlow, error) {
+//
+// The window applies whatever the filter, so a narrow filter can
+// return fewer than limit rows, or none, even though older matching
+// flows exist: the query never reaches past the window to fill the
+// page.
+func QueryRecentFlows(ctx context.Context, conn driver.Conn, limit int, filter FlowFilter) ([]RecentFlow, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	if limit > 1000 {
 		limit = 1000
 	}
-	args := []any{}
-	wherePred := " WHERE f.observed >= now() - " + recentFlowsWindow
-	if exporter != "" {
-		addr, err := netip.ParseAddr(exporter)
-		if err != nil {
-			return nil, fmt.Errorf("store: invalid exporter address: %w", err)
-		}
-		wherePred += " AND f.exporter = ?"
-		args = append(args, toIPv6(addr))
+	// The join brings in inv.exporter, so every filter column is
+	// qualified with the flows alias.
+	terms, args, err := filterTerms("f.", filter)
+	if err != nil {
+		return nil, fmt.Errorf("store: recent flows: %w", err)
 	}
+	where := append([]string{
+		fmt.Sprintf("f.observed >= now() - INTERVAL %d SECOND", RecentFlowsWindowSeconds),
+	}, terms...)
+	wherePred := " WHERE " + strings.Join(where, " AND ")
 	q := `
 WITH inv AS (` + sqlLatestInventory + `)
 SELECT

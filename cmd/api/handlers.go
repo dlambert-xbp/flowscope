@@ -321,30 +321,40 @@ func (h *handlers) flowsList(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// recentFlows returns the most recent flows, newest first.
+// recentFlows returns the most recent flows, newest first. Powers the
+// Flows tab's live tail.
 //
-//	GET /api/flows/recent?limit=100&exporter=10.2.0.11
+//	GET /api/flows/recent?limit=100
+//	     &exporter=...&src_addr=...&dst_addr=...&src_port=...&dst_port=...&proto=...
 //
-// Limit defaults to 100, max 1000. exporter is optional.
+// Limit defaults to 100, max 1000. The filter keys are those of
+// /api/top/* (parseFilter), and bad values are treated the same way: a
+// port, protocol, ifindex or AS number that does not parse is ignored;
+// an address that does not parse is a 400 naming the key.
+//
+// No time range is taken: the search is always the trailing
+// store.RecentFlowsWindowSeconds, reported as window_seconds. A narrow
+// filter can therefore return fewer than limit rows.
 func (h *handlers) recentFlows(w http.ResponseWriter, r *http.Request) {
 	limit := parseInt(r.URL.Query().Get("limit"), 100)
-	exporter := r.URL.Query().Get("exporter")
-	flows, err := store.QueryRecentFlows(r.Context(), h.conn, limit, exporter)
+	flows, err := store.QueryRecentFlows(r.Context(), h.conn, limit, parseFilter(r))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(flows),
-		"flows": flows,
+		"count":          len(flows),
+		"flows":          flows,
+		"window_seconds": store.RecentFlowsWindowSeconds,
 	})
 }
 
 // parseFilter pulls the supported filter query parameters off a
 // request and returns a store.FlowFilter. Unknown params are ignored;
 // invalid IPs and ports are also ignored (silently dropped) so a
-// half-typed URL doesn't break the dashboard. The store.buildWhere
-// helper validates IPs again at query time and reports parse errors.
+// half-typed URL doesn't break the dashboard. The store's
+// where-builders (buildWhere, filterTerms) validate IPs at query time
+// and report parse errors, which the handlers answer with a 400.
 func parseFilter(r *http.Request) store.FlowFilter {
 	q := r.URL.Query()
 	return store.FlowFilter{
