@@ -1,0 +1,5648 @@
+# FlowScope REST contract (OpenAPI 3.0.3).
+#
+# Hand-maintained. When you add, remove or change a route in cmd/api, change
+# this file in the same PR: TestOpenAPIContract (cmd/api) fails when the
+# routes the api registers and the operations listed here differ.
+# A generated TypeScript client is planned (issue #80); web/src/api.ts is
+# still hand-written.
+
+openapi: "3.0.3"
+info:
+  title: FlowScope API
+  version: "1.0.0"
+  description: |-
+    REST contract of the FlowScope api service (cmd/api).
+
+    Every route the api registers is listed here, and TestOpenAPIContract (cmd/api/openapi_contract_test.go) fails when a route and this file disagree. The static dashboard mounted at / is not part of the contract.
+
+    Authentication. The document-level security applies to every operation that does not override it with an empty list. Routes are public, or need read, write or admin scope (admin > write > read); the scope is in each operation's x-flowscope-scope. A gated route accepts, in this order: the flowscope_session cookie from an OIDC login, then an API token in the X-Auth-Token header, in Authorization: Bearer, or in the auth_token query parameter. When the api has no shared token (FLOWSCOPE_AUTH_TOKEN) and no active stored API token, a request without a valid session is let through every gated route with admin scope. The auth middleware answers 401 and 403 in plain text; handlers answer errors as JSON {"error": "..."}.
+
+    Schemas with an x-go-type are derived from that Go struct's json tags. A Go nil slice or map is encoded as JSON null, so an array or map property can be null where the handler does not initialise it. Integers marked int64 are unsigned 64-bit counters in Go and can exceed 2^53.
+servers:
+  - url: "/"
+    description: "Same origin as the web UI; the api listens on FLOWSCOPE_HTTP_ADDR (default :8080)."
+tags:
+  - name: health
+    description: "Liveness, metrics and operator health views."
+  - name: auth
+    description: OIDC login flow and session.
+  - name: flows
+    description: "Flow records, exports and flow-derived series."
+  - name: top
+    description: Top-N rankings over flows.
+  - name: devices
+    description: "Exporters, their SNMP inventory and neighbours."
+  - name: discovered
+    description: Senders awaiting approval or ignored.
+  - name: interfaces
+    description: Interface lists and counter-derived rates.
+  - name: topology
+    description: Neighbour graph.
+  - name: search
+    description: Header search.
+  - name: alerts
+    description: "Alerts, templates and rule instances."
+  - name: snmp
+    description: "SNMP credentials, profiles, discovery scans and walks."
+  - name: services
+    description: "Service-name lookup, library and custom services."
+  - name: settings
+    description: "Settings, tokens, audit, webhooks, OIDC."
+  - name: dns
+    description: Reverse DNS.
+security:
+  - authToken: []
+  - bearerToken: []
+  - authTokenQuery: []
+  - sessionCookie: []
+paths:
+  /api/alerts:
+    get:
+      operationId: listAlerts
+      tags: [alerts]
+      summary: "Current alerts, optionally in one state."
+      x-flowscope-scope: read
+      parameters:
+        - name: state
+          in: query
+          description: "open, acknowledged, or closed (in the last 24 hours). Omitted or anything else: open and acknowledged together."
+          schema:
+            type: string
+            enum: [open, acknowledged, closed]
+      responses:
+        "200":
+          description: Alerts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, alerts, state]
+                properties:
+                  count:
+                    type: integer
+                  alerts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Alert"
+                  state:
+                    type: string
+                    description: The state parameter as sent.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/instances:
+    get:
+      operationId: listAlertInstances
+      tags: [alerts]
+      summary: "Alert rule instances, optionally of one template."
+      x-flowscope-scope: read
+      parameters:
+        - name: template_id
+          in: query
+          description: Only instances of this template.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Instances.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AlertRuleInstance"
+                  count:
+                    type: integer
+                    description: Absent when the settings store is unavailable.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createAlertInstance
+      tags: [alerts]
+      summary: Create an alert rule instance.
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertRuleInstanceInput"
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertRuleInstance"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/alerts/instances/preview:
+    post:
+      operationId: previewAlertInstanceDryRun
+      tags: [alerts]
+      summary: Preview what an unsaved scope would match.
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template_id, scope]
+              properties:
+                template_id:
+                  type: string
+                scope:
+                  $ref: "#/components/schemas/ScopeSelector"
+      responses:
+        "200":
+          description: Preview.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertScopePreview"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/instances/{id}:
+    get:
+      operationId: getAlertInstance
+      tags: [alerts]
+      summary: One alert rule instance.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/AlertInstanceId"
+      responses:
+        "200":
+          description: The instance.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertRuleInstance"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      operationId: updateAlertInstance
+      tags: [alerts]
+      summary: Update an alert rule instance (a seed instance keeps its empty scope).
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/AlertInstanceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertRuleInstanceInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertRuleInstance"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteAlertInstance
+      tags: [alerts]
+      summary: Delete an alert rule instance.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/AlertInstanceId"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/alerts/instances/{id}/preview:
+    post:
+      operationId: previewAlertInstance
+      tags: [alerts]
+      summary: "Preview what a saved instance's scope matches."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/AlertInstanceId"
+      responses:
+        "200":
+          description: Preview.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertScopePreview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/alerts/summary:
+    get:
+      operationId: getAlertSummary
+      tags: [alerts]
+      summary: Alert counts per bucket for the Alerts tab.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/templates:
+    get:
+      operationId: listAlertTemplates
+      tags: [alerts]
+      summary: The built-in alert templates with their parameters and scope kinds.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Templates.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AlertTemplate"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/{id}:
+    get:
+      operationId: getAlert
+      tags: [alerts]
+      summary: One alert with its event timeline and linked flows.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/AlertId"
+      responses:
+        "200":
+          description: The alert.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/{id}/ack:
+    post:
+      operationId: ackAlert
+      tags: [alerts]
+      summary: Acknowledge an opened alert.
+      description: "A POST, but read scope is enough: it changes alert state, not configuration."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/AlertId"
+        - $ref: "#/components/parameters/Operator"
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, id, state]
+                properties:
+                  ok:
+                    type: boolean
+                  id:
+                    type: string
+                  state:
+                    type: string
+                    enum: [acknowledged]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/alerts/{id}/close:
+    post:
+      operationId: closeAlert
+      tags: [alerts]
+      summary: Close an opened or acknowledged alert.
+      description: "A POST, but read scope is enough: it changes alert state, not configuration."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/AlertId"
+        - $ref: "#/components/parameters/Operator"
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, id, state]
+                properties:
+                  ok:
+                    type: boolean
+                  id:
+                    type: string
+                  state:
+                    type: string
+                    enum: [closed]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/config/effective:
+    get:
+      operationId: getEffectiveConfig
+      tags: [settings]
+      summary: "UI bootstrap defaults (theme, time range, timezone, new-device mode); no flow data."
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: Effective defaults. Each value is whatever JSON value the general setting holds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [default_theme, default_time_range, timezone, new_devices]
+                properties:
+                  default_theme:
+                    description: "Stored app setting value; \"system\" when unset."
+                  default_time_range:
+                    description: "Stored app setting value; \"5m\" when unset."
+                  timezone:
+                    description: "Stored app setting value; \"UTC\" when unset."
+                  new_devices:
+                    description: "\"auto\" or \"approval\"; \"auto\" when unset."
+  /api/devices:
+    get:
+      operationId: listDevices
+      tags: [devices]
+      summary: Every known exporter with its traffic in the range.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: Devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, devices, window, server_time]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Device"
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+                  server_time:
+                    type: string
+                    format: date-time
+                    description: "ClickHouse's clock, to age last_heard against."
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/discovered:
+    get:
+      operationId: listDiscovered
+      tags: [discovered]
+      summary: "Senders that are pending approval or ignored, one page at a time."
+      x-flowscope-scope: read
+      parameters:
+        - name: state
+          in: query
+          description: Which list to page.
+          schema:
+            type: string
+            enum: [pending, ignored]
+            default: pending
+        - name: limit
+          in: query
+          description: "Page size; outside 1..1000 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: offset
+          in: query
+          description: Rows to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/DiscoveredPage"
+                  - type: object
+                    required: [server_time]
+                    properties:
+                      server_time:
+                        type: string
+                        format: date-time
+                        description: "ClickHouse's clock, to age last_heard against."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/discovered/add:
+    post:
+      operationId: addDiscovered
+      tags: [discovered]
+      summary: Add pending senders to the Devices list.
+      description: "Each address is answered separately in results; 200 is sent even when some were refused."
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [exporters]
+              properties:
+                exporters:
+                  type: array
+                  items:
+                    type: string
+                  minItems: 1
+                  maxItems: 1000
+                  description: Sender addresses.
+      responses:
+        "200":
+          description: Per-address outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveredDecisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          description: "The decision could not be written (body as for 200, every accepted address failed), or the ignored list could not be read (Error body)."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/DiscoveredDecisionResponse"
+                  - $ref: "#/components/schemas/Error"
+  /api/devices/discovered/clear:
+    post:
+      operationId: clearDiscovered
+      tags: [discovered]
+      summary: Stop ignoring senders.
+      description: "Each address is answered separately in results; 200 is sent even when some were refused."
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [exporters]
+              properties:
+                exporters:
+                  type: array
+                  items:
+                    type: string
+                  minItems: 1
+                  maxItems: 1000
+                  description: Sender addresses.
+      responses:
+        "200":
+          description: Per-address outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveredDecisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          description: "The decision could not be written (body as for 200, every accepted address failed), or the ignored list could not be read (Error body)."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/DiscoveredDecisionResponse"
+                  - $ref: "#/components/schemas/Error"
+  /api/devices/discovered/ignore:
+    post:
+      operationId: ignoreDiscovered
+      tags: [discovered]
+      summary: "Ignore senders: ingest drops what they send."
+      description: "Each address is answered separately in results; 200 is sent even when some were refused."
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [exporters]
+              properties:
+                exporters:
+                  type: array
+                  items:
+                    type: string
+                  minItems: 1
+                  maxItems: 1000
+                  description: Sender addresses.
+      responses:
+        "200":
+          description: Per-address outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveredDecisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          description: "The decision could not be written (body as for 200, every accepted address failed), or the ignored list could not be read (Error body)."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/DiscoveredDecisionResponse"
+                  - $ref: "#/components/schemas/Error"
+  /api/devices/{exporter}:
+    get:
+      operationId: getDevice
+      tags: [devices]
+      summary: "One exporter's summary over the range."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: The device.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Device"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: forgetDevice
+      tags: [devices]
+      summary: "Forget a device: drop its SNMP binding and hide it until it is heard from again."
+      description: "Refused with 409 when the device was heard from in the last 5 minutes, unless ignore is set."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Operator"
+        - name: ignore
+          in: query
+          description: "1 or true also records the device as ignored, so ingest drops what it sends."
+          schema:
+            type: string
+            enum: ["1", "true", "0", "false"]
+      responses:
+        "200":
+          description: Forgotten.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, exporter, forgotten_at, ignored]
+                properties:
+                  ok:
+                    type: boolean
+                  exporter:
+                    type: string
+                  forgotten_at:
+                    type: string
+                    format: date-time
+                  ignored:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/bgp:
+    get:
+      operationId: getDeviceBGP
+      tags: [devices]
+      summary: "BGP peers of one exporter, grouped by VRF."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: Peers by VRF.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exporter, vrf_count, peer_count, vrfs]
+                properties:
+                  exporter:
+                    type: string
+                  vrf_count:
+                    type: integer
+                  peer_count:
+                    type: integer
+                  vrfs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BGPPeersByVRF"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/inventory:
+    get:
+      operationId: getDeviceInventory
+      tags: [devices]
+      summary: Latest SNMP inventory snapshot of one exporter.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: The snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceInventory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/neighbors:
+    get:
+      operationId: getDeviceNeighbors
+      tags: [devices]
+      summary: LLDP/CDP neighbours of one exporter.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: Neighbours.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exporter, count, neighbors]
+                properties:
+                  exporter:
+                    type: string
+                  count:
+                    type: integer
+                  neighbors:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NeighborRow"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/resources:
+    get:
+      operationId: getDeviceResources
+      tags: [devices]
+      summary: "CPU, memory and storage readings per component, with sparkline points. Default window 24h."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: "One row per kind and component; empty when SNMP has no data."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exporter, count, rows, window]
+                properties:
+                  exporter:
+                    type: string
+                  count:
+                    type: integer
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeviceResource"
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/snmp/walk:
+    post:
+      operationId: requestSnmpWalk
+      tags: [snmp]
+      summary: Queue an immediate SNMP walk of one exporter.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Operator"
+      responses:
+        "202":
+          description: "Queued; the walk runs asynchronously."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkExporter"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/dns/lookup:
+    get:
+      operationId: lookupDNS
+      tags: [dns]
+      summary: Reverse DNS for one or more IP addresses.
+      x-flowscope-scope: read
+      parameters:
+        - name: ip
+          in: query
+          required: true
+          description: "Address to look up; repeat for several. Only the first 100 are used."
+          schema:
+            type: array
+            items:
+              type: string
+            minItems: 1
+          style: form
+          explode: true
+      responses:
+        "200":
+          description: Lookup results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, results]
+                properties:
+                  count:
+                    type: integer
+                  results:
+                    type: object
+                    description: Keyed by the input address.
+                    additionalProperties:
+                      $ref: "#/components/schemas/DNSResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/exporters/heard:
+    get:
+      operationId: countExportersHeard
+      tags: [devices]
+      summary: "How many exporters were heard from in the last N seconds, by any means."
+      x-flowscope-scope: read
+      parameters:
+        - name: seconds
+          in: query
+          description: "Window length; outside 1..2592000 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2592000
+            default: 60
+      responses:
+        "200":
+          description: Count.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [heard, window]
+                properties:
+                  heard:
+                    type: integer
+                    format: int64
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/export.csv:
+    get:
+      operationId: exportFlowsCsv
+      tags: [flows]
+      summary: "Stream the flows a list query selects as a CSV file, without paging."
+      description: "At most 2 exports run at a time per api replica; a third is answered 429."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/FlowsSort"
+        - $ref: "#/components/parameters/FlowsDir"
+        - name: limit
+          in: query
+          description: "Stop after this many rows. Leave out for every row; a value that is not a whole number of 1 or more is a 400."
+          schema:
+            type: integer
+            minimum: 1
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: "The CSV file, streamed (chunked). Columns: observed, exporter, exporter_name, src_addr, src_port, dst_addr, dst_port, proto, bytes, packets, input_ifindex, output_ifindex, src_as, dst_as, tcp_flags, source, sampling_rate. A failure after the headers are sent drops the connection."
+          headers:
+            Content-Disposition:
+              description: "attachment; filename=\"flowscope-flows-<from>-<to>.csv\""
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            text/csv:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: exportFlowsCsvForm
+      tags: [flows]
+      summary: "The same CSV export started as a browser form post, with the token in the form body."
+      description: "For a native browser download, which cannot set the X-Auth-Token header: the token goes in the form field auth_token and is copied to the header before the auth check. The export's parameters stay in the query string. Refusals (400, 429) are plain text, not JSON."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/FlowsSort"
+        - $ref: "#/components/parameters/FlowsDir"
+        - name: limit
+          in: query
+          description: "Stop after this many rows. Leave out for every row; a value that is not a whole number of 1 or more is a 400."
+          schema:
+            type: integer
+            minimum: 1
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                auth_token:
+                  type: string
+                  description: "API token; used when no X-Auth-Token header is set."
+      responses:
+        "200":
+          description: "The CSV file, streamed (chunked). Columns: observed, exporter, exporter_name, src_addr, src_port, dst_addr, dst_port, proto, bytes, packets, input_ifindex, output_ifindex, src_as, dst_as, tcp_flags, source, sampling_rate. A failure after the headers are sent drops the connection."
+          headers:
+            Content-Disposition:
+              description: "attachment; filename=\"flowscope-flows-<from>-<to>.csv\""
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            text/csv:
+              schema:
+                type: string
+        "400":
+          description: "The form could not be read, or a parameter is invalid. Plain text."
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          description: Another flow export is running. Plain text.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/export/count:
+    get:
+      operationId: countFlowsExport
+      tags: [flows]
+      summary: How many rows an export with the same range and filters would hold.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Row count.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: integer
+                    format: int64
+                    description: Matching flow rows.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/flags-timeseries:
+    get:
+      operationId: getFlowsFlagsTimeseries
+      tags: [flows]
+      summary: "Bucketed TCP flag counts over the range, narrowed by the filter."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Bucket"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Buckets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, buckets, bucket_seconds, window]
+                properties:
+                  count:
+                    type: integer
+                  buckets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/FlagsBucket"
+                  bucket_seconds:
+                    type: integer
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/list:
+    get:
+      operationId: listFlows
+      tags: [flows]
+      summary: "Paged, filtered, sorted flow records for the Investigate table."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: limit
+          in: query
+          description: "Page size; values above 500 are clamped."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: offset
+          in: query
+          description: "Rows to skip; clamped to 0..100000."
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100000
+            default: 0
+        - $ref: "#/components/parameters/FlowsSort"
+        - $ref: "#/components/parameters/FlowsDir"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Flow rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, flows, limit, offset, sort, dir, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  flows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Flow"
+                  limit:
+                    type: integer
+                    description: As requested (before clamping).
+                  offset:
+                    type: integer
+                    description: As requested (before clamping).
+                  sort:
+                    type: string
+                  dir:
+                    type: string
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/recent:
+    get:
+      operationId: listRecentFlows
+      tags: [flows]
+      summary: "Newest flows first, for the live tail; always the trailing window_seconds."
+      x-flowscope-scope: read
+      parameters:
+        - name: limit
+          in: query
+          description: "Rows to return; values above 1000 are clamped."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Flow rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, flows, window_seconds]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  flows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Flow"
+                  window_seconds:
+                    type: integer
+                    description: Length of the window searched (600).
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/flows/timeseries:
+    get:
+      operationId: getFlowsTimeseries
+      tags: [flows]
+      summary: "Bucketed bytes, packets and flows over the range, narrowed by the filter."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Bucket"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Buckets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, points, bucket_seconds, window]
+                properties:
+                  count:
+                    type: integer
+                  points:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/FlowTimeseriesPoint"
+                  bucket_seconds:
+                    type: integer
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/health/exporters:
+    get:
+      operationId: getHealthExporters
+      tags: [health]
+      summary: Per-exporter datagram loss over the range.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: One row per exporter and source.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ExporterHealthRow"
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/health/ingest:
+    get:
+      operationId: getHealthIngest
+      tags: [health]
+      summary: "Proxy of the ingest service's /health/ingest snapshot."
+      description: "The body and the status code are passed through from the ingest service unchanged; the shape is owned by cmd/ingest."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: "The ingest service's health snapshot."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/health/storage:
+    get:
+      operationId: getHealthStorage
+      tags: [health]
+      summary: "ClickHouse write health: insert lag, recent rows/sec, table sizes."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Storage health.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageHealth"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/health/streams:
+    get:
+      operationId: getHealthStreams
+      tags: [health]
+      summary: "Flows, bytes and exporters per ingest source over the range."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: One row per ingest source.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SourceBreakdown"
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/interfaces:
+    get:
+      operationId: listInterfaces
+      tags: [interfaces]
+      summary: "Interfaces with counter samples in the range, ranked by peak rate."
+      description: "Across all exporters the list is capped at 50 rows and total says how many there are; with exporter, all of its interfaces are returned."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: exporter
+          in: query
+          description: "Only this exporter's interfaces. An address that does not parse is a 400."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Interfaces.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, total, interfaces, source, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  total:
+                    type: integer
+                    format: int64
+                    description: Interfaces with counter samples in the range.
+                  interfaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/InterfaceRow"
+                  source:
+                    type: string
+                    enum: [counters]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/interfaces/{exporter}/{ifindex}/timeseries:
+    get:
+      operationId: getInterfaceTimeseries
+      tags: [interfaces]
+      summary: "In/out bits per second of one interface, from successive counter samples."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/IfIndexPath"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: seconds
+          in: query
+          description: "Trailing window in seconds, clamped to 1..86400. Used when from/to are absent; takes precedence over window."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 86400
+        - $ref: "#/components/parameters/Window"
+      responses:
+        "200":
+          description: The series.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InterfaceTimeseries"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/search:
+    get:
+      operationId: search
+      tags: [search]
+      summary: Find devices and interfaces matching a search text.
+      x-flowscope-scope: read
+      parameters:
+        - name: q
+          in: query
+          description: "Search text, trimmed. Fewer than 2 characters returns empty lists; more than 100, control characters or invalid UTF-8 is a 400."
+          schema:
+            type: string
+            maxLength: 100
+        - name: limit
+          in: query
+          description: "Rows per list; values above 25 are clamped, below 1 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 25
+            default: 8
+      responses:
+        "200":
+          description: Matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [query, limit, devices, interfaces, truncated]
+                properties:
+                  query:
+                    type: string
+                    description: The trimmed query.
+                  limit:
+                    type: integer
+                  devices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SearchDevice"
+                  interfaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SearchInterface"
+                  truncated:
+                    type: object
+                    required: [devices, interfaces]
+                    properties:
+                      devices:
+                        type: boolean
+                      interfaces:
+                        type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/services/custom:
+    get:
+      operationId: listCustomServices
+      tags: [services]
+      summary: Operator-defined service names.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Custom services.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CustomService"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      operationId: createCustomService
+      tags: [services]
+      summary: Create a custom service (or update the one whose id the body names).
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CustomServiceInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomService"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/services/custom/{id}:
+    put:
+      operationId: putCustomService
+      tags: [services]
+      summary: Update a custom service.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/CustomServiceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CustomServiceInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CustomService"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteCustomService
+      tags: [services]
+      summary: Delete a custom service.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/CustomServiceId"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/services/library:
+    get:
+      operationId: listServiceLibrary
+      tags: [services]
+      summary: Page through the built-in service-name library.
+      x-flowscope-scope: read
+      parameters:
+        - name: q
+          in: query
+          description: Substring of a service name (case-insensitive).
+          schema:
+            type: string
+        - name: proto
+          in: query
+          description: Only this protocol.
+          schema:
+            type: string
+            enum: [tcp, udp, sctp, dccp]
+        - name: limit
+          in: query
+          description: "Page size; values above 1000 are clamped."
+          schema:
+            type: integer
+            maximum: 1000
+            default: 200
+        - name: offset
+          in: query
+          description: Rows to skip.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [total, limit, offset, rows, counts]
+                properties:
+                  total:
+                    type: integer
+                    description: Matching rows.
+                  limit:
+                    type: integer
+                  offset:
+                    type: integer
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ServiceLibraryRow"
+                  counts:
+                    type: object
+                    required: [built_in]
+                    properties:
+                      built_in:
+                        type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/services/lookup:
+    get:
+      operationId: lookupService
+      tags: [services]
+      summary: Name the service on a protocol and port.
+      x-flowscope-scope: read
+      parameters:
+        - name: proto
+          in: query
+          required: true
+          description: "Protocol name, e.g. tcp or udp."
+          schema:
+            type: string
+        - name: port
+          in: query
+          required: true
+          description: Port number.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 65535
+      responses:
+        "200":
+          description: The resolution.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/advanced:
+    get:
+      operationId: listAdvancedSettings
+      tags: [settings]
+      summary: Read-only catalogue of environment-variable tunables.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Tunables.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fields]
+                properties:
+                  fields:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AdvancedField"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/alert-rules:
+    get:
+      operationId: listAlertRuleSettings
+      tags: [settings]
+      summary: "Stored rule overrides, the built-in rule catalogue and the effective rules."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Rules. Only rows is present when the settings store is unavailable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AlertRuleSetting"
+                  count:
+                    type: integer
+                  available:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AvailableRule"
+                  effective:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/EffectiveRule"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/alert-rules/{id}:
+    put:
+      operationId: putAlertRuleSetting
+      tags: [settings]
+      summary: "Override one built-in rule's enabled flag, severity, parameters, runbook and channels."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/RuleId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AlertRuleSettingInput"
+      responses:
+        "200":
+          description: "The setting as sent, with rule_id from the path."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertRuleSetting"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/audit:
+    get:
+      operationId: listAudit
+      tags: [settings]
+      summary: "The audit trail of settings and device changes, newest first."
+      x-flowscope-scope: admin
+      parameters:
+        - name: resource
+          in: query
+          description: Only this resource kind.
+          schema:
+            type: string
+        - name: actor
+          in: query
+          description: Only this actor.
+          schema:
+            type: string
+        - name: action
+          in: query
+          description: Only this action.
+          schema:
+            type: string
+        - name: since
+          in: query
+          description: "Only entries at or after this time (RFC 3339); ignored when it does not parse."
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          description: "Only entries up to this time (RFC 3339); ignored when it does not parse."
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          description: "Page size; 0 or less means 100, above 1000 is clamped."
+          schema:
+            type: integer
+            maximum: 1000
+            default: 100
+        - name: offset
+          in: query
+          description: Rows to skip.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        "200":
+          description: Entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEntry"
+                  count:
+                    type: integer
+                    description: Absent when no audit reader is wired.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/exporters/allowlist:
+    get:
+      operationId: listExporterAllowlist
+      tags: [settings]
+      summary: The exporter allowlist entries.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AllowlistEntry"
+                  count:
+                    type: integer
+                    description: Absent when the settings store is unavailable.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/exporters/allowlist/{exporter}:
+    put:
+      operationId: putExporterAllowlistEntry
+      tags: [settings]
+      summary: Create or update an allowlist entry.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AllowlistEntryInput"
+      responses:
+        "200":
+          description: "The entry as sent, with exporter from the path."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AllowlistEntry"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteExporterAllowlistEntry
+      tags: [settings]
+      summary: Delete an allowlist entry.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/general:
+    get:
+      operationId: listGeneralSettings
+      tags: [settings]
+      summary: The stored general settings (key/value).
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Settings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AppSettingValue"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/settings/general/{name}:
+    put:
+      operationId: putGeneralSetting
+      tags: [settings]
+      summary: Set one general setting.
+      x-flowscope-scope: write
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: "Setting key; any other is a 400."
+          schema:
+            type: string
+            enum:
+              - default_time_range
+              - default_theme
+              - timezone
+              - flow_retention_days
+              - counter_retention_days
+              - new_devices
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value:
+                  description: "Any JSON value. new_devices takes \"auto\" or \"approval\"."
+      responses:
+        "200":
+          description: The saved setting. For new_devices the second form is returned.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/AppSettingValue"
+                  - type: object
+                    required: [name, value, added]
+                    properties:
+                      name:
+                        type: string
+                      value:
+                        type: string
+                        enum: [auto, approval]
+                      added:
+                        type: integer
+                        description: Devices already listed that were marked added when the mode became approval.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/integrations/webhooks:
+    get:
+      operationId: listWebhooks
+      tags: [settings]
+      summary: "Webhook endpoints. Write scope: their URLs can embed secrets."
+      x-flowscope-scope: write
+      responses:
+        "200":
+          description: Endpoints.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Webhook"
+                  count:
+                    type: integer
+                    description: Absent when the settings store is unavailable.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: createWebhook
+      tags: [settings]
+      summary: Create a webhook endpoint (or update the one whose id the body names).
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Webhook"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/integrations/webhooks/{id}:
+    put:
+      operationId: putWebhook
+      tags: [settings]
+      summary: Update a webhook endpoint.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Webhook"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteWebhook
+      tags: [settings]
+      summary: Delete a webhook endpoint.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/integrations/webhooks/{id}/test:
+    post:
+      operationId: testWebhook
+      tags: [settings]
+      summary: Send a test notification to a webhook endpoint.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/WebhookId"
+      responses:
+        "200":
+          description: The delivery was attempted without a dispatch error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookTestResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          description: "The delivery failed; the body says how."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookTestResult"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/oidc:
+    get:
+      operationId: getOIDCConfig
+      tags: [settings]
+      summary: The OIDC login configuration (no client secret).
+      x-flowscope-scope: admin
+      responses:
+        "200":
+          description: The configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OIDCConfig"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putOIDCConfig
+      tags: [settings]
+      summary: Save the OIDC login configuration.
+      x-flowscope-scope: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OIDCConfigInput"
+      responses:
+        "200":
+          description: "The configuration as sent, client_secret blanked."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OIDCConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/tokens:
+    get:
+      operationId: listTokens
+      tags: [settings]
+      summary: The API token inventory (no plaintext).
+      x-flowscope-scope: admin
+      responses:
+        "200":
+          description: Tokens.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows]
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/APIToken"
+                  count:
+                    type: integer
+                    description: Absent when the settings store is unavailable.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createToken
+      tags: [settings]
+      summary: "Mint an API token; the plaintext is returned once, here."
+      x-flowscope-scope: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scope]
+              properties:
+                name:
+                  type: string
+                scope:
+                  type: string
+                  enum: [read, write, admin]
+      responses:
+        "201":
+          description: "Created; plaintext is set."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIToken"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/settings/tokens/{id}:
+    delete:
+      operationId: revokeToken
+      tags: [settings]
+      summary: Revoke an API token.
+      x-flowscope-scope: admin
+      parameters:
+        - $ref: "#/components/parameters/TokenId"
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/credentials:
+    get:
+      operationId: listSnmpCredentials
+      tags: [snmp]
+      summary: "Every SNMP credential binding, secrets redacted."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Bindings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, credentials]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  credentials:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SNMPCredential"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/credentials/{exporter}:
+    get:
+      operationId: getSnmpCredential
+      tags: [snmp]
+      summary: "One exporter's SNMP credential binding, secrets redacted."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: The binding.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SNMPCredential"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      operationId: putSnmpCredential
+      tags: [snmp]
+      summary: "Create or replace an exporter's SNMP credential binding."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Operator"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SNMPCredentialInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkExporter"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteSnmpCredential
+      tags: [snmp]
+      summary: "Remove an exporter's SNMP credential binding."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: Removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkExporter"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/credentials/{exporter}/test:
+    post:
+      operationId: testSnmpCredential
+      tags: [snmp]
+      summary: Probe the device with its stored binding (system group and interface table).
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+      responses:
+        "200":
+          description: "Probe outcome; a failed probe is also a 200."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                description: "ok false carries only error; ok true carries the other fields."
+                properties:
+                  ok:
+                    type: boolean
+                  error:
+                    type: string
+                    description: Why the probe failed.
+                  status:
+                    type: string
+                    description: "\"partial\" when the interface table could not be read to its end."
+                  problem:
+                    type: string
+                  sys_descr:
+                    type: string
+                  sys_name:
+                    type: string
+                  interfaces:
+                    type: integer
+                    description: Interfaces read.
+                  poll_duration_ms:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "424":
+          $ref: "#/components/responses/FailedDependency"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/profiles:
+    get:
+      operationId: listSnmpProfiles
+      tags: [snmp]
+      summary: The SNMP profile library.
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Profiles.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, profiles]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  profiles:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SNMPProfile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      operationId: createSnmpProfile
+      tags: [snmp]
+      summary: Create an SNMP profile (or replace the one whose id the body names).
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/Operator"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SNMPProfileInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/profiles/{id}:
+    get:
+      operationId: getSnmpProfile
+      tags: [snmp]
+      summary: "One SNMP profile, secrets redacted."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/SNMPProfileId"
+      responses:
+        "200":
+          description: The profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SNMPProfile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      operationId: putSnmpProfile
+      tags: [snmp]
+      summary: Create or replace the SNMP profile with this id.
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/SNMPProfileId"
+        - $ref: "#/components/parameters/Operator"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SNMPProfileInput"
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteSnmpProfile
+      tags: [snmp]
+      summary: "Delete an SNMP profile; refused while bindings reference it."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/SNMPProfileId"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/scan:
+    post:
+      operationId: createSnmpScan
+      tags: [snmp]
+      summary: Start a discovery scan of an address range with one profile.
+      x-flowscope-scope: write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [profile_id, range]
+              properties:
+                profile_id:
+                  type: string
+                range:
+                  type: string
+                  description: Address range to probe (snmpx.ParseRange).
+      responses:
+        "202":
+          description: "Started; poll GET /api/snmp/scan/{id}."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScanJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/scan/{id}:
+    get:
+      operationId: getSnmpScan
+      tags: [snmp]
+      summary: Progress and results of a discovery scan.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ScanId"
+      responses:
+        "200":
+          description: The scan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScanJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: cancelSnmpScan
+      tags: [snmp]
+      summary: Cancel and discard a discovery scan (also succeeds for an unknown id).
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ScanId"
+      responses:
+        "200":
+          description: Cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkId"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/snmp/scan/{id}/commit:
+    post:
+      operationId: commitSnmpScan
+      tags: [snmp]
+      summary: "Bind the scan's profile to the chosen addresses that matched."
+      x-flowscope-scope: write
+      parameters:
+        - $ref: "#/components/parameters/ScanId"
+        - $ref: "#/components/parameters/Operator"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ips]
+              properties:
+                ips:
+                  type: array
+                  items:
+                    type: string
+                  minItems: 1
+      responses:
+        "200":
+          description: Outcome per address.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, bound, skipped]
+                properties:
+                  ok:
+                    type: boolean
+                  bound:
+                    type: array
+                    items:
+                      type: string
+                  skipped:
+                    type: array
+                    items:
+                      type: string
+                      description: "Not an address, not matched by the scan, or the binding failed."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /api/summary:
+    get:
+      operationId: getSummary
+      tags: [flows]
+      summary: "Overview totals (flows, bytes, packets, exporters) over the range."
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: Totals.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Summary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/asn:
+    get:
+      operationId: getTopASN
+      tags: [top]
+      summary: Top source/destination AS pairs.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopLimit"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopASN"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/conversations:
+    get:
+      operationId: getTopConversations
+      tags: [top]
+      summary: Top 5-tuple conversations.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopLimit"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopConversation"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/interfaces:
+    get:
+      operationId: getTopInterfaces
+      tags: [top]
+      summary: Top interfaces by flow traffic in and out.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopLimit"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopInterface"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/protocols:
+    get:
+      operationId: getTopProtocols
+      tags: [top]
+      summary: Traffic per IP protocol (no limit parameter).
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopProtocol"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/services:
+    get:
+      operationId: getTopServices
+      tags: [top]
+      summary: Top destination port and protocol pairs.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopLimit"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopService"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/top/talkers:
+    get:
+      operationId: getTopTalkers
+      tags: [top]
+      summary: Top source/destination address pairs.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/TopLimit"
+        - $ref: "#/components/parameters/TopSort"
+        - $ref: "#/components/parameters/FilterExporter"
+        - $ref: "#/components/parameters/FilterSrcAddr"
+        - $ref: "#/components/parameters/FilterDstAddr"
+        - $ref: "#/components/parameters/FilterSrcPort"
+        - $ref: "#/components/parameters/FilterDstPort"
+        - $ref: "#/components/parameters/FilterProto"
+        - $ref: "#/components/parameters/FilterInputIfIndex"
+        - $ref: "#/components/parameters/FilterOutputIfIndex"
+        - $ref: "#/components/parameters/FilterSrcAS"
+        - $ref: "#/components/parameters/FilterDstAS"
+      responses:
+        "200":
+          description: Ranked rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, rows, source, sort, window]
+                properties:
+                  count:
+                    type: integer
+                    description: Rows returned.
+                  rows:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TopTalker"
+                  source:
+                    type: string
+                    enum: [flows]
+                  sort:
+                    type: string
+                    description: The sort applied.
+                    enum: [bytes, packets, flows]
+                  window:
+                    type: string
+                    description: "The range's length as a Go duration string, e.g. 5m0s."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/topology:
+    get:
+      operationId: getTopology
+      tags: [topology]
+      summary: "The discovered neighbour graph (nodes and edges); cached for about 30 seconds."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: The graph.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopologyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /auth/callback:
+    get:
+      operationId: authCallback
+      tags: [auth]
+      summary: "OIDC redirect target: exchange the code and mint the session cookie."
+      x-flowscope-scope: public
+      security: []
+      parameters:
+        - name: code
+          in: query
+          description: Authorization code from the identity provider.
+          schema:
+            type: string
+        - name: state
+          in: query
+          description: Must match the flowscope_oidc_state cookie.
+          schema:
+            type: string
+        - name: error
+          in: query
+          description: "Set by the identity provider on failure; answered with 502."
+          schema:
+            type: string
+        - name: error_description
+          in: query
+          description: Logged only.
+          schema:
+            type: string
+      responses:
+        "302":
+          description: "Signed in: redirect to /. Sets the flowscope_session cookie (24 hours, admin scope)."
+          headers:
+            Location:
+              schema:
+                type: string
+            Set-Cookie:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /auth/login:
+    get:
+      operationId: authLogin
+      tags: [auth]
+      summary: "Start the OIDC login: set the state cookie and redirect to the identity provider."
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "302":
+          description: "Redirect to the identity provider. Sets the flowscope_oidc_state cookie (Path=/auth, 10 minutes)."
+          headers:
+            Location:
+              schema:
+                type: string
+            Set-Cookie:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /auth/logout:
+    post:
+      operationId: authLogout
+      tags: [auth]
+      summary: Clear the session cookie and record the session as revoked.
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: Signed out (also when there was no session).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+  /auth/me:
+    get:
+      operationId: authMe
+      tags: [auth]
+      summary: "The signed-in user, read from the flowscope_session cookie."
+      description: "Not behind the auth middleware: it reads the session cookie itself and ignores API tokens."
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: "The session's identity."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subject, email, scope, id, expires_at]
+                properties:
+                  subject:
+                    type: string
+                  email:
+                    type: string
+                  scope:
+                    type: string
+                  id:
+                    type: string
+                    description: Session id.
+                  expires_at:
+                    type: string
+                    format: date-time
+        "401":
+          description: "No session, or it is invalid or expired (then WWW-Authenticate is set)."
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /healthz:
+    get:
+      operationId: getHealthz
+      tags: [health]
+      summary: "Liveness probe; does not query ClickHouse."
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: The api process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, time]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  service:
+                    type: string
+                    enum: [flowscope-api]
+                  time:
+                    type: string
+                    format: date-time
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [health]
+      summary: Prometheus metrics of the api process.
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: Prometheus text exposition format.
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  securitySchemes:
+    authToken:
+      type: apiKey
+      in: header
+      name: X-Auth-Token
+      description: "API token: the shared FLOWSCOPE_AUTH_TOKEN (admin scope) or a token minted under Settings (read, write or admin)."
+    bearerToken:
+      type: http
+      scheme: bearer
+      description: "The same API token as Authorization: Bearer <token>."
+    authTokenQuery:
+      type: apiKey
+      in: query
+      name: auth_token
+      description: "The same API token as a query parameter. Avoid: URLs are logged."
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: flowscope_session
+      description: "Signed session cookie set by /auth/callback after an OIDC login. Checked first; every OIDC session has admin scope."
+  parameters:
+    Window:
+      name: window
+      in: query
+      description: "Trailing window as a Go duration (300s, 15m, 24h). Clamped to 1s..168h; an unparseable value falls back to the default, which is 5m unless the operation says otherwise. Ignored when from and to are both valid."
+      schema:
+        type: string
+        example: "15m"
+    From:
+      name: from
+      in: query
+      description: "Start of an absolute range (RFC 3339). Used only together with a valid to; then it takes precedence over window."
+      schema:
+        type: string
+        format: date-time
+    To:
+      name: to
+      in: query
+      description: End of an absolute range (RFC 3339). Used only together with a valid from.
+      schema:
+        type: string
+        format: date-time
+    FilterExporter:
+      name: exporter
+      in: query
+      description: Only flows from this exporter address. An address that does not parse is a 400.
+      schema:
+        type: string
+    FilterSrcAddr:
+      name: src_addr
+      in: query
+      description: Only flows with this source address. An address that does not parse is a 400.
+      schema:
+        type: string
+    FilterDstAddr:
+      name: dst_addr
+      in: query
+      description: Only flows with this destination address. An address that does not parse is a 400.
+      schema:
+        type: string
+    FilterSrcPort:
+      name: src_port
+      in: query
+      description: Only flows with this source port. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 65535
+    FilterDstPort:
+      name: dst_port
+      in: query
+      description: Only flows with this destination port. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 65535
+    FilterProto:
+      name: proto
+      in: query
+      description: Only flows with this IP protocol number. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 65535
+    FilterInputIfIndex:
+      name: input_ifindex
+      in: query
+      description: Only flows that entered on this ifIndex. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+    FilterOutputIfIndex:
+      name: output_ifindex
+      in: query
+      description: Only flows that left on this ifIndex. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+    FilterSrcAS:
+      name: src_as
+      in: query
+      description: Only flows with this source AS number. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+    FilterDstAS:
+      name: dst_as
+      in: query
+      description: Only flows with this destination AS number. 0 or a value that does not parse means no filter.
+      schema:
+        type: integer
+        minimum: 0
+    Bucket:
+      name: bucket
+      in: query
+      description: "Bucket width in seconds. Missing, 0 or negative picks one automatically from the range (1, 5, 15, 30, 60, 300, 900 or 3600)."
+      schema:
+        type: integer
+        minimum: 1
+    TopLimit:
+      name: limit
+      in: query
+      description: Rows to return. A value outside 1..200 falls back to 20.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 20
+    TopSort:
+      name: sort
+      in: query
+      description: Ranking measure. An unknown value falls back to bytes.
+      schema:
+        type: string
+        enum: [bytes, packets, flows]
+        default: bytes
+    FlowsSort:
+      name: sort
+      in: query
+      description: Sort column. An unknown value falls back to observed.
+      schema:
+        type: string
+        enum: [observed, bytes, packets, exporter, src, dst, proto, service]
+        default: observed
+    FlowsDir:
+      name: dir
+      in: query
+      description: Sort direction. Anything but asc means desc.
+      schema:
+        type: string
+        enum: [asc, desc]
+        default: desc
+    ExporterPath:
+      name: exporter
+      in: path
+      required: true
+      description: Exporter IP address (IPv4 or IPv6).
+      schema:
+        type: string
+    IfIndexPath:
+      name: ifindex
+      in: path
+      required: true
+      description: Interface ifIndex (unsigned 32-bit).
+      schema:
+        type: integer
+        minimum: 0
+    AlertId:
+      name: id
+      in: path
+      required: true
+      description: Alert id.
+      schema:
+        type: string
+    AlertInstanceId:
+      name: id
+      in: path
+      required: true
+      description: Alert rule instance id.
+      schema:
+        type: string
+    SNMPProfileId:
+      name: id
+      in: path
+      required: true
+      description: SNMP profile id (a UUID).
+      schema:
+        type: string
+    ScanId:
+      name: id
+      in: path
+      required: true
+      description: SNMP scan job id.
+      schema:
+        type: string
+    CustomServiceId:
+      name: id
+      in: path
+      required: true
+      description: Custom service id (a UUID).
+      schema:
+        type: string
+    WebhookId:
+      name: id
+      in: path
+      required: true
+      description: Webhook endpoint id (a UUID).
+      schema:
+        type: string
+    TokenId:
+      name: id
+      in: path
+      required: true
+      description: API token id.
+      schema:
+        type: string
+    RuleId:
+      name: id
+      in: path
+      required: true
+      description: "Built-in alert rule id (see available[].rule_id on GET /api/settings/alert-rules)."
+      schema:
+        type: string
+    Operator:
+      name: X-Operator
+      in: header
+      description: Operator name recorded as the actor. Defaults to anonymous.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: "The request was refused: a parameter or the body is invalid."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: "No valid credential: the token is missing or wrong, or the session has expired (then WWW-Authenticate is set). Sent by the auth middleware as plain text."
+      headers:
+        WWW-Authenticate:
+          description: "oidc realm=\"flowscope\", only when a session cookie has expired."
+          schema:
+            type: string
+      content:
+        text/plain:
+          schema:
+            type: string
+    Forbidden:
+      description: The token or session is valid but its scope is below the one the route needs. Plain text from the auth middleware.
+      content:
+        text/plain:
+          schema:
+            type: string
+    NotFound:
+      description: No such resource.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The resource is not in a state the request applies to.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    FailedDependency:
+      description: Something the request depends on could not be loaded.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManyRequests:
+      description: "The api is busy with the same kind of request; try again later."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: "The api failed, usually on a ClickHouse query. The auth middleware's own failure (token store unreachable) is the plain text 'auth error'."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: "An upstream the api called (ingest, the OIDC provider) failed."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: "The feature is not configured on this api (no SNMP master key, no session key, no settings store, OIDC disabled)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    APIToken:
+      type: object
+      x-go-type: internal/settings.APIToken
+      required: [id, name, prefix, scope, created_at, last_used_at, expires_at, revoked_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        prefix:
+          type: string
+        plaintext:
+          type: string
+        scope:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        created_by:
+          type: string
+        last_used_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+    AdvancedField:
+      type: object
+      x-go-type: cmd/api.AdvancedField
+      required: [name, service, description, reload]
+      properties:
+        name:
+          type: string
+        service:
+          type: string
+        env_var:
+          type: string
+        description:
+          type: string
+        reload:
+          type: string
+        default_text:
+          type: string
+    Alert:
+      type: object
+      x-go-type: internal/store.Alert
+      required:
+        - id
+        - instance_id
+        - rule_id
+        - severity
+        - state
+        - scope
+        - scope_display
+        - group_key
+        - title
+        - body
+        - runbook
+        - actor
+        - opened_at
+        - last_active_at
+        - labels
+        - exporter
+        - first_opened_at
+      properties:
+        id:
+          type: string
+        instance_id:
+          type: string
+        rule_id:
+          type: string
+        severity:
+          type: string
+        state:
+          type: string
+        scope:
+          type: string
+        scope_display:
+          type: string
+        group_key:
+          type: string
+        title:
+          type: string
+        body:
+          type: string
+        runbook:
+          type: string
+        actor:
+          type: string
+        opened_at:
+          type: string
+          format: date-time
+        last_active_at:
+          type: string
+          format: date-time
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+        exporter:
+          type: string
+        first_opened_at:
+          type: string
+          format: date-time
+    AlertDetail:
+      type: object
+      x-go-type: internal/store.AlertDetail
+      required: [alert, timeline, flows, flows_source]
+      properties:
+        alert:
+          $ref: "#/components/schemas/Alert"
+        timeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlertEvent"
+        flows:
+          type: array
+          items:
+            $ref: "#/components/schemas/Flow"
+        flows_source:
+          type: string
+    AlertEvent:
+      type: object
+      x-go-type: internal/store.AlertEvent
+      required: [ts, state, severity, title, body, actor, labels]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        state:
+          type: string
+        severity:
+          type: string
+        title:
+          type: string
+        body:
+          type: string
+        actor:
+          type: string
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+    AlertRuleInstance:
+      type: object
+      x-go-type: internal/settings.AlertRuleInstance
+      required: [instance_id, template_id, name, enabled, scope, is_seed, created_at, updated_at]
+      properties:
+        instance_id:
+          type: string
+        template_id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        severity:
+          type: string
+        scope:
+          $ref: "#/components/schemas/ScopeSelector"
+        params:
+          type: object
+          additionalProperties: {}
+        runbook:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        is_seed:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AlertRuleInstanceInput:
+      type: object
+      description: "Request body form of AlertRuleInstance: the same properties, none required by the decoder. instance_id is taken from the path on update; is_seed is never set by a create."
+      properties:
+        instance_id:
+          type: string
+        template_id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        severity:
+          type: string
+        scope:
+          $ref: "#/components/schemas/ScopeSelector"
+        params:
+          type: object
+          additionalProperties: {}
+        runbook:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        is_seed:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AlertRuleSetting:
+      type: object
+      x-go-type: internal/settings.AlertRuleSetting
+      required: [rule_id, enabled, updated_at]
+      properties:
+        rule_id:
+          type: string
+        enabled:
+          type: boolean
+        severity:
+          type: string
+        params: {}
+        runbook:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AlertRuleSettingInput:
+      type: object
+      description: "Request body form of AlertRuleSetting: the same properties, none required by the decoder. rule_id is taken from the path."
+      properties:
+        rule_id:
+          type: string
+        enabled:
+          type: boolean
+        severity:
+          type: string
+        params: {}
+        runbook:
+          type: string
+        channels:
+          type: array
+          items:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AlertScopePreview:
+      type: object
+      description: Echo preview of an alert instance scope (previewScopeMatches).
+      required: [template_id, matched_all, matched_exporters, matched_ifindex, note]
+      properties:
+        template_id:
+          type: string
+        matched_all:
+          type: boolean
+          description: "True when the scope is empty, i.e. matches everything."
+        matched_exporters:
+          type: array
+          items:
+            type: string
+        matched_ifindex:
+          type: array
+          items:
+            type: integer
+        note:
+          type: string
+    AlertSummary:
+      type: object
+      x-go-type: internal/store.AlertSummary
+      required: [open_critical, open_warning, open_info, acknowledged, closed_last_24h]
+      properties:
+        open_critical:
+          type: integer
+          format: int64
+        open_warning:
+          type: integer
+          format: int64
+        open_info:
+          type: integer
+          format: int64
+        acknowledged:
+          type: integer
+          format: int64
+        closed_last_24h:
+          type: integer
+          format: int64
+    AlertTemplate:
+      type: object
+      required: [template_id, label, description, runbook, params, default_params, default_severity, scope_kinds]
+      properties:
+        template_id:
+          type: string
+        label:
+          type: string
+        description:
+          type: string
+        runbook:
+          type: string
+        params:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleParamSpec"
+        default_params:
+          type: object
+          additionalProperties: true
+        default_severity:
+          type: string
+        scope_kinds:
+          type: array
+          items:
+            type: string
+            description: A scope kind the template accepts (alerteng.ScopeKind).
+            enum: [exporter, interface, bgp_peer]
+    AllowlistEntry:
+      type: object
+      x-go-type: internal/settings.ExporterEntry
+      required: [exporter, enabled, updated_at]
+      properties:
+        exporter:
+          type: string
+        label:
+          type: string
+        enabled:
+          type: boolean
+        notes:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AllowlistEntryInput:
+      type: object
+      description: "Request body form of AllowlistEntry: the same properties, none required by the decoder. exporter is taken from the path."
+      properties:
+        exporter:
+          type: string
+        label:
+          type: string
+        enabled:
+          type: boolean
+        notes:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AppSettingValue:
+      type: object
+      x-go-type: internal/settings.AppSettingValue
+      required: [name, value, updated_at]
+      properties:
+        name:
+          type: string
+        value: {}
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    AuditEntry:
+      type: object
+      x-go-type: internal/audit.LedgerEntry
+      required: [ts, actor, action, resource, target]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        actor:
+          type: string
+        action:
+          type: string
+        resource:
+          type: string
+        target:
+          type: string
+        before_json:
+          type: string
+        after_json:
+          type: string
+        request_id:
+          type: string
+        source_ip:
+          type: string
+    AvailableRule:
+      type: object
+      required: [rule_id, label, description, params, default_severity]
+      properties:
+        rule_id:
+          type: string
+        label:
+          type: string
+        description:
+          type: string
+        params:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleParamSpec"
+        default_severity:
+          type: string
+    BGPPeerRow:
+      type: object
+      x-go-type: internal/store.BGPPeerRow
+      required:
+        - vrf
+        - peer_addr
+        - peer_asn
+        - local_asn
+        - state
+        - admin_status
+        - established_at
+        - last_change_at
+        - afi
+        - safi
+        - peer_description
+        - source
+        - polled_at
+      properties:
+        vrf:
+          type: string
+        peer_addr:
+          type: string
+        peer_asn:
+          type: integer
+        local_asn:
+          type: integer
+        state:
+          type: string
+        admin_status:
+          type: string
+        established_at:
+          type: string
+          format: date-time
+        last_change_at:
+          type: string
+          format: date-time
+        afi:
+          type: string
+        safi:
+          type: string
+        peer_description:
+          type: string
+        source:
+          type: string
+        polled_at:
+          type: string
+          format: date-time
+    BGPPeersByVRF:
+      type: object
+      x-go-type: internal/store.BGPPeersByVRF
+      required: [vrf, peer_count, up_count, down_count, peers]
+      properties:
+        vrf:
+          type: string
+        peer_count:
+          type: integer
+        up_count:
+          type: integer
+        down_count:
+          type: integer
+        peers:
+          type: array
+          items:
+            $ref: "#/components/schemas/BGPPeerRow"
+    CustomService:
+      type: object
+      x-go-type: internal/settings.CustomService
+      required: [id, proto, port_lo, port_hi, name, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        proto:
+          type: string
+        port_lo:
+          type: integer
+        port_hi:
+          type: integer
+        name:
+          type: string
+        description:
+          type: string
+        group:
+          type: string
+        owner:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    CustomServiceInput:
+      type: object
+      description: "Request body form of CustomService: the same properties, none required by the decoder. id is taken from the path when it is a UUID."
+      properties:
+        id:
+          type: string
+          format: uuid
+        proto:
+          type: string
+        port_lo:
+          type: integer
+        port_hi:
+          type: integer
+        name:
+          type: string
+        description:
+          type: string
+        group:
+          type: string
+        owner:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    DNSResult:
+      type: object
+      x-go-type: internal/rdns.Result
+      required: [ip, hostname, skipped, at]
+      properties:
+        ip:
+          type: string
+        hostname:
+          type: string
+        err:
+          type: string
+        skipped:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+    Device:
+      type: object
+      x-go-type: internal/store.Device
+      required:
+        - exporter
+        - sys_name
+        - sys_location
+        - sys_object_id
+        - sys_descr
+        - flows
+        - bytes
+        - packets
+        - first_seen
+        - last_seen
+        - iface_count
+        - last_walked
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        sys_location:
+          type: string
+        sys_object_id:
+          type: string
+        sys_descr:
+          type: string
+        flows:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        first_seen:
+          type: string
+          format: date-time
+        last_seen:
+          type: string
+          format: date-time
+        iface_count:
+          type: integer
+          format: int64
+        last_walked:
+          type: string
+          format: date-time
+        last_heard:
+          type: string
+          format: date-time
+          nullable: true
+    DeviceInventory:
+      type: object
+      x-go-type: internal/store.DeviceInventory
+      required:
+        - polled_at
+        - exporter
+        - sys_descr
+        - sys_object_id
+        - sys_uptime_ms
+        - sys_name
+        - sys_location
+        - sys_contact
+        - iface_count
+        - poll_duration_ms
+        - poll_status
+        - snmp_version
+        - interfaces
+      properties:
+        polled_at:
+          type: string
+          format: date-time
+        exporter:
+          type: string
+        sys_descr:
+          type: string
+        sys_object_id:
+          type: string
+        sys_uptime_ms:
+          type: integer
+          format: int64
+        sys_name:
+          type: string
+        sys_location:
+          type: string
+        sys_contact:
+          type: string
+        iface_count:
+          type: integer
+        poll_duration_ms:
+          type: integer
+        poll_status:
+          type: string
+        snmp_version:
+          type: string
+        interfaces:
+          type: array
+          items:
+            $ref: "#/components/schemas/SNMPInterface"
+    DeviceResource:
+      type: object
+      x-go-type: internal/store.DeviceResource
+      required:
+        - kind
+        - component
+        - source
+        - latest_ts
+        - latest_percent
+        - latest_bytes
+        - max_bytes
+        - latest_numeric
+        - unit
+        - points
+      properties:
+        kind:
+          type: string
+        component:
+          type: string
+        source:
+          type: string
+        latest_ts:
+          type: string
+          format: date-time
+        latest_percent:
+          type: number
+        latest_bytes:
+          type: integer
+          format: int64
+        max_bytes:
+          type: integer
+          format: int64
+        latest_numeric:
+          type: number
+        unit:
+          type: string
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/DeviceResourcePoint"
+    DeviceResourcePoint:
+      type: object
+      x-go-type: internal/store.DeviceResourcePoint
+      required: [ts, value_percent, value_numeric]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        value_percent:
+          type: number
+        value_numeric:
+          type: number
+    DiscoveredDecisionResponse:
+      type: object
+      required: [decision, ok, failed, results]
+      properties:
+        decision:
+          type: string
+          enum: [added, ignored, cleared]
+        ok:
+          type: integer
+          description: Addresses the decision was recorded for.
+        failed:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiscoveredDecisionResult"
+    DiscoveredDecisionResult:
+      type: object
+      x-go-type: cmd/api.discoveredResult
+      required: [exporter, ok]
+      properties:
+        exporter:
+          type: string
+        ok:
+          type: boolean
+        error:
+          type: string
+    DiscoveredPage:
+      type: object
+      x-go-type: internal/store.DiscoveredPage
+      required: [mode, state, rows, total, pending_total, ignored_total, limit, offset]
+      properties:
+        mode:
+          type: string
+        state:
+          type: string
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiscoveredSender"
+        total:
+          type: integer
+          format: int64
+        pending_total:
+          type: integer
+          format: int64
+        ignored_total:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+        offset:
+          type: integer
+    DiscoveredSender:
+      type: object
+      x-go-type: internal/store.DiscoveredSender
+      required: [exporter, state, sources, last_heard, flows_5m]
+      properties:
+        exporter:
+          type: string
+        state:
+          type: string
+        sources:
+          type: array
+          items:
+            type: string
+        last_heard:
+          type: string
+          format: date-time
+          nullable: true
+        flows_5m:
+          type: integer
+          format: int64
+        decided_by:
+          type: string
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+    EffectiveRule:
+      type: object
+      x-go-type: internal/alerteng.EffectiveRule
+      required: [rule_id, enabled, severity, params]
+      properties:
+        rule_id:
+          type: string
+        enabled:
+          type: boolean
+        severity:
+          type: string
+        params:
+          type: object
+          additionalProperties: {}
+    Entry:
+      type: object
+      x-go-type: internal/services.Entry
+      required: [name, proto, port, source]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        proto:
+          type: string
+        port:
+          type: integer
+        port_lo:
+          type: integer
+        port_hi:
+          type: integer
+        group:
+          type: string
+        source:
+          type: string
+        frequency:
+          type: number
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: What went wrong.
+    ExporterHealthRow:
+      type: object
+      x-go-type: internal/store.ExporterHealthRow
+      required: [exporter, sys_name, source, datagrams, seq_gaps, loss_pct, last_seen]
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        source:
+          type: string
+        datagrams:
+          type: integer
+          format: int64
+        seq_gaps:
+          type: integer
+          format: int64
+        loss_pct:
+          type: number
+        last_seen:
+          type: string
+          format: date-time
+    FlagsBucket:
+      type: object
+      x-go-type: internal/store.FlagsBucket
+      required: [ts, syn, syn_ack, fin, rst, ack_only, psh, urg, total]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        syn:
+          type: integer
+          format: int64
+        syn_ack:
+          type: integer
+          format: int64
+        fin:
+          type: integer
+          format: int64
+        rst:
+          type: integer
+          format: int64
+        ack_only:
+          type: integer
+          format: int64
+        psh:
+          type: integer
+          format: int64
+        urg:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+    Flow:
+      type: object
+      x-go-type: internal/store.RecentFlow
+      required:
+        - observed
+        - exporter
+        - exporter_name
+        - src_addr
+        - dst_addr
+        - src_port
+        - dst_port
+        - proto
+        - bytes
+        - packets
+        - input_ifindex
+        - output_ifindex
+        - src_as
+        - dst_as
+        - tcp_flags
+        - source
+        - sampling_rate
+      properties:
+        observed:
+          type: string
+          format: date-time
+        exporter:
+          type: string
+        exporter_name:
+          type: string
+        src_addr:
+          type: string
+        dst_addr:
+          type: string
+        src_port:
+          type: integer
+        dst_port:
+          type: integer
+        proto:
+          type: integer
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        input_ifindex:
+          type: integer
+        output_ifindex:
+          type: integer
+        src_as:
+          type: integer
+        dst_as:
+          type: integer
+        tcp_flags:
+          type: integer
+        source:
+          type: string
+        sampling_rate:
+          type: integer
+    FlowTimeseriesPoint:
+      type: object
+      x-go-type: internal/store.FlowTimeseriesPoint
+      required: [ts, bytes, packets, flows]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    InterfaceRow:
+      type: object
+      x-go-type: internal/store.InterfaceRow
+      required:
+        - exporter
+        - sys_name
+        - ifindex
+        - if_descr
+        - if_alias
+        - last_seen
+        - in_bps_latest
+        - out_bps_latest
+        - in_bps_peak
+        - out_bps_peak
+        - source
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        ifindex:
+          type: integer
+        if_descr:
+          type: string
+        if_alias:
+          type: string
+        last_seen:
+          type: string
+          format: date-time
+        in_bps_latest:
+          type: integer
+          format: int64
+        out_bps_latest:
+          type: integer
+          format: int64
+        in_bps_peak:
+          type: integer
+          format: int64
+        out_bps_peak:
+          type: integer
+          format: int64
+        source:
+          type: string
+    InterfaceTimeseries:
+      type: object
+      x-go-type: internal/store.InterfaceTimeseries
+      required: [exporter, sys_name, ifindex, if_descr, if_alias, window_seconds, source, points]
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        ifindex:
+          type: integer
+        if_descr:
+          type: string
+        if_alias:
+          type: string
+        window_seconds:
+          type: integer
+        source:
+          type: string
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/InterfaceTimeseriesPt"
+    InterfaceTimeseriesPt:
+      type: object
+      x-go-type: internal/store.InterfaceTimeseriesPt
+      required: [ts, in_bps, out_bps]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        in_bps:
+          type: integer
+          format: int64
+        out_bps:
+          type: integer
+          format: int64
+    NeighborRow:
+      type: object
+      x-go-type: internal/store.NeighborRow
+      required:
+        - last_seen
+        - first_seen
+        - local_exporter
+        - local_ifindex
+        - local_port_name
+        - discovery_proto
+        - remote_chassis_id
+        - remote_sys_name
+        - remote_sys_desc
+        - remote_port_id
+        - remote_capabilities
+        - remote_management_addr
+      properties:
+        last_seen:
+          type: string
+          format: date-time
+        first_seen:
+          type: string
+          format: date-time
+        local_exporter:
+          type: string
+        local_ifindex:
+          type: integer
+        local_port_name:
+          type: string
+        discovery_proto:
+          type: string
+        remote_chassis_id:
+          type: string
+        remote_sys_name:
+          type: string
+        remote_sys_desc:
+          type: string
+        remote_port_id:
+          type: string
+        remote_capabilities:
+          type: string
+        remote_management_addr:
+          type: string
+    OIDCConfig:
+      type: object
+      x-go-type: internal/settings.OIDCConfig
+      required: [enabled, has_secret, updated_at, login_flow_status]
+      properties:
+        enabled:
+          type: boolean
+        issuer:
+          type: string
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        has_secret:
+          type: boolean
+        redirect_uri:
+          type: string
+        scopes:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        login_flow_status:
+          type: string
+    OIDCConfigInput:
+      type: object
+      description: "Request body form of OIDCConfig: the same properties, none required by the decoder."
+      properties:
+        enabled:
+          type: boolean
+        issuer:
+          type: string
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        has_secret:
+          type: boolean
+        redirect_uri:
+          type: string
+        scopes:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        login_flow_status:
+          type: string
+    OkExporter:
+      type: object
+      required: [ok, exporter]
+      properties:
+        ok:
+          type: boolean
+        exporter:
+          type: string
+    OkId:
+      type: object
+      required: [ok, id]
+      properties:
+        ok:
+          type: boolean
+        id:
+          type: string
+    RuleParamSpec:
+      type: object
+      required: [name, kind, default, min, max]
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [int, float]
+        default:
+          type: number
+        min:
+          type: number
+        max:
+          type: number
+    SNMPCredential:
+      type: object
+      x-go-type: internal/snmpx.Credential
+      required: [exporter, version, port, interval_sec, updated_at, has_community, has_auth_pass, has_priv_pass]
+      properties:
+        exporter:
+          type: string
+        profile_id:
+          type: string
+        version:
+          type: string
+        port:
+          type: integer
+        interval_sec:
+          type: integer
+        community:
+          type: string
+        v3_username:
+          type: string
+        v3_auth_proto:
+          type: string
+        v3_auth_pass:
+          type: string
+        v3_priv_proto:
+          type: string
+        v3_priv_pass:
+          type: string
+        v3_context:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        has_community:
+          type: boolean
+        has_auth_pass:
+          type: boolean
+        has_priv_pass:
+          type: boolean
+    SNMPCredentialInput:
+      type: object
+      description: "Request body form of SNMPCredential: the same properties, none required by the decoder. exporter is taken from the path. An empty community, v3_auth_pass or v3_priv_pass keeps the stored secret."
+      properties:
+        exporter:
+          type: string
+        profile_id:
+          type: string
+        version:
+          type: string
+        port:
+          type: integer
+        interval_sec:
+          type: integer
+        community:
+          type: string
+        v3_username:
+          type: string
+        v3_auth_proto:
+          type: string
+        v3_auth_pass:
+          type: string
+        v3_priv_proto:
+          type: string
+        v3_priv_pass:
+          type: string
+        v3_context:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        has_community:
+          type: boolean
+        has_auth_pass:
+          type: boolean
+        has_priv_pass:
+          type: boolean
+    SNMPInterface:
+      type: object
+      x-go-type: internal/store.SNMPInterface
+      required:
+        - ifindex
+        - if_descr
+        - if_alias
+        - if_type
+        - if_speed_bps
+        - if_mtu
+        - admin_status
+        - oper_status
+        - in_errors
+        - out_errors
+        - in_discards
+        - out_discards
+      properties:
+        ifindex:
+          type: integer
+        if_descr:
+          type: string
+        if_alias:
+          type: string
+        if_type:
+          type: integer
+        if_speed_bps:
+          type: integer
+          format: int64
+        if_mtu:
+          type: integer
+        admin_status:
+          type: string
+        oper_status:
+          type: string
+        in_errors:
+          type: integer
+          format: int64
+        out_errors:
+          type: integer
+          format: int64
+        in_discards:
+          type: integer
+          format: int64
+        out_discards:
+          type: integer
+          format: int64
+    SNMPProfile:
+      type: object
+      x-go-type: internal/snmpx.Profile
+      required:
+        - id
+        - name
+        - version
+        - port
+        - interval_sec
+        - use_for_discovery
+        - discovery_priority
+        - updated_at
+        - has_community
+        - has_auth_pass
+        - has_priv_pass
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        port:
+          type: integer
+        interval_sec:
+          type: integer
+        community:
+          type: string
+        v3_username:
+          type: string
+        v3_auth_proto:
+          type: string
+        v3_auth_pass:
+          type: string
+        v3_priv_proto:
+          type: string
+        v3_priv_pass:
+          type: string
+        v3_context:
+          type: string
+        use_for_discovery:
+          type: boolean
+        discovery_priority:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        has_community:
+          type: boolean
+        has_auth_pass:
+          type: boolean
+        has_priv_pass:
+          type: boolean
+    SNMPProfileInput:
+      type: object
+      description: "Request body form of SNMPProfile: the same properties, none required by the decoder. id is taken from the path when there is one, else generated when empty. An empty community, v3_auth_pass or v3_priv_pass keeps the stored secret."
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        port:
+          type: integer
+        interval_sec:
+          type: integer
+        community:
+          type: string
+        v3_username:
+          type: string
+        v3_auth_proto:
+          type: string
+        v3_auth_pass:
+          type: string
+        v3_priv_proto:
+          type: string
+        v3_priv_pass:
+          type: string
+        v3_context:
+          type: string
+        use_for_discovery:
+          type: boolean
+        discovery_priority:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        has_community:
+          type: boolean
+        has_auth_pass:
+          type: boolean
+        has_priv_pass:
+          type: boolean
+    SNMPScanResult:
+      type: object
+      x-go-type: internal/snmpx.ScanResult
+      required: [ip, matched]
+      properties:
+        ip:
+          type: string
+        matched:
+          type: boolean
+        silent:
+          type: boolean
+        sys_name:
+          type: string
+        sys_descr:
+          type: string
+        error:
+          type: string
+    ScanJob:
+      type: object
+      description: Snapshot of an in-memory SNMP discovery scan (scanJob.snapshot in cmd/api/handlers_snmp.go).
+      required: [id, profile_id, range, state, total, probed, matched, rejected, silent, started_at, results]
+      properties:
+        id:
+          type: string
+        profile_id:
+          type: string
+        range:
+          type: string
+        state:
+          type: string
+          enum: [running, done, cancelled]
+        total:
+          type: integer
+          description: Addresses in the range.
+        probed:
+          type: integer
+        matched:
+          type: integer
+        rejected:
+          type: integer
+        silent:
+          type: integer
+        started_at:
+          type: string
+          format: date-time
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SNMPScanResult"
+        finished_at:
+          type: string
+          format: date-time
+          description: Present once the scan has finished or been cancelled.
+    ScopeSelector:
+      type: object
+      x-go-type: internal/settings.ScopeSelector
+      properties:
+        exporters:
+          type: array
+          items:
+            type: string
+        exporter_cidrs:
+          type: array
+          items:
+            type: string
+        exporter_labels:
+          type: object
+          additionalProperties:
+            type: string
+        ifindex:
+          type: array
+          items:
+            type: integer
+        ifname_glob:
+          type: string
+        bgp_peers:
+          type: array
+          items:
+            type: string
+        asn_remote:
+          type: array
+          items:
+            type: integer
+        vrfs:
+          type: array
+          items:
+            type: string
+    SearchDevice:
+      type: object
+      x-go-type: internal/store.SearchDevice
+      required: [exporter, sys_name]
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        last_heard:
+          type: string
+          format: date-time
+          nullable: true
+    SearchInterface:
+      type: object
+      x-go-type: internal/store.SearchInterface
+      required: [exporter, sys_name, ifindex, if_descr, if_alias]
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        ifindex:
+          type: integer
+        if_descr:
+          type: string
+        if_alias:
+          type: string
+    ServiceLibraryRow:
+      type: object
+      required: [name, proto, port, source, multi]
+      properties:
+        name:
+          type: string
+        proto:
+          type: string
+        port:
+          type: integer
+        description:
+          type: string
+        source:
+          type: string
+          enum: [nmap, iana, both, custom]
+        multi:
+          type: boolean
+        frequency:
+          type: number
+    ServiceResult:
+      type: object
+      x-go-type: internal/services.Result
+      required: [found, primary, multi]
+      properties:
+        found:
+          type: boolean
+        primary:
+          $ref: "#/components/schemas/Entry"
+        alternatives:
+          type: array
+          items:
+            $ref: "#/components/schemas/Entry"
+        multi:
+          type: boolean
+    SourceBreakdown:
+      type: object
+      x-go-type: internal/store.SourceBreakdown
+      required: [source, flows, bytes, packets, exporters]
+      properties:
+        source:
+          type: string
+        flows:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        exporters:
+          type: integer
+          format: int64
+    StorageHealth:
+      type: object
+      x-go-type: internal/store.StorageHealth
+      required:
+        - insert_lag_seconds
+        - rows_per_sec_recent
+        - rows_last_60s
+        - newest_observed
+        - oldest_observed
+        - flows_rows_estimate
+        - iface_counter_samples_rows_estimate
+        - device_inventory_rows_estimate
+        - server_time
+      properties:
+        insert_lag_seconds:
+          type: number
+        rows_per_sec_recent:
+          type: number
+        rows_last_60s:
+          type: integer
+          format: int64
+        newest_observed:
+          type: string
+          format: date-time
+        oldest_observed:
+          type: string
+          format: date-time
+        flows_rows_estimate:
+          type: integer
+          format: int64
+        iface_counter_samples_rows_estimate:
+          type: integer
+          format: int64
+        device_inventory_rows_estimate:
+          type: integer
+          format: int64
+        server_time:
+          type: string
+          format: date-time
+        flows_ttl_days:
+          type: integer
+    Summary:
+      type: object
+      x-go-type: internal/store.Summary
+      required: [window, flows, bytes, packets, exporters, newest, oldest]
+      properties:
+        window:
+          type: integer
+          format: int64
+          description: nanoseconds
+        flows:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        exporters:
+          type: integer
+          format: int64
+        newest:
+          type: string
+          format: date-time
+        oldest:
+          type: string
+          format: date-time
+    TopASN:
+      type: object
+      x-go-type: internal/store.TopASN
+      required: [src_as, dst_as, bytes, packets, flows]
+      properties:
+        src_as:
+          type: integer
+        dst_as:
+          type: integer
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    TopConversation:
+      type: object
+      x-go-type: internal/store.TopConversation
+      required: [src_addr, dst_addr, src_port, dst_port, proto, bytes, packets, flows, last_seen]
+      properties:
+        src_addr:
+          type: string
+        dst_addr:
+          type: string
+        src_port:
+          type: integer
+        dst_port:
+          type: integer
+        proto:
+          type: integer
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+        last_seen:
+          type: string
+          format: date-time
+    TopInterface:
+      type: object
+      x-go-type: internal/store.TopInterface
+      required:
+        - exporter
+        - sys_name
+        - ifindex
+        - if_descr
+        - if_alias
+        - in_bytes
+        - out_bytes
+        - in_packets
+        - out_packets
+        - in_flows
+        - out_flows
+        - bytes
+        - packets
+        - flows
+      properties:
+        exporter:
+          type: string
+        sys_name:
+          type: string
+        ifindex:
+          type: integer
+        if_descr:
+          type: string
+        if_alias:
+          type: string
+        in_bytes:
+          type: integer
+          format: int64
+        out_bytes:
+          type: integer
+          format: int64
+        in_packets:
+          type: integer
+          format: int64
+        out_packets:
+          type: integer
+          format: int64
+        in_flows:
+          type: integer
+          format: int64
+        out_flows:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    TopProtocol:
+      type: object
+      x-go-type: internal/store.TopProtocol
+      required: [proto, bytes, packets, flows]
+      properties:
+        proto:
+          type: integer
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    TopService:
+      type: object
+      x-go-type: internal/store.TopService
+      required: [dst_port, proto, bytes, packets, flows]
+      properties:
+        dst_port:
+          type: integer
+        proto:
+          type: integer
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    TopTalker:
+      type: object
+      x-go-type: internal/store.TopTalker
+      required: [src_addr, dst_addr, bytes, packets, flows]
+      properties:
+        src_addr:
+          type: string
+        dst_addr:
+          type: string
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+    TopologyEdge:
+      type: object
+      x-go-type: internal/store.TopologyEdge
+      required: [id, source, target, source_port, target_port, discovery_proto, last_seen]
+      properties:
+        id:
+          type: string
+        source:
+          type: string
+        target:
+          type: string
+        source_port:
+          type: string
+        target_port:
+          type: string
+        discovery_proto:
+          type: string
+        last_seen:
+          type: string
+    TopologyNode:
+      type: object
+      x-go-type: internal/store.TopologyNode
+      required: [id, label, address, sys_descr, sys_location, capabilities, discovered, reachable, last_seen]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        address:
+          type: string
+        sys_descr:
+          type: string
+        sys_location:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        discovered:
+          type: boolean
+        reachable:
+          type: boolean
+        last_seen:
+          type: string
+    TopologyResponse:
+      type: object
+      x-go-type: internal/store.TopologyResponse
+      required: [nodes, edges]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/TopologyNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/TopologyEdge"
+    Webhook:
+      type: object
+      x-go-type: internal/settings.Webhook
+      required: [id, name, kind, url, has_secret, enabled, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        kind:
+          type: string
+        url:
+          type: string
+        secret:
+          type: string
+        has_secret:
+          type: boolean
+        header_template:
+          type: object
+          additionalProperties:
+            type: string
+        enabled:
+          type: boolean
+        severity_filter:
+          type: array
+          items:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    WebhookInput:
+      type: object
+      description: "Request body form of Webhook: the same properties, none required by the decoder. id is taken from the path when it is a UUID."
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        kind:
+          type: string
+        url:
+          type: string
+        secret:
+          type: string
+        has_secret:
+          type: boolean
+        header_template:
+          type: object
+          additionalProperties:
+            type: string
+        enabled:
+          type: boolean
+        severity_filter:
+          type: array
+          items:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+    WebhookTestResult:
+      type: object
+      x-go-type: internal/notifier.TestResult
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        skipped:
+          type: boolean
+        reason:
+          type: string
+        http_status:
+          type: integer
+        duration_ms:
+          type: integer
+          format: int64
+        error:
+          type: string

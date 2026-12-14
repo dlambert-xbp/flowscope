@@ -280,7 +280,7 @@ To report a vulnerability, follow [SECURITY.md](SECURITY.md) rather than opening
 
 ## REST API
 
-Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and flow and timeseries endpoints also accept `?ifindex=<n>`. Routes are registered in [`cmd/api/main.go`](cmd/api/main.go). An OpenAPI spec is planned ([#80](https://github.com/dlambert-xbp/flowscope/issues/80)).
+Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and flow and timeseries endpoints also accept `?ifindex=<n>`. Routes are registered in [`cmd/api/main.go`](cmd/api/main.go) and described in [`api/openapi.yaml`](api/openapi.yaml); the `TestOpenAPIContract` unit test fails when the two list different routes. A TypeScript client generated from the spec is still to come ([#80](https://github.com/dlambert-xbp/flowscope/issues/80)).
 
 | Group | Endpoints |
 |---|---|
@@ -382,7 +382,7 @@ Workflows run on every pull request and on pushes to `main`.
 | [#77](https://github.com/dlambert-xbp/flowscope/issues/77) | Choose and add a license |
 | [#78](https://github.com/dlambert-xbp/flowscope/issues/78) | Fail-closed API auth; resolve the auth token through `internal/secrets` |
 | [#79](https://github.com/dlambert-xbp/flowscope/issues/79) | Prove the Helm chart on a cluster (kind / AKS smoke test) |
-| [#80](https://github.com/dlambert-xbp/flowscope/issues/80) | OpenAPI spec, generated TypeScript client and contract test |
+| [#80](https://github.com/dlambert-xbp/flowscope/issues/80) | TypeScript client generated from the OpenAPI spec (the spec and its contract test exist) |
 | [#82](https://github.com/dlambert-xbp/flowscope/issues/82) | Build and sign the `web` image in CI |
 | [#83](https://github.com/dlambert-xbp/flowscope/issues/83) | Bring CLAUDE.md, BUILD.md and TASKS.md up to date |
 | [#84](https://github.com/dlambert-xbp/flowscope/issues/84) | WebSocket live stream (`/api/stream`) |
