@@ -1,7 +1,10 @@
-# Container CI — build (+ sign + push on main / tag) for every cmd/<svc>
-# that ships a Dockerfile today.
+# Container CI — build (+ sign + push on main / tag) for every image the
+# repo ships a Dockerfile for today.
 #
-# Services with Dockerfiles on disk: alert, api, ingest, init, snmp.
+# Go services with Dockerfiles on disk: alert, api, ingest, init, snmp
+# (cmd/<svc>/Dockerfile, built with the repo root as context).
+# SPA: web (web/Dockerfile, built with web/ as context — the same
+# context docker-compose.yml uses).
 # (`cmd/synth` is a test tool; `cmd/gnmi` doesn't exist yet — when its
 # Dockerfile lands, add it to the matrix here.)
 #
@@ -39,10 +42,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep this list in sync with cmd/*/Dockerfile on disk. Adding
-        # a new service binary means adding it here + a Helm template
-        # entry (CLAUDE.md "Adding a new Go binary" rule).
-        service: [alert, api, ingest, init, snmp]
+        # Keep this list in sync with cmd/*/Dockerfile and web/Dockerfile
+        # on disk. Adding a new service binary means adding it here + a
+        # Helm template entry (CLAUDE.md "Adding a new Go binary" rule).
+        #
+        # Each entry names its own build context and Dockerfile: the Go
+        # services build from the repo root, the SPA from web/. `service`
+        # also names the image (flowscope-<service>) and the cache scope.
+        include:
+          - service: alert
+            context: .
+            dockerfile: cmd/alert/Dockerfile
+          - service: api
+            context: .
+            dockerfile: cmd/api/Dockerfile
+          - service: ingest
+            context: .
+            dockerfile: cmd/ingest/Dockerfile
+          - service: init
+            context: .
+            dockerfile: cmd/init/Dockerfile
+          - service: snmp
+            context: .
+            dockerfile: cmd/snmp/Dockerfile
+          - service: web
+            context: web
+            dockerfile: web/Dockerfile
     env:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository_owner }}/flowscope-${{ matrix.service }}
@@ -88,8 +113,8 @@ jobs:
         id: build
         uses: docker/build-push-action@48aba3b46d1b1fec4febb7c5d0c644b249a11355 # v6.10.0
         with:
-          context: .
-          file: cmd/${{ matrix.service }}/Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
           push: ${{ steps.pushflag.outputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
