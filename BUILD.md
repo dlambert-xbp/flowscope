@@ -19,12 +19,14 @@ Level 3 is the **data tier only**. To run the Go services and the SPA on Kuberne
 Quickest verification that everything compiles and tests pass. No database, no containers.
 
 ```bash
-go build ./...        # compiles cmd/{ingest,api,alert,snmp,synth}
-go test ./...         # 50 tests across record, netflow, sflow, store, obs, snmpx
+go build ./...        # compiles cmd/{alert,api,ingest,init,snmp,synth} and every internal package
+go test ./...         # unit tests: roughly 400 Test functions across cmd/api, cmd/ingest and internal/
 go vet ./...          # static analysis
 ```
 
-Outputs five binaries (`ingest`, `api`, `alert`, `snmp`, `synth`, `.exe` on Windows) in the repo root.
+`go build ./...` only proves that everything compiles; it writes no binaries. To get one, build a single command, for example `go build -o bin/ingest ./cmd/ingest` (`bin/` is gitignored).
+
+Roughly 100 more Test functions carry the `integration` build tag and start ClickHouse in Docker through testcontainers-go; run them with `go test -tags=integration ./...` (see [test/integration/README.md](test/integration/README.md)).
 
 `cmd/ingest` will start without a ClickHouse DSN and run in ring-only mode — useful for parser testing without a database:
 
@@ -41,8 +43,10 @@ FLOWSCOPE_CLICKHOUSE_DSN=clickhouse://flowscope:flowscope@localhost:9000/flowsco
 `cmd/synth` is standalone — it just sends UDP packets and doesn't care whether anything receives them:
 
 ```bash
-go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 5000 --duration 10s
+go run ./cmd/synth --target 127.0.0.1:2055 --rate 5000 --duration 10s
 ```
+
+Put the flags straight after the package path. With a `--` in between, Go stops parsing flags and synth runs on its defaults.
 
 ### React app
 
@@ -75,8 +79,8 @@ flowscope-clickhouse  | <Information> Application: Ready for connections
 flowscope-ingest      | clickhouse migrations applied
 flowscope-ingest      | flowscope ingest started
 flowscope-api         | flowscope api started addr=:8080
-flowscope-alert       | flowscope alert started
-flowscope-snmp        | flowscope snmp started
+flowscope-alert       | alert engine starting
+flowscope-snmp        | snmp service starting
 ```
 
 Exposed ports:
@@ -94,7 +98,7 @@ Exposed ports:
 In a second terminal, drive synthetic traffic:
 
 ```bash
-go run ./cmd/synth -- --target localhost:2055 --rate 5000 --duration 30s
+go run ./cmd/synth --target localhost:2055 --rate 5000 --duration 30s
 ```
 
 Verify rows landed:
@@ -181,10 +185,10 @@ The two static design mocks in [`mock/`](mock/) are historical — they were the
 
 ## What is *not* yet buildable
 
-- **`cmd/gnmi`** — streaming-telemetry ingest (Phase 3 in [VISION.md](VISION.md))
+- **`cmd/gnmi`** — streaming-telemetry ingest (Phase 3 in [VISION.md](VISION.md)). Neither `cmd/gnmi/` nor `internal/gnmix/` is in the tree.
+- **OpenAPI spec and generated TypeScript client** — `api/openapi.yaml` and a `make gen-client` target do not exist (issue #80); the TS client in [web/src/api.ts](web/src/api.ts) is hand-written. The [Makefile](Makefile) has two targets, `help` and `bootstrap-secrets`.
+- **`WS /api/stream`** — no WebSocket route is registered in `cmd/api`; the SPA polls the REST endpoints (issue #84).
 - **Helm chart for AKS, end to end** — [`deploy/helm/flowscope/`](deploy/helm/flowscope/) has templates for every service and renders in CI, but the kind smoke test in its [README](deploy/helm/flowscope/README.md) has not been run and the `web` image is not built in CI
-- **OpenAPI-generated TypeScript client** — [CLAUDE.md](CLAUDE.md) describes `api/openapi.yaml` as the source of truth and `make gen-client` as the regen target, but the spec file and the Makefile target don't exist; the TS client in [web/src/api.ts](web/src/api.ts) is hand-written
-- **`internal/secrets`** — Key Vault / file / env loader is described in [CLAUDE.md](CLAUDE.md) but not yet implemented; `FLOWSCOPE_SNMP_KEY` is read directly from the env today
-- **GitHub Actions workflow files** — [`.github/workflows/`](.github/workflows/) is empty; `go test -race`, `golangci-lint`, `vitest`, `playwright`, `helm lint`, and container build + sign are intended gates but nothing enforces them
+- **Golden-pcap parser tests** — there are no captured pcaps in the tree; the NetFlow and sFlow parser tests build their packets in code (`internal/netflow/*_test.go`, `internal/sflow/parse_test.go`).
 
 The full open-tasks list is in [TASKS.md](TASKS.md).

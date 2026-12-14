@@ -6,10 +6,10 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 
 ## Stack at a glance
 
-- **Backend services**: Go 1.25+ — `ingest`, `api`, `alert`, `snmp`, `gnmi`. One module, multiple internal packages, multiple binaries built from `cmd/<service>/main.go`.
-- **Frontend**: React 19 + TypeScript + Vite. Tailwind + shadcn/ui + TanStack Query + Recharts + react-flow. Lives in `web/`.
+- **Backend services**: Go 1.25+ — `ingest`, `api`, `alert`, `snmp`, plus the one-shot `init` job and the `synth` traffic generator. `gnmi` is planned (VISION.md Phase 3) and not in the tree yet. One module, multiple internal packages, multiple binaries built from `cmd/<service>/main.go`.
+- **Frontend**: React 19 + TypeScript + Vite. Tailwind + TanStack Query + uPlot. Lives in `web/`.
 - **Storage**: ClickHouse (warm + cold via TTL tiering). In-process Go ring buffer per ingest replica for sub-second hot views.
-- **Deployment**: Helm chart targeting AKS or Azure Container Apps. Bicep/Terraform module for the Azure substrate (LB, AKS, ClickHouse, Key Vault).
+- **Deployment**: Helm chart targeting AKS or Azure Container Apps, and a docker compose stack for single-host installs. Bicep for the Azure substrate — today that is the ClickHouse VM only (`deploy/infra/`).
 - **Auth**: API token via `X-Auth-Token` (Phase 1) → OIDC/Entra ID (Phase 2). Master keys read from Azure Key Vault via Workload Identity, never from env vars in prod.
 
 ## Repository layout
@@ -21,30 +21,46 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 │   ├── api/
 │   ├── alert/
 │   ├── snmp/
-│   └── gnmi/
+│   ├── init/                     # One-shot job: schema migrations + retention TTLs
+│   └── synth/                    # Synthetic NetFlow v5 / sFlow v5 generator (dev only, no image)
 ├── internal/                     # Shared Go packages, not importable externally
-│   ├── record/                   # Canonical flow record + Emit fan-out
+│   ├── record/                   # Canonical flow record + Emit fan-out, hot ring
 │   ├── netflow/                  # v5/v9/IPFIX parsers, template cache
 │   ├── sflow/                    # sFlow v5 parser (flow + counter samples)
-│   ├── store/                    # ClickHouse client, schema migrations, batchers
-│   ├── snmpx/                    # gosnmp wrapper, encrypted credential store
-│   ├── gnmix/                    # openconfig/gnmic wrapper, subscription manager
-│   ├── alerteng/                 # Rule evaluation, dedup, grouping, channels
+│   ├── seqtrack/                 # Per-exporter datagram sequence tracking (ingest loss)
+│   ├── store/                    # ClickHouse client, schema migrations, batchers, queries
+│   ├── settings/                 # Typed accessors for the settings tables
+│   ├── snmpx/                    # gosnmp wrapper, scheduler, encrypted credential store
+│   ├── alerteng/                 # Rule evaluation, templates and instances
+│   ├── notifier/                 # Webhook dispatcher and formatters
+│   ├── leaderlease/              # ClickHouse-backed leader lease used by alert
+│   ├── authz/                    # X-Auth-Token / session middleware
+│   ├── oidc/                     # OIDC auth-code + PKCE login
+│   ├── sessionsign/              # Signed session cookies
+│   ├── audit/                    # Append-only audit ledger (audit_events)
+│   ├── rdns/                     # Cached reverse-DNS resolver
+│   ├── services/                 # (proto, port) → service name lookup
 │   ├── secrets/                  # Key Vault / file / env loader, single interface
-│   └── obs/                      # Prometheus metrics, structured logging helpers
-├── api/openapi.yaml              # Source of truth for the REST contract
+│   └── obs/                      # Prometheus metrics, health, /metrics server
 ├── web/                          # React SPA (Vite project)
-│   ├── src/
+│   ├── src/                      # src/api.ts is the hand-written API client
+│   ├── playwright/               # Playwright specs
 │   ├── package.json
 │   └── vite.config.ts
 ├── deploy/
-│   ├── helm/flowscope/           # Helm chart published per release
-│   └── infra/                    # Bicep or Terraform for Azure substrate
+│   ├── helm/flowscope/           # Helm chart
+│   ├── compose/                  # Rollout script for compose installs
+│   ├── ci/                       # Compose override used by the Playwright CI job
+│   ├── clickhouse/               # ClickHouse user config mounted by compose
+│   └── infra/                    # Bicep + cloud-init for the ClickHouse VM
 ├── test/
-│   ├── golden/                   # Captured pcaps + expected records, per parser
-│   └── e2e/                      # Playwright specs
+│   └── integration/              # Shared helpers for integration-tagged tests (testcontainers ClickHouse)
+├── docker-compose.yml
+├── Makefile                      # help, bootstrap-secrets
 └── go.mod
 ```
+
+Not in the tree yet: `cmd/gnmi/` and `internal/gnmix/` (gNMI ingest, planned), `api/openapi.yaml` and a generated TS client (issue #80), and `test/golden/` (no captured pcaps; parser tests build their packets in code, next to the parser in `internal/netflow/*_test.go` and `internal/sflow/parse_test.go`). Integration tests sit next to the package under test in `*_integration_test.go` files behind the `integration` build tag.
 
 ## Commands
 
@@ -52,7 +68,7 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 # Backend
 go build ./...                              # Compile all binaries
 go test -race ./...                         # Unit tests with race detector (required before merge)
-go test -race -tags=integration ./...       # Integration tests (hit a local ClickHouse)
+go test -race -tags=integration ./...       # Integration tests (start ClickHouse in Docker via testcontainers)
 golangci-lint run                           # Lint
 go run ./cmd/ingest                         # Run ingest locally
 go run ./cmd/api                            # Run api locally
@@ -60,28 +76,28 @@ go run ./cmd/api                            # Run api locally
 # Frontend
 cd web && npm install
 cd web && npm run dev                       # Vite dev server with HMR
-cd web && npm run build                     # Production bundle
-cd web && npm run typecheck
-cd web && npm run lint
-cd web && npm run test                      # Vitest
-cd web && npm run e2e                       # Playwright (requires backend running)
+cd web && npm run build                     # tsc --noEmit, then the production bundle
+cd web && npm run typecheck                 # tsc --noEmit
+cd web && npm run lint                      # tsc --noEmit (same check today)
+cd web && npm run test                      # Vitest unit tests (src/**/*.test.ts[x])
+cd web && npm run e2e:install               # First-time: Playwright Chromium
+cd web && npm run e2e                       # Playwright (requires the compose stack running)
 
 # Local stack via docker compose (ClickHouse + all services)
 make bootstrap-secrets                      # First-time: creates ./secrets/snmp_master
 docker compose up --build
 
-# OpenAPI client regen (after editing api/openapi.yaml)
-make gen-client                             # → web/src/api/generated/
-
 # Helm chart smoke test
 helm lint deploy/helm/flowscope
 helm template deploy/helm/flowscope > /tmp/rendered.yaml
 
-# Synthetic traffic
-go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 50000 --duration 60s
+# Synthetic traffic (no `--` before the flags: Go's flag parsing stops at it and synth runs on its defaults)
+go run ./cmd/synth --target 127.0.0.1:2055 --rate 50000 --duration 60s
 ```
 
-CI gates (every PR): `go test -race`, `golangci-lint`, `vitest`, `playwright` against an ephemeral compose stack, `helm lint`, container image build + sign.
+Not available yet: `make gen-client` (issue #80).
+
+CI gates (every PR): `go vet`, `go test -race`, `golangci-lint` (new issues only), integration tests, the web typecheck, `vitest` and build, `playwright` against an ephemeral compose stack, `helm lint` + `helm template`, container image build (images are pushed and signed on `main` and tags, not on PRs).
 
 ## Configuration surface
 
@@ -92,16 +108,27 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_NETFLOW_ADDR` | ingest | NetFlow v5/v9/IPFIX UDP listener (default `:2055`) |
 | `FLOWSCOPE_SFLOW_ADDR` | ingest | sFlow v5 UDP listener (default `:6343`) |
 | `FLOWSCOPE_IPFIX_ADDR` | ingest | IPFIX UDP listener (default `:4739`; same handler as NetFlow; `off` disables) |
-| `FLOWSCOPE_METRICS_ADDR` | ingest | `/metrics` + `/health/ingest` listener (default `:9100`) |
+| `FLOWSCOPE_METRICS_ADDR` | ingest, alert, snmp | `/metrics` listener; on ingest also `/health/ingest` (default `:9100` ingest, `:9101` alert, `:9102` snmp) |
 | `FLOWSCOPE_UDP_RCVBUF_BYTES` | ingest | Receive buffer requested per listener socket (default 8 MiB; `0` = kernel default). Capped by the host's `net.core.rmem_max` — ingest logs a warning when it is |
 | `FLOWSCOPE_FLOW_BUFFER_MAX_ROWS` | ingest | Flow rows held in memory while ClickHouse is slow before new ones are dropped and counted (default 250 000) |
 | `FLOWSCOPE_HTTP_ADDR` | api | Listen address (default `:8080`) |
-| `FLOWSCOPE_CLICKHOUSE_DSN` | all | ClickHouse cluster DSN |
+| `FLOWSCOPE_INGEST_HEALTH_URL` | api | Where api fetches ingest health for `/api/health/ingest` (default `http://flowscope-ingest:9100/health/ingest`) |
+| `FLOWSCOPE_CLICKHOUSE_DSN` | all | ClickHouse cluster DSN. Required by api, alert, snmp and init; ingest without it runs ring-only, with no persistence |
 | `FLOWSCOPE_AUTH_TOKEN_REF` | api | Key Vault reference for the API auth token |
-| `FLOWSCOPE_SNMP_KEY_REF` | snmp | Key Vault reference for the SNMP master key |
+| `FLOWSCOPE_SNMP_KEY_REF` | snmp, api, alert | Reference (`env:` / `file:` / `kv:`) to the SNMP master key. api needs it for credential management, alert to decrypt webhook secrets |
+| `FLOWSCOPE_SNMP_KEY` | snmp, api, alert | Deprecated plaintext fallback for `FLOWSCOPE_SNMP_KEY_REF`; logs a warning |
+| `FLOWSCOPE_SESSION_KEY_REF` | api | Reference to the session-cookie signing key; OIDC login is off without it. Separate from the SNMP master key |
+| `FLOWSCOPE_SESSION_KEY` | api | Plaintext fallback for `FLOWSCOPE_SESSION_KEY_REF`; logs a warning |
 | `FLOWSCOPE_LOG_LEVEL` | all | `debug` / `info` / `warn` / `error` |
 | `FLOWSCOPE_SNMP_WORKERS` | snmp | Worker pool size (default 8) |
-| `FLOWSCOPE_SNMP_MOCK` | snmp | `1` to use mock client; build-tag-gated |
+| `FLOWSCOPE_SNMP_MOCK` | snmp | `1` to use the mock client as the fallback when a device has no credential bound |
+| `FLOWSCOPE_SNMP_INTERVAL` | snmp | Default walk interval per device (default `15m`) |
+| `FLOWSCOPE_SNMP_COMMUNITY` | snmp | Legacy cluster-wide v2c community, used when a device has no credential bound (default `public`) |
+| `FLOWSCOPE_ALERT_TICK` | alert | Rule evaluation interval (default `10s`) |
+| `FLOWSCOPE_ALERT_STABILITY` | alert | Alert stability window (default `60s`) |
+| `FLOWSCOPE_NOTIFIER_TICK` | alert | Webhook dispatcher poll interval (default `5s`) |
+| `FLOWSCOPE_ALERT_LEASE_TTL` | alert | Leader lease lifetime (default `30s`) |
+| `FLOWSCOPE_ALERT_LEASE_RENEW` | alert | Leader lease renew interval (default `10s`) |
 
 Site settings live in the `app_settings` table and are edited in Settings → General, not through environment variables. One of them changes what the services do: `new_devices` is `auto` (default: every sender becomes a device as soon as it is heard from) or `approval` (a new sender waits in Devices → Discovered until an operator adds it). Switching to `approval` records every device listed at that moment as added (heard from, walked by SNMP in the last 7 days, or bound to an SNMP credential), in the same request, so nothing disappears. Binding an SNMP credential in approval mode adds the device too.
 
@@ -112,10 +139,10 @@ Site settings live in the `app_settings` table and are edited in Settings → Ge
 ### Concurrency model (Go)
 
 - **`ingest`**: one goroutine per UDP listener that reads, parses and calls `record.Emit`, which writes to (a) the in-process hot ring and (b) the ClickHouse batchers. Loss is bounded and counted, never silent: the kernel's per-socket drops (receive buffer full) are sampled into `flowscope_udp_socket_drops_total`; the batchers never block a listener, and rows they cannot write — buffer at its cap while ClickHouse is slow, or a failed/timed-out insert — are counted in `flowscope_batch_rows_dropped_total{table,reason}`. A listener or metrics server that dies stops the process so the orchestrator restarts it.
-- **`api`**: `net/http` with `chi` for routing, stateless. WebSocket endpoint streams hot-ring updates and Overview metrics. Reads come from ClickHouse with prepared queries and a small per-request cache.
-- **`alert`**: singleton via leader election (using a ClickHouse Keeper lock or equivalent). Single evaluation loop on a ticker; rules are pure functions over query results, idempotent.
-- **`snmp`**: `errgroup`-managed worker pool sized via `FLOWSCOPE_SNMP_WORKERS`. Per-device cadence stored in the `devices` table. In-flight walks deduped by `(exporter, oid)` key.
-- **`gnmi`**: long-lived gRPC streams, one goroutine per subscription, fan-in to a single writer goroutine that emits records via `record.Emit` (same fan-out point as flow ingest).
+- **`api`**: `net/http` with `chi` for routing, stateless. There is no WebSocket endpoint yet — the SPA polls (issue #84). Reads come from ClickHouse with prepared queries and a small per-request cache.
+- **`alert`**: singleton via leader election (a ClickHouse-backed lease, `internal/leaderlease`). Single evaluation loop on a ticker; rules are pure functions over query results, idempotent.
+- **`snmp`**: worker pool (goroutines fed from one job channel) sized via `FLOWSCOPE_SNMP_WORKERS`. Per-device cadence comes from the bound credential's interval, else `FLOWSCOPE_SNMP_INTERVAL`. In-flight walks deduped per exporter.
+- **`gnmi`** (planned, not in the tree): long-lived gRPC streams, one goroutine per subscription, fan-in to a single writer goroutine that emits records via `record.Emit` (same fan-out point as flow ingest).
 
 Shared mutable state across goroutines uses `sync.RWMutex` or channels — never both, never bare globals. Every shared struct has a comment naming the lock that guards it. The race detector runs on every CI invocation.
 
@@ -127,7 +154,7 @@ Every parser (NetFlow v5, NetFlow v9/IPFIX, sFlow v5) produces a canonical `reco
 2. Hands off to the ClickHouse batch writer (`internal/store/batcher.go`), which accumulates and flushes every N records or T milliseconds, whichever comes first.
 3. Updates per-exporter / per-interface counter aggregates used by the Overview tab.
 
-**Asymmetry for sFlow / gNMI counter samples.** Counter samples bypass the flow-derived aggregation path and write directly to `iface_counter_samples` in ClickHouse with absolute octets/packets. The per-interface timeseries endpoint diffs successive counter samples to compute authoritative bytes/sec. When no counter samples exist (NetFlow-only exporters), it falls back to flow-bucketed aggregation and labels the response `"source": "flows"`. This `counters > flows` invariant is non-negotiable — see VISION.md §3.3.
+**Asymmetry for sFlow / gNMI counter samples.** Counter samples bypass the flow-derived aggregation path and write directly to `iface_counter_samples` in ClickHouse with absolute octets/packets. The per-interface timeseries endpoint diffs successive counter samples to compute authoritative bytes/sec. When no counter samples exist (NetFlow-only exporters), it falls back to flow-bucketed aggregation and labels the response `"source": "flows"` (the fallback is not implemented yet: the endpoint always answers `"source": "counters"`). This `counters > flows` invariant is non-negotiable — see VISION.md §3.3.
 
 ### Which senders are devices (the Discovered inbox)
 
@@ -139,7 +166,7 @@ Operator decisions about a sender are appended to `device_decisions` (`added`, `
 
 ### NetFlow v9 / IPFIX templates
 
-Templates are stored per ingest replica in `internal/netflow.TemplateCache`, keyed by `(exporter, source_id, template_id)`. Data flowsets that arrive before their template is seen are dropped and a `nf9_template_miss_total` counter increments. The 5-tuple-hashed UDP load balancer ensures a given exporter consistently lands on the same replica, so template state is reliably colocated with data records from that exporter. Field IDs FlowScope cares about are listed in `internal/netflow/fields.go`; unknown fields are skipped by declared length.
+Templates are stored per ingest replica in `internal/netflow.TemplateCache`, keyed by `(exporter, source_id, template_id)`. Data flowsets that arrive before their template is seen are dropped and the `flowscope_template_cache_misses_total` counter increments. The 5-tuple-hashed UDP load balancer ensures a given exporter consistently lands on the same replica, so template state is reliably colocated with data records from that exporter. Field IDs FlowScope cares about are listed in `internal/netflow/v9.go`; unknown fields are skipped by declared length.
 
 ### sFlow v5 parser
 
@@ -154,19 +181,19 @@ The agent address from the sFlow datagram header overrides the UDP source IP as 
 
 ### Frontend
 
-The SPA polls REST endpoints via TanStack Query and subscribes to a WebSocket for the Overview tab and live flow tail. All filtering (by exporter, by ifIndex, by 5-tuple) is encoded in the URL via React Router search params and passed through to the API as query parameters. The OpenAPI-generated TS client lives in `web/src/api/generated/` and is regenerated by `make gen-client` whenever `api/openapi.yaml` changes — never hand-edit the generated files.
+The SPA polls REST endpoints via TanStack Query; the Overview tab and live flow tail poll too, because the WebSocket stream is not implemented (issue #84). All filtering (by exporter, by ifIndex, by 5-tuple) is encoded in the URL search params (`URLSearchParams` + `history.replaceState`; there is no router library) and passed through to the API as query parameters. The API client is hand-written in `web/src/api.ts`. The plan is an OpenAPI-generated TS client in `web/src/api/generated/`, regenerated by `make gen-client` whenever `api/openapi.yaml` changes and never hand-edited; neither the spec nor the target exists yet (issue #80).
 
 ### REST API surface
 
-Source of truth: `api/openapi.yaml`. Adding an endpoint means editing the spec, regenerating the TS client, then implementing the Go handler. Drift between handlers and spec is caught by a contract test in CI.
+Source of truth today: the route table in `cmd/api/main.go`, mirrored by hand in `web/src/api.ts`. Adding an endpoint means implementing the Go handler, registering the route and adding it to `web/src/api.ts`. The intended source of truth is `api/openapi.yaml` (edit the spec, regenerate the TS client, then implement the handler, with a contract test in CI catching drift); none of that exists yet (issue #80).
 
-Key endpoints (full list in the spec):
+Key endpoints (full list in `cmd/api/main.go`):
 
 - `GET /api/summary`, `/api/devices`, `/api/interfaces`, `/api/flows/recent`
-- `GET /api/top/talkers`, `/api/top/ports`, `/api/protocols`, `/api/timeseries`
-- `GET /api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` — bucketed ingress/egress; response carries `"source": "counters" | "gnmi" | "flows"`
+- `GET /api/top/talkers`, `/api/top/services`, `/api/top/protocols`, `/api/flows/timeseries`
+- `GET /api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` — bucketed ingress/egress; response carries `"source"`, always `"counters"` today (`"gnmi"` and the `"flows"` fallback are not implemented)
 - `GET /api/alerts`, `POST /api/alerts/{id}/ack`, `POST /api/alerts/{id}/close`
-- `WS  /api/stream` — Overview metrics + live flow tail
+- `WS  /api/stream` — Overview metrics + live flow tail. Planned, not registered: the SPA polls (issue #84)
 
 Most accept `?exporter=<ip>` for filtering; flows + timeseries also accept `?ifindex=<n>`.
 
@@ -182,10 +209,10 @@ Most accept `?exporter=<ip>` for filtering; flows + timeseries also accept `?ifi
 ## Working agreement
 
 - **99% confidence rule.** Before making any change, you must be ≥99% confident the change is correct and complete. If you are not, stop and either ask clarifying questions, or write down the specific reasons it may not work (unknown protocol field layouts, untested concurrency interactions, ambiguous user intent, missing dependency, untested platform behavior, etc.) so the user can decide whether to proceed. This applies to code edits, schema changes, dependency additions, and infra changes. A confident plan with explicit caveats is preferred over a guess that compiles.
-- **Tests gate merges.** A PR that touches a parser must add or update a golden-pcap test. A PR that touches a schema must include the migration and a migration test. A PR that touches a critical user journey must update the Playwright spec. CI enforces this; reviewers enforce it harder.
+- **Tests gate merges.** A PR that touches a parser must add or update a golden-pcap test (no captured pcaps exist yet — until they do, that means the packet-building tests next to the parser). A PR that touches a schema must include the migration and a migration test. A PR that touches a critical user journey must update the Playwright spec. CI enforces this; reviewers enforce it harder.
 - **Race detector is non-negotiable.** `go test -race` runs on every CI invocation. Any new shared state must survive the race detector under concurrent load.
-- **Typed contracts at every boundary.** Go interfaces internally; OpenAPI-generated TS client between api and web. Don't bypass the generated client to "just hit the endpoint" from React.
+- **Typed contracts at every boundary.** Go interfaces internally; OpenAPI-generated TS client between api and web (not generated yet — until issue #80 lands the client is the hand-written `web/src/api.ts`). Don't bypass the client to "just hit the endpoint" from React.
 - **No silent failures.** Every dropped packet, malformed template, failed walk increments a Prometheus counter and is visible on the Overview tab. If you add a new failure mode, you add the counter in the same PR.
 - **Render on state change.** React click handlers update local state synchronously *before* awaiting fetches. A dashboard that feels broken for 200ms is a dashboard the user does not trust.
-- **No browser pop-ups.** Use the in-app modal primitives (`Dialog`, `AlertDialog`, `Prompt` from the design system). Never `window.prompt` / `confirm` / `alert`.
+- **No browser pop-ups.** Use the in-app modal primitives (`Dialog`, `useAppConfirm` / `useAppChoice` in `web/src/components/ui/`). Never `window.prompt` / `confirm` / `alert`.
 - **Adding a new Go binary requires a Helm chart update.** New `cmd/<service>/` needs a Deployment, Service, and (if applicable) HPA + PDB in `deploy/helm/flowscope/templates/`. CI's `helm lint` will catch missing pieces, but reviewers should verify.
