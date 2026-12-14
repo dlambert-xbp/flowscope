@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { Fragment, useState } from 'react'
-import { api, type CustomService, type LibraryRow, type ServiceLookup } from '../../../api'
+import { api, fmt, type CustomService, type LibraryRow, type ServiceLookup } from '../../../api'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
@@ -428,7 +428,7 @@ function CustomRow({ c, onEdit }: { c: CustomService; onEdit: () => void }) {
           {c.group ? <Tag tone="accent">{c.group}</Tag> : <span className="text-faint">—</span>}
         </td>
         <td className="px-3 py-1.5 text-[11px] font-mono text-faint">
-          {c.updated_at ? c.updated_at.slice(0, 19).replace('T', ' ') : '—'}
+          {fmt.time(c.updated_at)}
           {c.updated_by ? ` · ${c.updated_by}` : ''}
         </td>
         <td className="px-3 py-1.5">

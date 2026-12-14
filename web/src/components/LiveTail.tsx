@@ -234,7 +234,7 @@ function FlowRow({ f, onAdd }: { f: RecentFlow; onAdd?: (f: Filter) => void }) {
   if (!onAdd) {
     return (
       <tr className="hover:bg-surface">
-        <td className="n text-faint">{fmt.time(f.observed).slice(11, 23)}</td>
+        <td className="n text-faint">{fmt.clock(f.observed)}</td>
         <td>
           <div className="font-mono truncate">{f.exporter_name || f.exporter}</div>
           {f.exporter_name && (
@@ -264,7 +264,7 @@ function FlowRow({ f, onAdd }: { f: RecentFlow; onAdd?: (f: Filter) => void }) {
   }
   return (
     <tr className="hover:bg-surface">
-      <td className="n text-faint">{fmt.time(f.observed).slice(11, 23)}</td>
+      <td className="n text-faint">{fmt.clock(f.observed)}</td>
       <td>
         <FilterTrigger
           k="exporter"

@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
-import { api, type AuditEntry } from '../../../api'
+import { api, fmt, type AuditEntry } from '../../../api'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { SectionHeader } from '../Shell'
 import { Empty, Field, LoadError, Section, StyleScope, Tag } from '../shared'
@@ -157,7 +157,7 @@ export function Audit() {
 
 function Row({ e, expanded, onToggle }: { e: AuditEntry; expanded: boolean; onToggle: () => void }) {
   const tone = e.action === 'delete' ? 'crit' : e.action === 'update' ? 'warn' : 'accent'
-  const ts = e.ts.slice(0, 19).replace('T', ' ')
+  const ts = fmt.time(e.ts)
   return (
     <>
       <tr

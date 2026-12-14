@@ -333,8 +333,8 @@ func (h *handlers) putGeneralSetting(w http.ResponseWriter, r *http.Request) {
 
 // effectiveConfig returns the runtime-effective values for the
 // display-side keys in app_settings, merged on top of hard-coded
-// defaults. Used by the SPA on boot to seed theme / time range /
-// brand display name without each component re-fetching.
+// defaults. Used by the SPA on boot to seed theme / time range
+// without each component re-fetching.
 //
 // Retention values are deliberately omitted — they take effect only
 // at init-container time via ALTER TABLE TTL, not at request time,
@@ -344,7 +344,6 @@ func (h *handlers) putGeneralSetting(w http.ResponseWriter, r *http.Request) {
 //	GET /api/config/effective
 func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
-		"display_name":       "FlowScope",
 		"default_theme":      "system",
 		"default_time_range": "5m",
 		"timezone":           "UTC",
@@ -354,7 +353,7 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			for _, row := range rows {
 				switch row.Name {
-				case "display_name", "default_theme", "default_time_range", "timezone":
+				case "default_theme", "default_time_range", "timezone":
 					out[row.Name] = row.Value
 				}
 			}
@@ -368,8 +367,7 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 // typo in the UI can't silently create a junk row.
 func validGeneralKey(name string) bool {
 	switch name {
-	case "display_name",
-		"default_time_range",
+	case "default_time_range",
 		"default_theme",
 		"timezone",
 		"flow_retention_days",

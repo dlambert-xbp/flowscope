@@ -142,7 +142,7 @@ function Header({ alert, onClose }: { alert: Alert; onClose: () => void }) {
                   : 'active'}
             </span>
             <span className="font-mono text-[10.5px] text-faint tabular">
-              opened {fmt.time(alert.opened_at).slice(11, 19)}Z
+              opened {fmt.clock(alert.opened_at)}
             </span>
           </div>
           <div className="text-[15px] font-medium text-text leading-[1.3]">{alert.title}</div>
@@ -273,7 +273,7 @@ function TimelineRow({ ev }: { ev: AlertEvent }) {
           {ev.state}
         </span>
         <span className="font-mono text-[11px] tabular text-dim">
-          {fmt.time(ev.ts).slice(11, 19)}Z
+          {fmt.clock(ev.ts)}
         </span>
         {ev.actor && ev.actor !== 'engine' && (
           <span className="font-mono text-[10.5px] text-faint">· by {ev.actor}</span>
@@ -340,7 +340,7 @@ function Flows({
             <span className="text-faint ml-3">· {fmt.proto(f.proto)}</span>
           </div>
           <div className="flex items-center gap-4 mt-1 font-mono text-[10.5px] text-faint tabular">
-            <span>{fmt.time(f.observed).slice(11, 19)}Z</span>
+            <span>{fmt.clock(f.observed)}</span>
             <span>{fmt.bytes(f.bytes)}</span>
             <span>{fmt.num(f.packets)} pkts</span>
             <span>via {f.exporter_name || f.exporter}</span>

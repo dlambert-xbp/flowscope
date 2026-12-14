@@ -1,7 +1,7 @@
+import { dateTime } from './lib/time'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt } from './api'
-import { getConfig } from './config'
 import {
   Overview,
   TONE_TEXT,
@@ -256,9 +256,9 @@ function Strip() {
   // Same key and fetch as the tab bar's device count, so the two share
   // one cache entry and the strip's "known" always matches the badge.
   const devices = useDevicesBar()
-  const [now, setNow] = useState<string>(() => new Date().toUTCString())
+  const [now, setNow] = useState<string>(() => dateTime(new Date()))
   useEffect(() => {
-    const id = setInterval(() => setNow(new Date().toUTCString()), 1000)
+    const id = setInterval(() => setNow(dateTime(new Date())), 1000)
     return () => clearInterval(id)
   }, [])
 
@@ -344,7 +344,7 @@ function Strip() {
       )}
       <Pair label="ch lag" {...chLag} />
       <div className="ml-auto flex items-center gap-6">
-        <span className="text-text">{now.replace('GMT', 'UTC').slice(5, 25)}</span>
+        <span className="text-text" data-testid="strip-clock">{now}</span>
       </div>
     </div>
   )
@@ -445,7 +445,7 @@ function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
           <span className="absolute inset-[3px] bg-accent" />
         </span>
         <span className="font-semibold tracking-tight text-[14px]" data-testid="brand-name">
-          {getConfig().display_name}
+          FlowScope
           <span className="text-accent">.</span>
         </span>
       </div>

@@ -1,3 +1,4 @@
+import { clock, displayTimeZone } from '../lib/time'
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import uPlot from 'uplot'
@@ -389,6 +390,7 @@ function buildOpts(
     padding: [12, 16, 6, 8],
     cursor: { drag: { x: false, y: false }, points: { size: 6 } },
     legend: { show: false },
+    tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), displayTimeZone()),
     scales: {
       x: { time: true },
       y: {
@@ -414,7 +416,7 @@ function buildOpts(
     ],
     series: [
       {
-        value: (_u, v) => (v == null ? '—' : new Date(v * 1000).toLocaleTimeString()),
+        value: (_u, v) => (v == null ? '—' : clock(v * 1000)),
       },
       {
         stroke,
@@ -774,6 +776,7 @@ function buildSparkOpts(
     padding: [6, 8, 4, 8],
     cursor: { drag: { x: false, y: false }, points: { size: 4 } },
     legend: { show: false },
+    tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), displayTimeZone()),
     scales: {
       x: { time: true },
       y: {
@@ -786,7 +789,7 @@ function buildSparkOpts(
     ],
     series: [
       {
-        value: (_u, v) => (v == null ? '—' : new Date(v * 1000).toLocaleTimeString()),
+        value: (_u, v) => (v == null ? '—' : clock(v * 1000)),
       },
       {
         stroke,
@@ -861,7 +864,7 @@ function RecordCard({ flow }: { flow: RecentFlow }) {
           ▶
         </span>
         <span className="font-mono text-[11.5px] text-faint tabular shrink-0">
-          {fmt.time(flow.observed).slice(11, 23)}
+          {fmt.clock(flow.observed)}
         </span>
         <span className="font-mono text-[12px] text-text truncate flex-1">
           {flow.src_addr}:{flow.src_port} <span className="text-faint">→</span>{' '}

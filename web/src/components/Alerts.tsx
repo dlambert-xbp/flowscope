@@ -275,7 +275,7 @@ function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }
               {alert.state === 'acknowledged' ? '· acked' : alert.state === 'closed' ? '· closed' : '· active'}
             </span>
             <span className="font-mono text-[10.5px] text-faint ml-auto tabular">
-              opened {fmt.time(alert.opened_at).slice(11, 19)}Z · {since(alert.opened_at)}
+              opened {fmt.clock(alert.opened_at)} · {since(alert.opened_at)}
             </span>
           </div>
           <div className="text-[15px] font-medium text-text leading-[1.3]">{alert.title}</div>

@@ -368,7 +368,7 @@ function Banner({
 // with the 1970 epoch).
 function bannerTime(summary: Summary | undefined, iso: string | undefined): string {
   if (!summary || summary.flows === 0 || !iso || isEpoch(iso)) return '—'
-  return fmt.time(iso).slice(11, 19) + 'Z'
+  return fmt.clock(iso)
 }
 
 function Standfirst({
@@ -920,8 +920,7 @@ function exporterStateText(
   const label = DEVICE_STATE_LABEL[state.kind]
   if (state.kind === 'snmp_only' || !lastHeard) return label
   if (!pinned) return `${label} · ${formatSince(state.since)}`
-  const at = fmt.time(lastHeard)
-  return `${label} · ${state.kind === 'down' ? at.slice(5, 16) : at.slice(11, 19)}Z`
+  return `${label} · ${state.kind === 'down' ? fmt.time(lastHeard) : fmt.clock(lastHeard)}`
 }
 
 // ExportersPanel unifies device state (one per exporter, from
@@ -1598,7 +1597,7 @@ function StoragePanel({
   const newest =
     storage && !isEpoch(storage.newest_observed) ? fmt.time(storage.newest_observed) : '—'
   const oldest =
-    storage && history ? `about ${fmt.time(storage.oldest_observed).slice(0, 16)}Z` : '—'
+    storage && history ? `about ${fmt.time(storage.oldest_observed)}` : '—'
   const kept = history
     ? `about ${fmtSpan(history.seconds)}${history.ttlDays ? ` of ${history.ttlDays}d TTL` : ''}`
     : '—'
