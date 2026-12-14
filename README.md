@@ -274,7 +274,7 @@ All services are configured with environment variables. Secret-bearing variables
 - **Secrets at rest.** SNMP communities, v3 keys and webhook secrets are encrypted with AES-256-GCM. The master key never belongs in source control; `secrets/` is gitignored.
 - **TLS** is terminated at the edge (Application Gateway, nginx, Caddy). Services speak plain HTTP inside the cluster.
 - **Data residency.** The only outbound traffic is what you configure: webhook URLs and the devices you poll.
-- **Supply chain.** Third-party GitHub Actions are pinned to commit SHAs. Service images are signed with cosign (keyless) on `main` and on release tags.
+- **Supply chain.** Third-party GitHub Actions are pinned to commit SHAs. Service and web images are signed with cosign (keyless) on `main` and on release tags.
 
 To report a vulnerability, please contact the maintainer privately rather than opening a public issue. A formal `SECURITY.md` is tracked in [#86](https://github.com/dlambert-xbp/flowscope/issues/86).
 
@@ -356,7 +356,7 @@ Workflows run on every pull request and on pushes to `main`.
 | [`ci-go`](.github/workflows/ci-go.yml) | `go vet`, `golangci-lint`, `go test -race`, integration tests against a real ClickHouse |
 | [`ci-web`](.github/workflows/ci-web.yml) | `npm ci`, `tsc --noEmit`, production build |
 | [`ci-e2e-playwright`](.github/workflows/ci-e2e-playwright.yml) | Brings up the compose stack and runs the Playwright smoke suite ([`web/playwright/`](web/playwright)) |
-| [`ci-container`](.github/workflows/ci-container.yml) | Builds service images; on `main` / `v*` tags pushes them to GHCR and signs them with cosign |
+| [`ci-container`](.github/workflows/ci-container.yml) | Builds the service and web images; on `main` / `v*` tags pushes them to GHCR and signs them with cosign |
 | [`ci-helm`](.github/workflows/ci-helm.yml) | `helm lint` and `helm template` (runs only when the chart changes) |
 
 ## Deployment
