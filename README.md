@@ -332,7 +332,9 @@ golangci-lint run
 # Frontend (web/)
 npm install
 npm run dev                                 # Vite on :5173, proxies /api to :8080
-npm run lint                                # tsc --noEmit
+npm run typecheck                           # tsc --noEmit
+npm run lint                                # tsc --noEmit (same check today)
+npm test                                    # Vitest unit tests (src/**/*.test.{ts,tsx})
 npm run build
 npm run e2e                                 # Playwright (needs the compose stack running)
 ```
@@ -354,7 +356,7 @@ Workflows run on every pull request and on pushes to `main`.
 | Workflow | Checks |
 |---|---|
 | [`ci-go`](.github/workflows/ci-go.yml) | `go vet`, `golangci-lint`, `go test -race`, integration tests against a real ClickHouse |
-| [`ci-web`](.github/workflows/ci-web.yml) | `npm ci`, `tsc --noEmit`, production build |
+| [`ci-web`](.github/workflows/ci-web.yml) | `npm ci`, `npm run typecheck` and `npm run lint` (both `tsc --noEmit`), `npm test` (Vitest unit tests), production build |
 | [`ci-e2e-playwright`](.github/workflows/ci-e2e-playwright.yml) | Brings up the compose stack and runs the Playwright smoke suite ([`web/playwright/`](web/playwright)) |
 | [`ci-container`](.github/workflows/ci-container.yml) | Builds the service and web images; on `main` / `v*` tags pushes them to GHCR and signs them with cosign |
 | [`ci-helm`](.github/workflows/ci-helm.yml) | `helm lint` and `helm template` (runs only when the chart changes) |
@@ -380,7 +382,6 @@ Workflows run on every pull request and on pushes to `main`.
 | [#78](https://github.com/dlambert-xbp/flowscope/issues/78) | Fail-closed API auth; resolve the auth token through `internal/secrets` |
 | [#79](https://github.com/dlambert-xbp/flowscope/issues/79) | Complete the Helm chart |
 | [#80](https://github.com/dlambert-xbp/flowscope/issues/80) | OpenAPI spec, generated TypeScript client and contract test |
-| [#81](https://github.com/dlambert-xbp/flowscope/issues/81) | Vitest unit tests for the SPA |
 | [#82](https://github.com/dlambert-xbp/flowscope/issues/82) | Build and sign the `web` image in CI |
 | [#83](https://github.com/dlambert-xbp/flowscope/issues/83) | Bring CLAUDE.md, BUILD.md and TASKS.md up to date |
 | [#84](https://github.com/dlambert-xbp/flowscope/issues/84) | WebSocket live stream (`/api/stream`) |
