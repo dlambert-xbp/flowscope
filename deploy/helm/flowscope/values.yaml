@@ -235,8 +235,12 @@ snmp:
       cpu: 500m
       memory: 256Mi
   # Device credentials belong in Settings -> SNMP credentials, sealed
-  # with the master key from the secrets: block above. The legacy
-  # cluster-wide FLOWSCOPE_SNMP_COMMUNITY fallback is left unset here.
+  # with the master key from the secrets: block above. An exporter no
+  # stored credential matches is still walked, with the legacy
+  # cluster-wide v2c community from FLOWSCOPE_SNMP_COMMUNITY. Leaving
+  # that variable out (as here) or empty does not switch the fallback
+  # off: the snmp binary then uses "public". Add it under env: to use
+  # a different community; there is no setting that disables it.
   env:
     FLOWSCOPE_SNMP_INTERVAL: "15m"
     FLOWSCOPE_SNMP_WORKERS: "8"

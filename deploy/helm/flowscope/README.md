@@ -109,6 +109,15 @@ The HorizontalPodAutoscaler needs metrics-server. Without it the HPA still
 holds `api.autoscaling.minReplicas` but cannot scale up. Set
 `api.autoscaling.enabled=false` to use the fixed `api.replicaCount` instead.
 
+With autoscaling on, the api Deployment is rendered without `replicas` so the
+HPA owns the count. The first `helm upgrade` that takes a release from a
+rendered `replicas` to none (a release installed before the chart had the HPA,
+or one switching `api.autoscaling.enabled` from `false` to `true`) removes the
+field, and Kubernetes then defaults the Deployment to 1 replica until the HPA
+raises it back to `minReplicas`. Expect api to run on a single pod for a short
+time during that one upgrade; the PodDisruptionBudget does not prevent it,
+because this is a scale-down and not an eviction.
+
 ## Smoke test
 
 Static checks, the same ones CI runs
