@@ -102,8 +102,9 @@ jobs:
         # freedom on the pure-Go packages. Keep this job's runtime
         # short by leaving the race detector off.
         #
-        # Today there are no integration-tagged tests in the tree
-        # (TASKS.md #10). `go test` exits 0 with "no test files" in
-        # that case, so this is a safe stub that becomes a real gate
-        # the moment the first `//go:build integration` test lands.
+        # Integration-tagged tests sit next to the packages they cover
+        # (cmd/api and several internal/ packages, most of them in
+        # internal/store). They start ClickHouse in Docker through
+        # testcontainers-go; the shared helper is in test/integration.
+        # The untagged unit tests run here again as well.
         run: go test -tags=integration ./...
