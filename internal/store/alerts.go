@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -171,6 +172,11 @@ type Alert struct {
 	LastActiveAt time.Time         `json:"last_active_at"`
 	Labels       map[string]string `json:"labels"`
 
+	// Exporter is the device the alert is about, written the way
+	// /api/devices writes a device's address, so the two compare equal.
+	// Empty when the alert is not about one device (see alertExporter).
+	Exporter string `json:"exporter"`
+
 	// FirstOpenedAt is when the alert first opened since it was last
 	// closed, by the engine or an operator; OpenedAt is its newest
 	// open, which is later only when it opened more than once with no
@@ -220,6 +226,7 @@ ORDER BY opened_at DESC`
 		}
 		// Render the id as 16-char hex for stable URLs and JSON.
 		a.ID = fmt.Sprintf("%016x", id)
+		a.Exporter = alertExporter(a.Labels)
 		out = append(out, a)
 	}
 	if err := rows.Err(); err != nil {
@@ -383,7 +390,22 @@ WHERE id = reinterpretAsUInt64(reverse(unhex(?)))`
 	if r.Labels == nil {
 		r.Labels = map[string]string{}
 	}
+	r.Exporter = alertExporter(r.Labels)
 	return r, nil
+}
+
+// alertExporter is the device an alert is about: the address in its
+// "exporter" label, which every rule that fires per device or per
+// interface sets. It is returned in the form Device.Exporter has (an
+// IPv4-mapped IPv6 address as plain IPv4), whatever form the rule
+// wrote. Empty when the label is missing or is not an address: an
+// alert about a flow pair, say, belongs to no one device.
+func alertExporter(labels map[string]string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(labels["exporter"]))
+	if err != nil {
+		return ""
+	}
+	return addr.Unmap().WithZone("").String()
 }
 
 // QueryAlertDetail returns the full detail bundle for one alert by id.

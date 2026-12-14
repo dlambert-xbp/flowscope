@@ -26,6 +26,8 @@ type alertRow struct {
 	ts                               time.Time
 	ruleID, instanceID, state, actor string
 	severity, scope, groupKey, title string
+	// labels are stored as given; nil stores none.
+	labels map[string]string
 }
 
 func insertAlertRows(ctx context.Context, t *testing.T, conn driver.Conn, rows ...alertRow) {
@@ -44,9 +46,13 @@ func insertAlertRows(ctx context.Context, t *testing.T, conn driver.Conn, rows .
 		if actor == "" {
 			actor = "engine"
 		}
+		labels := r.labels
+		if labels == nil {
+			labels = map[string]string{}
+		}
 		if err := batch.Append(
 			r.ts, r.ruleID, r.instanceID, sev, r.state, r.scope, r.groupKey,
-			r.title, "", "", actor, map[string]string{},
+			r.title, "", "", actor, labels,
 		); err != nil {
 			t.Fatalf("append alert_events: %v", err)
 		}
@@ -441,5 +447,46 @@ func TestAlerts_FirstOpenedAt(t *testing.T) {
 	if !d.Alert.FirstOpenedAt.Equal(at(2)) || !d.Alert.OpenedAt.Equal(at(5)) {
 		t.Errorf("detail first_opened_at %s opened_at %s, want %s / %s",
 			d.Alert.FirstOpenedAt.UTC(), d.Alert.OpenedAt.UTC(), at(2), at(5))
+	}
+}
+
+// exporter is the device an alert is about, from its "exporter" label
+// in the form /api/devices writes an address, in the list and in the
+// detail alike; empty for an alert that is about no one device.
+func TestAlerts_ExporterField(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	t0 := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Hour)
+	const rule, inst = "exporter_silent", "seed_exporter_silent"
+	insertAlertRows(ctx, t, h.Conn,
+		alertRow{ts: t0, ruleID: rule, instanceID: inst, state: "opened", scope: "192.0.2.10", groupKey: "silent_192.0.2.10", title: "plain",
+			labels: map[string]string{"exporter": "192.0.2.10"}},
+		// The scope names an interface; the label still names the device.
+		alertRow{ts: t0, ruleID: "iface_oper_status", instanceID: "seed_iface_oper_status", state: "opened", scope: "192.0.2.11 · Ethernet1", groupKey: "operstatus_192.0.2.11_1", title: "mapped",
+			labels: map[string]string{"exporter": "::ffff:192.0.2.11", "ifindex": "1"}},
+		alertRow{ts: t0, ruleID: "heavy_talker", instanceID: "seed_heavy_talker", state: "opened", scope: "198.51.100.7→203.0.113.9", groupKey: "pair", title: "pair",
+			labels: map[string]string{"src_addr": "198.51.100.7", "dst_addr": "203.0.113.9"}},
+	)
+
+	want := map[string]string{"plain": "192.0.2.10", "mapped": "192.0.2.11", "pair": ""}
+	alerts := listAlerts(ctx, t, h.Conn, "")
+	if len(alerts) != len(want) {
+		t.Fatalf("listed %d alerts, want %d: %+v", len(alerts), len(want), alerts)
+	}
+	for _, a := range alerts {
+		if a.Exporter != want[a.Title] {
+			t.Errorf("list: alert %q exporter = %q, want %q", a.Title, a.Exporter, want[a.Title])
+		}
+		d, err := store.QueryAlertDetail(ctx, h.Conn, a.ID)
+		if err != nil {
+			t.Fatalf("QueryAlertDetail(%s): %v", a.Title, err)
+		}
+		if d.Alert.Exporter != want[a.Title] {
+			t.Errorf("detail: alert %q exporter = %q, want %q", a.Title, d.Alert.Exporter, want[a.Title])
+		}
 	}
 }

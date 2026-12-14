@@ -19,6 +19,7 @@ import { ThemeToggle } from './theme'
 import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
+import { DEVICES_TAB_PARAMS } from './lib/fleet'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
@@ -51,9 +52,10 @@ function readTabFromURL(): Tab {
 
 // Params that are scoped to a single tab and should not linger in the
 // URL once the operator navigates elsewhere. ?device= is meaningful
-// only on Devices; ?s= (Settings sub-section) only on Settings.
+// only on Devices, as are ?discovered= and the fleet table's view;
+// ?s= (Settings sub-section) only on Settings.
 const TAB_SCOPED_PARAMS: Partial<Record<Tab, readonly string[]>> = {
-  devices: ['device', 'discovered'],
+  devices: DEVICES_TAB_PARAMS,
   settings: ['s', 'item'],
 }
 
@@ -102,6 +104,16 @@ export function App() {
     },
     [setTab],
   )
+  // openDevices lets Overview link into the Devices tab: a device, the
+  // fleet table in some view, or the Discovered inbox. The address is
+  // written before the tab swap, so Devices reads it as it mounts.
+  const openDevices = useCallback(
+    (href: string) => {
+      window.history.replaceState({}, '', href)
+      setTab('devices')
+    },
+    [setTab],
+  )
   const tr = useTimeRange()
   const showRange = TIME_TABS.has(tab)
   const qc = useQueryClient()
@@ -131,7 +143,7 @@ export function App() {
           )}
         >
           {tab === 'overview' && (
-            <Overview range={tr.range} rangeKey={tr.queryKey} />
+            <Overview range={tr.range} rangeKey={tr.queryKey} onOpenDevices={openDevices} />
           )}
           {tab === 'flows' && (
             <Flows range={tr.range} rangeKey={tr.queryKey} />

@@ -114,6 +114,18 @@ test('overview shows device state, retention, unresolved alerts and gaps as they
     window: '5m0s',
     server_time: SERVER_TIME,
   }))
+  // No senders waiting under Discovered.
+  await stubJSON(page, '/api/devices/discovered', () => ({
+    mode: 'auto',
+    state: 'pending',
+    rows: [],
+    total: 0,
+    pending_total: 0,
+    ignored_total: 0,
+    limit: 100,
+    offset: 0,
+    server_time: SERVER_TIME,
+  }))
   await stubJSON(page, '/api/health/exporters', () => ({
     count: 2,
     rows: [lossRow('192.0.2.4', 'busy-switch', 4), lossRow('192.0.2.1', 'quiet-switch', 0)],
@@ -164,9 +176,17 @@ test('overview shows device state, retention, unresolved alerts and gaps as they
   // 1. Device state comes from last_heard and the server's clock. A
   // device heard from without flows in range is reporting; one last
   // heard two days ago is down; one never heard from is SNMP only.
-  await expect(page.getByTestId('overview-exporter-192.0.2.1-sflow')).toContainText('reporting · 10s ago')
-  await expect(page.getByTestId('overview-exporter-192.0.2.2')).toContainText('down · 2d ago')
-  await expect(page.getByTestId('overview-exporter-192.0.2.3')).toContainText('SNMP only')
+  await expect(page.getByTestId('overview-fleet-count-reporting-value')).toHaveText('2')
+  await expect(page.getByTestId('overview-fleet-count-down-value')).toHaveText('1')
+  await expect(page.getByTestId('overview-fleet-count-snmp_only-value')).toHaveText('1')
+  // The down device leads the needs-attention list with its age on
+  // the server's clock; the reporting and SNMP-only ones without
+  // gaps are not on it.
+  const attention = page.getByTestId('overview-attention-row')
+  await expect(attention).toHaveCount(2)
+  await expect(attention.nth(0).getByTestId('overview-attention-name')).toHaveText('gone-switch')
+  await expect(attention.nth(0).getByTestId('overview-attention-reason')).toContainText('down · last heard 2d ago')
+  await expect(attention.nth(1).getByTestId('overview-attention-name')).toHaveText('busy-switch')
   const status = page.getByTestId('overview-exporters-status')
   await expect(status).toContainText('2 reporting')
   await expect(status).toContainText('1 down')

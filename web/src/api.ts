@@ -225,6 +225,10 @@ export type Alert = {
   first_opened_at?: string
   last_active_at: string
   labels: Record<string, string>
+  // exporter is the device the alert is about, written as Device.exporter
+  // is; empty when it is not about one device. Absent from an api older
+  // than the field: such an alert is matched to no device.
+  exporter?: string
 }
 
 export type AlertSummary = {

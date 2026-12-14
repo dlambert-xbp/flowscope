@@ -9,7 +9,7 @@ import { recordConsoleErrors } from './helpers'
 // silently no-ops in the browser.
 //
 // The test:
-//   1. Opens the Devices tab.
+//   1. Opens the Devices tab and, from the rail, its first device.
 //   2. Skips if the directory is empty (no device, no walk-now
 //      button — synthetic traffic injection is deferred to a later
 //      task; with an empty stack this regression is not testable).
@@ -42,9 +42,9 @@ test('walk-now button issues POST /api/devices/*/snmp/walk', async ({ page }) =>
     test.skip(true, 'empty stack: no device rows to walk-now against')
   }
 
-  // First device is auto-selected on first paint (Devices.tsx auto-
-  // selects index 0 when nothing is in the URL). Wait for the
-  // FeatureHeader's walk-now button to appear.
+  // The tab opens on the fleet table; the walk-now button is in a
+  // device's header, so open the first device in the rail.
+  await firstRow.click()
   const walkNow = page.getByTestId('walk-now-button').first()
   await expect(walkNow).toBeVisible({ timeout: 10_000 })
 
