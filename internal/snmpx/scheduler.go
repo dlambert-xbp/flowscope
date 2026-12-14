@@ -327,6 +327,13 @@ func (s *Scheduler) walkOne(ctx context.Context, target string) {
 		slog.Warn("snmp: resource walk incomplete; samples of the tables named not written",
 			"exporter", target, "problem", inv.ResourcesProblem)
 	}
+	if inv.LagProblem != "" {
+		// The interfaces are written; which port-channel each is a member
+		// of is written as unknown until a walk reads it.
+		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "lag_membership").Inc()
+		slog.Warn("snmp: port-channel membership not read; written as unknown for this walk",
+			"exporter", target, "problem", inv.LagProblem)
+	}
 	if err := s.persist(ctx, inv); err != nil {
 		obs.SNMPWalkFailuresTotal.WithLabelValues(target, "persist").Inc()
 		slog.Warn("snmp: persist failed", "exporter", target, "err", err)
@@ -854,7 +861,12 @@ func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 	}
 
 	if len(inv.Interfaces) > 0 {
-		batch, err := s.conn.PrepareBatch(ctx, "INSERT INTO device_snmp_interfaces")
+		// The columns are named so a column added to the table later
+		// cannot break this insert.
+		batch, err := s.conn.PrepareBatch(ctx, `INSERT INTO device_snmp_interfaces
+			(polled_at, exporter, ifindex, if_descr, if_alias, if_type, if_speed_bps, if_mtu,
+			 if_admin_status, if_oper_status, if_in_errors, if_out_errors, if_in_discards, if_out_discards,
+			 lag_ifindex)`)
 		if err != nil {
 			return fmt.Errorf("prepare iface batch: %w", err)
 		}
@@ -864,6 +876,7 @@ func (s *Scheduler) persist(ctx context.Context, inv *Inventory) error {
 				i.IfDescr, i.IfAlias, i.IfType, i.IfSpeedBps, i.IfMtu,
 				i.AdminStatus, i.OperStatus,
 				i.InErrors, i.OutErrors, i.InDiscards, i.OutDiscards,
+				i.LagIfIndex,
 			); err != nil {
 				return fmt.Errorf("append iface: %w", err)
 			}

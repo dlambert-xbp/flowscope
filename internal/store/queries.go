@@ -945,6 +945,37 @@ type SNMPInterface struct {
 	OutErrors   uint64 `json:"out_errors"`
 	InDiscards  uint64 `json:"in_discards"`
 	OutDiscards uint64 `json:"out_discards"`
+	// LagIfIndex is the ifIndex of the port-channel this interface is a
+	// member of, as the SNMP walk read it. 0 when it is a member of
+	// none or the device did not say. A device usually reports a
+	// member's flows under the port-channel.
+	LagIfIndex uint32 `json:"lag_ifindex"`
+	// LagName is that port-channel's if_descr. Empty when LagIfIndex is
+	// 0 or the port-channel is not among the walk's interfaces.
+	LagName string `json:"lag_name"`
+	// LagMembers lists, for a port-channel, the ifIndexes of its
+	// members in ascending order. Absent for any other interface.
+	LagMembers []uint32 `json:"lag_members,omitempty"`
+}
+
+// linkLagMembers fills LagName on each member and LagMembers on each
+// port-channel from the LagIfIndex values of one walk's interfaces,
+// which must be in ascending ifIndex order.
+func linkLagMembers(ifaces []SNMPInterface) {
+	at := make(map[uint32]int, len(ifaces))
+	for n := range ifaces {
+		at[ifaces[n].IfIndex] = n
+	}
+	for n := range ifaces {
+		m := &ifaces[n]
+		if m.LagIfIndex == 0 {
+			continue
+		}
+		if agg, ok := at[m.LagIfIndex]; ok {
+			m.LagName = ifaces[agg].IfDescr
+			ifaces[agg].LagMembers = append(ifaces[agg].LagMembers, m.IfIndex)
+		}
+	}
 }
 
 // QueryDeviceInventory returns the freshest SNMP snapshot for an
@@ -997,7 +1028,8 @@ WITH (
 SELECT
     ifindex, if_descr, if_alias, if_type, if_speed_bps, if_mtu,
     if_admin_status, if_oper_status,
-    if_in_errors, if_out_errors, if_in_discards, if_out_discards
+    if_in_errors, if_out_errors, if_in_discards, if_out_discards,
+    lag_ifindex
 FROM device_snmp_interfaces
 WHERE exporter = ?
   AND polled_at >= ok_at AND polled_at < ok_at + INTERVAL 1 SECOND
@@ -1014,6 +1046,7 @@ LIMIT 1 BY ifindex`
 			&i.IfIndex, &i.IfDescr, &i.IfAlias, &i.IfType, &i.IfSpeedBps, &i.IfMtu,
 			&i.AdminStatus, &i.OperStatus,
 			&i.InErrors, &i.OutErrors, &i.InDiscards, &i.OutDiscards,
+			&i.LagIfIndex,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan inventory interface: %w", err)
 		}
@@ -1022,6 +1055,7 @@ LIMIT 1 BY ifindex`
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: read inventory interfaces: %w", err)
 	}
+	linkLagMembers(inv.Interfaces)
 	inv.IfaceCount = uint32(len(inv.Interfaces))
 	return &inv, nil
 }

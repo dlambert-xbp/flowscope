@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,11 @@ type Inventory struct {
 	// were read are kept. It does not change Status. Empty when every
 	// table was read or the device does not serve it.
 	ResourcesProblem string
+	// LagProblem says why port-channel membership could not be read. The
+	// interfaces are kept, each with LagIfIndex 0 (unknown). It does not
+	// change Status. Empty when membership was read or the device does
+	// not report any.
+	LagProblem string
 	// SNMPVersion is the wire version the walk actually used. Tracked so
 	// the device inventory row can surface "snmp · v3" vs "snmp · v2c"
 	// without the UI having to re-resolve the credential. Set by
@@ -120,6 +126,10 @@ type Interface struct {
 	OutErrors    uint64
 	InDiscards   uint64
 	OutDiscards  uint64
+	// LagIfIndex is the ifIndex of the port-channel this interface is a
+	// member of. 0 when it is a member of none, or when the device did
+	// not say (see walkLagMembership).
+	LagIfIndex uint32
 }
 
 // Client is the operations FlowScope needs from any SNMP backend.
@@ -289,6 +299,18 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 		inv.Problem = "interfaces: " + err.Error()
 	}
 	inv.Interfaces = ifaces // nil when err != nil
+
+	// Port-channel membership rides on the interface walk. It is extra:
+	// a device that does not report it, or a column that fails, leaves
+	// the interface table as walked, with membership unknown. The
+	// credential test (resources == false) has no use for it.
+	if resources && len(ifaces) > 0 {
+		lag, lerr := walkLagMembership(s, ifaces)
+		if lerr != nil {
+			inv.LagProblem = lerr.Error()
+		}
+		applyLagMembership(ifaces, lag)
+	}
 
 	// Resource walks (CPU / memory / storage / sensors / PSUs). All MIBs
 	// are optional: one the device does not implement yields no samples
@@ -907,6 +929,119 @@ func walkInterfaces(s *session) ([]Interface, error) {
 		}
 	}
 	return interfacesSorted(byIndex), nil
+}
+
+// ifTypeIEEE8023adLag is the IANAifType of a link aggregate: a
+// port-channel, bond or aggregated-ethernet interface.
+const ifTypeIEEE8023adLag = 161
+
+// walkLagMembership reads which port-channel each interface is a member
+// of and returns member ifIndex → aggregate ifIndex. A port that is in
+// no port-channel is not in the map.
+//
+// The LAG MIB (dot3adAggPortAttachedAggID) is read first. When it names
+// no member, and the device has an interface of type ieee8023adLag,
+// ifStackTable is read instead: a member is the layer below such an
+// interface. A device that answers neither returns an empty map and no
+// error: membership is unknown, which is normal.
+//
+// A column that cannot be walked to its end returns nil and an error
+// naming it. A column cut short would show some members and not
+// others, so nothing is kept from it.
+//
+// An aggregate is kept only when it is an interface of this walk's
+// ifTable and is not the port itself: some agents give a port that is
+// in no port-channel an aggregator of its own, and a number that names
+// no interface is nothing an operator can pick.
+func walkLagMembership(s *session, ifaces []Interface) (map[uint32]uint32, error) {
+	ifType := make(map[uint32]uint32, len(ifaces))
+	hasLag := false
+	for _, i := range ifaces {
+		ifType[i.IfIndex] = i.IfType
+		if i.IfType == ifTypeIEEE8023adLag {
+			hasLag = true
+		}
+	}
+
+	out := make(map[uint32]uint32)
+	err := s.walk(OIDDot3adAggPortAttachedAggID, func(pdu gosnmp.SnmpPDU) error {
+		member, ok := indexFromOID(pdu.Name, OIDDot3adAggPortAttachedAggID)
+		if !ok {
+			return nil
+		}
+		agg := integerValue(pdu)
+		if agg <= 0 || int64(agg) > math.MaxUint32 || uint32(agg) == member {
+			return nil
+		}
+		_, memberKnown := ifType[member]
+		_, aggKnown := ifType[uint32(agg)]
+		if memberKnown && aggKnown {
+			out[member] = uint32(agg)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dot3adAggPortAttachedAggID: %w", err)
+	}
+	if len(out) > 0 || !hasLag {
+		return out, nil
+	}
+
+	err = s.walk(OIDIfStackStatus, func(pdu gosnmp.SnmpPDU) error {
+		higher, lower, ok := stackIndexFromOID(pdu.Name)
+		// 0 on either side marks the top or bottom of a stack, not a
+		// pair of interfaces. Only an active row (RowStatus 1) counts.
+		if !ok || higher == 0 || lower == 0 || higher == lower || integerValue(pdu) != 1 {
+			return nil
+		}
+		if ifType[higher] != ifTypeIEEE8023adLag {
+			return nil
+		}
+		if _, known := ifType[lower]; !known {
+			return nil
+		}
+		// A port under two aggregates is not something a device should
+		// report; the lower ifIndex wins so the answer does not change
+		// from walk to walk.
+		if cur, dup := out[lower]; !dup || higher < cur {
+			out[lower] = higher
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ifStackStatus: %w", err)
+	}
+	return out, nil
+}
+
+// applyLagMembership sets LagIfIndex on each interface from lag (member
+// ifIndex → aggregate ifIndex). A nil map leaves every interface at 0.
+func applyLagMembership(ifaces []Interface, lag map[uint32]uint32) {
+	for i := range ifaces {
+		ifaces[i].LagIfIndex = lag[ifaces[i].IfIndex]
+	}
+}
+
+// stackIndexFromOID extracts (ifStackHigherLayer, ifStackLowerLayer)
+// from an ifStackStatus instance OID.
+func stackIndexFromOID(full string) (higher, lower uint32, ok bool) {
+	tail, found := strings.CutPrefix(strings.TrimPrefix(full, "."), OIDIfStackStatus+".")
+	if !found {
+		return 0, 0, false
+	}
+	parts := strings.Split(tail, ".")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	h, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil {
+		return 0, 0, false
+	}
+	l, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return 0, 0, false
+	}
+	return uint32(h), uint32(l), true
 }
 
 func ensure(m map[uint32]*Interface, idx uint32) *Interface {

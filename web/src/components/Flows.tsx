@@ -13,6 +13,7 @@ import type {
   FlowsListResponse,
   FlowsListSort,
   RecentFlow,
+  SNMPInterface,
   TopASN,
   TopInterface,
   TopTalker,
@@ -25,6 +26,14 @@ import type {
 import { labelExporter, labelInterface } from '../api'
 import { useFilters, toQuery, keyLabelFor, FILTER_KEYS, type Filter, type FilterKey } from '../filters'
 import { rangeLabel, toApi, useLiveInterval, type TimeRange } from '../timeRange'
+import {
+  groupLagMembers,
+  ifaceName,
+  lagOf,
+  lagRedirect,
+  redirectNote,
+  type IfaceFlowsSeen,
+} from '../lib/lagMembers'
 import { ServiceLabel, useServiceName } from './ServiceLabel'
 import { LiveTail } from './LiveTail'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
@@ -461,6 +470,7 @@ function FilterBar({
           onClear={(k) => onRemove(k)}
         />
       </div>
+      <LagRedirectNote exporter={activeExporter} filters={filters} onAdd={onAdd} />
       {/* Row 2 — chips strip + "+ More" + clear */}
       <div className="flex items-center gap-2 px-4 py-2 flex-wrap">
         <span className="text-[10.5px] uppercase tracking-[0.1em] text-faint font-semibold mr-1">
@@ -695,6 +705,89 @@ function ifaceDirFlows(r: TopInterface | undefined, dir: IfaceKey): number {
   return dir === 'input_ifindex' ? r.in_flows : r.out_flows
 }
 
+// ifaceFlowsSeen is what the per-interface totals prove about one
+// direction, in the form the port-channel helpers read. An empty reply
+// proves nothing about any one port: the device has no flows to show
+// at all.
+function ifaceFlowsSeen(
+  seen: { rows: TopInterface[] | undefined; byIfindex: Map<number, TopInterface>; complete: boolean },
+  direction: IfaceKey,
+): IfaceFlowsSeen {
+  return {
+    known: seen.rows !== undefined && seen.rows.length > 0,
+    complete: seen.complete,
+    flowsOf: (ifindex) => {
+      const r = seen.byIfindex.get(ifindex)
+      return r ? ifaceDirFlows(r, direction) : undefined
+    },
+  }
+}
+
+// LagRedirectNote says, under the Device and Interface inputs, that the
+// interface filter names a port-channel because the operator picked
+// one of its members, and offers the member itself. It reads the
+// member from the chip (Filter.via) and shows nothing unless the
+// device's interfaces confirm the membership.
+function LagRedirectNote({
+  exporter,
+  filters,
+  onAdd,
+}: {
+  exporter?: string
+  filters: Filter[]
+  onAdd: (f: Filter) => void
+}) {
+  const chips = filters.filter(
+    (f): f is Filter & { key: IfaceKey; via: string } =>
+      (f.key === 'input_ifindex' || f.key === 'output_ifindex') && !!f.via,
+  )
+  const inv = useQuery({
+    queryKey: ['device-inventory', exporter ?? ''],
+    queryFn: () => api.deviceInventory(exporter!),
+    enabled: !!exporter && chips.length > 0,
+    staleTime: 60_000,
+    refetchInterval: false,
+  })
+  const notes = chips.flatMap((chip) => {
+    const note = redirectNote(Number(chip.value), Number(chip.via), inv.data?.interfaces)
+    return note ? [{ chip, note }] : []
+  })
+  if (notes.length === 0) return null
+  return (
+    <>
+      {notes.map(({ chip, note }) => (
+        <div
+          key={chip.key}
+          className="flex items-baseline gap-3 px-4 py-2 border-b border-line-soft bg-accent-wash font-mono text-[11.5px] text-dim"
+          data-testid="lag-redirect-note"
+          data-direction={IFACE_DIR_WORD[chip.key]}
+        >
+          <span>
+            <span className="text-text">{note.member.name}</span> is a member of{' '}
+            <span className="text-text">{note.lag.name}</span>; showing{' '}
+            <span className="text-text">{note.lag.name}</span>
+          </span>
+          <button
+            type="button"
+            data-testid="lag-redirect-show-member"
+            onClick={() =>
+              onAdd({
+                key: chip.key,
+                value: String(note.member.ifindex),
+                label: note.member.name,
+                keyLabel: IFACE_KEY_LABELS[chip.key],
+              })
+            }
+            className="text-accent hover:underline"
+          >
+            show {note.member.name} itself
+          </button>
+        </div>
+      ))}
+    </>
+  )
+}
+
 // InterfacePicker is the prominent Interface field. It resolves an
 // interface name (if_descr or if_alias substring match) against the
 // SNMP-walked inventory of the selected exporter and chips the
@@ -774,6 +867,14 @@ function InterfacePicker({
         ifaceDirBytes(seen.byIfindex.get(b.ifindex), direction) -
           ifaceDirBytes(seen.byIfindex.get(a.ifindex), direction),
     )
+  // Members with no flows of their own this way are listed under their
+  // port-channel, where their traffic is. A member that carries flows,
+  // or that was named exactly, keeps its place.
+  const rows = groupLagMembers(
+    matches,
+    (i) => isExact(i) || ifaceDirFlows(seen.byIfindex.get(i.ifindex), direction) > 0,
+  )
+  const flowsSeen = ifaceFlowsSeen(seen, direction)
   const chooseDirection = (next: IfaceKey) => {
     setPickDirection(next)
     if (chipped && chipped !== next && directionChip) {
@@ -785,6 +886,7 @@ function InterfacePicker({
         value: directionChip.value,
         label: directionChip.label,
         keyLabel: IFACE_KEY_LABELS[next],
+        via: directionChip.via,
       })
     }
   }
@@ -793,13 +895,29 @@ function InterfacePicker({
     setPickDirection(direction)
     onClear(direction)
   }
-  const submit = (i: { ifindex: number; if_descr: string; if_alias: string }) => {
-    onSubmit({
-      key: direction,
-      value: String(i.ifindex),
-      label: i.if_descr || i.if_alias || `ifindex ${i.ifindex}`,
-      keyLabel: IFACE_KEY_LABELS[direction],
-    })
+  const submit = (i: SNMPInterface) => {
+    // A member proven to have no flows of its own this way is swapped
+    // for its port-channel, where the device reports them. The chip
+    // remembers the member, so the filter bar can say so and offer the
+    // member itself. Decided from what is already loaded: nothing is
+    // awaited between the click and the chip.
+    const lag = lagRedirect(i, flowsSeen)
+    onSubmit(
+      lag
+        ? {
+            key: direction,
+            value: String(lag.ifindex),
+            label: lag.name,
+            keyLabel: IFACE_KEY_LABELS[direction],
+            via: String(i.ifindex),
+          }
+        : {
+            key: direction,
+            value: String(i.ifindex),
+            label: ifaceName(i),
+            keyLabel: IFACE_KEY_LABELS[direction],
+          },
+    )
     setText('')
     setOpen(false)
   }
@@ -855,7 +973,7 @@ function InterfacePicker({
           onFocus={() => exporter && setOpen(true)}
           onBlur={() => window.setTimeout(() => setOpen(false), 150)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && matches.length > 0) submit(matches[0])
+            if (e.key === 'Enter' && rows.length > 0) submit(rows[0].iface)
             else if (e.key === 'Escape') setOpen(false)
           }}
           disabled={!exporter}
@@ -864,18 +982,21 @@ function InterfacePicker({
           className="font-mono text-[12px] bg-ink border border-line text-text px-2 py-1 outline-none focus:border-accent w-[260px] disabled:bg-surface disabled:text-faint disabled:cursor-not-allowed"
         />
       )}
-      {open && matches.length > 0 && !directionChip && (
+      {open && rows.length > 0 && !directionChip && (
         <ul className="absolute z-20 top-full left-[120px] mt-1 max-h-[320px] overflow-auto bg-ink border border-line shadow-lg min-w-[300px]">
-          {matches.map((i) => (
+          {rows.map(({ iface: i, under }) => {
+            const lag = lagOf(i)
+            return (
             <li key={i.ifindex}>
               <button
                 type="button"
                 data-testid={`iface-option-${i.ifindex}`}
+                data-under-lag={under ? 'true' : undefined}
                 onMouseDown={(e) => {
                   e.preventDefault()
                   submit(i)
                 }}
-                className="block w-full text-left px-3 py-1.5 font-mono text-[12px] hover:bg-surface"
+                className={`block w-full text-left py-1.5 pr-3 font-mono text-[12px] hover:bg-surface ${under ? 'pl-7' : 'pl-3'}`}
               >
                 <div className="flex items-baseline gap-2">
                   <span className="text-text truncate">
@@ -895,6 +1016,11 @@ function InterfacePicker({
                     ifindex={i.ifindex}
                   />
                 </div>
+                {lag && (
+                  <div className="text-dim text-[10.5px] truncate" data-testid={`iface-option-lag-${i.ifindex}`}>
+                    member of {lag.name}
+                  </div>
+                )}
                 {i.if_alias && (
                   <div className="text-faint text-[10.5px] italic truncate">
                     {i.if_alias}
@@ -902,7 +1028,8 @@ function InterfacePicker({
                 )}
               </button>
             </li>
-          ))}
+            )
+          })}
         </ul>
       )}
     </div>
@@ -1002,6 +1129,8 @@ function NoFlowsForInterface({
   if (!row && !seen.complete) return null
   const names = new Map((inv.data?.interfaces ?? []).map((i) => [i.ifindex, i.if_descr]))
   const name = names.get(ifindex) || row?.if_descr || `ifindex ${ifindex}`
+  // The port-channel this interface is a member of, when SNMP read it.
+  const lag = lagOf((inv.data?.interfaces ?? []).find((i) => i.ifindex === ifindex))
   const word = IFACE_DIR_WORD[direction]
   const other: IfaceKey = direction === 'input_ifindex' ? 'output_ifindex' : 'input_ifindex'
   const there = ifaceDirFlows(row, other)
@@ -1023,10 +1152,33 @@ function NoFlowsForInterface({
         )}
         .
       </div>
-      <div className="mt-1 text-faint">
-        A port in a port-channel is usually reported under the port-channel, and routed traffic under
-        its VLAN or sub-interface.
-      </div>
+      {lag ? (
+        <div className="mt-1 text-faint" data-testid="investigate-noflows-lag">
+          {name} is a member of <span className="text-text">{lag.name}</span>, and a device usually reports
+          a member's flows under its port-channel.{' '}
+          <button
+            type="button"
+            data-testid="investigate-noflows-lag-pick"
+            onClick={() =>
+              onAdd({
+                key: direction,
+                value: String(lag.ifindex),
+                label: lag.name,
+                keyLabel: IFACE_KEY_LABELS[direction],
+                via: String(ifindex),
+              })
+            }
+            className="text-accent hover:underline"
+          >
+            show {lag.name}
+          </button>
+        </div>
+      ) : (
+        <div className="mt-1 text-faint">
+          A port in a port-channel is usually reported under the port-channel, and routed traffic under
+          its VLAN or sub-interface.
+        </div>
+      )}
       {busy.length > 0 && (
         <div className="mt-3 flex items-center justify-center gap-2 flex-wrap">
           <span className="text-faint">interfaces with flows {word}:</span>

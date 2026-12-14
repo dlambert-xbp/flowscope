@@ -297,7 +297,9 @@ var (
 	// "interfaces" = the interface table walk stopped part-way (the
 	// walk's interface rows are not written), "resources" = a CPU,
 	// memory, storage, sensor or power-supply table stopped part-way (its
-	// samples are not written), "persist" = ClickHouse insert.
+	// samples are not written), "lag_membership" = the port-channel
+	// membership column stopped part-way (the interface rows are written
+	// with membership unknown), "persist" = ClickHouse insert.
 	SNMPWalkFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_walk_failures_total",

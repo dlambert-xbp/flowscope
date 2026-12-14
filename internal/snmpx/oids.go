@@ -38,6 +38,18 @@ const (
 	OIDIfHighSpeed = "1.3.6.1.2.1.31.1.1.1.15" // Mbps; preferred over ifSpeed
 	OIDIfAlias     = "1.3.6.1.2.1.31.1.1.1.18" // operator description
 
+	// Port-channel (LAG) membership, read once per interface walk.
+	//
+	// IEEE8023-LAG-MIB dot3adAggPortAttachedAggID is indexed by the
+	// member port's ifIndex; its value is the ifIndex of the aggregate
+	// the port is attached to, 0 when it is attached to none.
+	OIDDot3adAggPortAttachedAggID = "1.2.840.10006.300.43.1.2.1.1.13"
+	// IF-MIB ifStackTable ifStackStatus, indexed by
+	// (ifStackHigherLayer, ifStackLowerLayer). Read only when the LAG
+	// MIB names no member: a port is a member when the layer above it is
+	// an interface of ifType ieee8023adLag.
+	OIDIfStackStatus = "1.3.6.1.2.1.31.1.2.1.3"
+
 	// HOST-RESOURCES-MIB — generic CPU + memory + storage. Works on
 	// Linux/BSD and a subset of enterprise switches; commonly partial
 	// or missing on network gear (which is why we also fall back to

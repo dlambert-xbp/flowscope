@@ -74,6 +74,24 @@ describe('useFilters', () => {
     expect(window.location.search).toBe('?window=15m')
   })
 
+  it('round-trips the member a port-channel filter was picked through, and drops it with the chip', () => {
+    visit('/?exporter=192.0.2.1&output_ifindex=1000010&_l_output_ifindex=Port-Channel10&_via_output_ifindex=1')
+    const { result } = renderHook(() => useFilters())
+    expect(result.current.filters).toEqual([
+      { key: 'exporter', value: '192.0.2.1' },
+      { key: 'output_ifindex', value: '1000010', label: 'Port-Channel10', via: '1' },
+    ])
+    expect(window.location.search).toBe(
+      '?exporter=192.0.2.1&output_ifindex=1000010&_l_output_ifindex=Port-Channel10&_via_output_ifindex=1',
+    )
+    // Picking another interface replaces the chip and what came with it.
+    act(() => result.current.add({ key: 'output_ifindex', value: '2', label: 'Ethernet2' }))
+    expect(window.location.search).toBe('?exporter=192.0.2.1&output_ifindex=2&_l_output_ifindex=Ethernet2')
+    act(() => result.current.add({ key: 'output_ifindex', value: '1000010', label: 'Port-Channel10', via: '1' }))
+    act(() => result.current.remove('output_ifindex'))
+    expect(window.location.search).toBe('?exporter=192.0.2.1')
+  })
+
   it('reads the address again on back / forward', () => {
     const { result } = renderHook(() => useFilters())
     expect(result.current.filters).toEqual([])
