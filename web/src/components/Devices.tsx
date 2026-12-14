@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { HttpError, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
 import type {
   BGPPeerRow,
@@ -32,6 +32,7 @@ import { useAppChoice } from './ui/appConfirm'
 import { getConfig } from '../config'
 import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
 import { FleetTable } from './FleetTable'
+import { DEVICE_IFACE_PARAM } from '../lib/fleet'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -96,11 +97,43 @@ function writeDeviceToURL(exporter: string | null) {
   } else {
     sp.delete(DEVICE_PARAM)
   }
+  // ?iface= names an interface of the device it arrived with: picking
+  // another device, or none, drops it.
+  sp.delete(DEVICE_IFACE_PARAM)
   const qs = sp.toString()
   const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
   if (window.location.pathname + window.location.search !== next) {
     window.history.replaceState({}, '', next)
   }
+}
+
+// ?iface=<ifindex> beside ?device= opens the device on its Interfaces
+// sub-tab with that interface's chart open. The header search writes
+// it; null when absent or not an ifindex.
+function readIfaceFromURL(): number | null {
+  if (typeof window === 'undefined') return null
+  const v = new URLSearchParams(window.location.search).get(DEVICE_IFACE_PARAM)
+  if (v === null || !/^\d{1,10}$/.test(v)) return null
+  const n = Number(v)
+  return n <= 0xffffffff ? n : null
+}
+
+// IfaceFocus is one request to show an interface of the selected
+// device. Requests are told apart by identity, not by ifindex.
+type IfaceFocus = { ifindex: number }
+
+function readIfaceFocus(): IfaceFocus | null {
+  const ifindex = readIfaceFromURL()
+  return ifindex === null ? null : { ifindex }
+}
+
+function clearIfaceFromURL() {
+  if (typeof window === 'undefined') return
+  const sp = new URLSearchParams(window.location.search)
+  if (!sp.has(DEVICE_IFACE_PARAM)) return
+  sp.delete(DEVICE_IFACE_PARAM)
+  const qs = sp.toString()
+  window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
 }
 
 // ?discovered=1 shows the Discovered inbox in place of a device's
@@ -258,17 +291,28 @@ export function Devices({
   // Whether the Discovered inbox is showing instead of a device or the
   // fleet table.
   const [discoveredOpen, setDiscoveredOpenState] = useState<boolean>(() => readDiscoveredFromURL())
+  // The interface ?iface= asks the selected device to show. A new
+  // object each time the address is read, so arriving at the same
+  // interface twice (the header search, again) shows it again.
+  const [ifaceFocus, setIfaceFocus] = useState<IfaceFocus | null>(() => readIfaceFocus())
   useEffect(() => {
     const onPop = () => {
       setSelectedState(readDeviceFromURL())
       setDiscoveredOpenState(readDiscoveredFromURL())
+      setIfaceFocus(readIfaceFocus())
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
   const setSelected = useCallback((exporter: string | null) => {
     setSelectedState(exporter)
+    // writeDeviceToURL drops ?iface= with the device it belonged to.
+    setIfaceFocus(null)
     writeDeviceToURL(exporter)
+  }, [])
+  const clearIfaceFocus = useCallback(() => {
+    setIfaceFocus(null)
+    clearIfaceFromURL()
   }, [])
   const setDiscoveredOpen = useCallback((open: boolean) => {
     setDiscoveredOpenState(open)
@@ -347,6 +391,8 @@ export function Devices({
           serverNowMs={serverNowMs}
           onInvestigate={onInvestigate}
           onBack={openFleet}
+          ifaceFocus={ifaceFocus}
+          onLeaveIface={clearIfaceFocus}
         />
       )}
     </div>
@@ -923,6 +969,8 @@ function Feature({
   serverNowMs,
   onInvestigate,
   onBack,
+  ifaceFocus,
+  onLeaveIface,
 }: {
   exporter: string | null
   range: TimeRange
@@ -931,8 +979,24 @@ function Feature({
   onInvestigate?: (chips: Filter[]) => void
   // onBack returns to the fleet table.
   onBack: () => void
+  // ifaceFocus is the interface ?iface= asks for; onLeaveIface drops
+  // it once the operator moves to another sub-tab.
+  ifaceFocus: IfaceFocus | null
+  onLeaveIface: () => void
 }) {
-  const [sub, setSub] = useState<SubTab>('summary')
+  const [sub, setSub] = useState<SubTab>(ifaceFocus ? 'interfaces' : 'summary')
+  // A new request for an interface (the header search, while a device
+  // is already open) switches to the Interfaces sub-tab in the same
+  // render, not one paint later.
+  const [seenFocus, setSeenFocus] = useState(ifaceFocus)
+  if (ifaceFocus !== seenFocus) {
+    setSeenFocus(ifaceFocus)
+    if (ifaceFocus) setSub('interfaces')
+  }
+  const changeSub = (next: SubTab) => {
+    setSub(next)
+    if (next !== 'interfaces' && ifaceFocus) onLeaveIface()
+  }
   // Reuse the same query key FeatureHeader uses so TanStack dedupes —
   // we just want the SNMP sys_name, if it's been walked, to label the
   // exporter chip when the operator deep-links into Flows.
@@ -961,7 +1025,7 @@ function Feature({
         serverNowMs={serverNowMs}
         onBack={onBack}
       />
-      <SubTabs active={sub} onChange={setSub} />
+      <SubTabs active={sub} onChange={changeSub} />
       <div>
         {sub === 'summary' && <SummaryTab exporter={exporter} range={range} rangeKey={rangeKey} />}
         {sub === 'interfaces' && (
@@ -971,6 +1035,7 @@ function Feature({
             range={range}
             rangeKey={rangeKey}
             onInvestigate={onInvestigate}
+            focus={ifaceFocus}
           />
         )}
         {sub === 'flows' && (
@@ -2164,24 +2229,28 @@ function InterfacesTab({
   range,
   rangeKey,
   onInvestigate,
+  focus,
 }: {
   exporter: string
   exporterLabel: string
   range: TimeRange
   rangeKey: unknown
   onInvestigate?: (chips: Filter[]) => void
+  // focus is the interface ?iface= asks for (the header search): its
+  // chart opens and its row is marked and scrolled to.
+  focus: IfaceFocus | null
 }) {
   // Multiple charts can be open at once. Stored as a Set keyed by
   // ifindex. Reset whenever the selected exporter changes — many
   // devices share interface names / ifindexes, so a "stale" open
   // chart from a previous device would silently show that other
-  // device's data.
+  // device's data. A request for one interface opens that one alone.
   const [activeIfindexes, setActiveIfindexes] = useState<Set<number>>(
-    () => new Set(),
+    () => new Set(focus ? [focus.ifindex] : []),
   )
   useEffect(() => {
-    setActiveIfindexes(new Set())
-  }, [exporter])
+    setActiveIfindexes(new Set(focus ? [focus.ifindex] : []))
+  }, [exporter, focus])
   const toggleChart = (ifindex: number) => {
     setActiveIfindexes((prev) => {
       const next = new Set(prev)
@@ -2212,8 +2281,49 @@ function InterfacesTab({
     key: 'interface',
     dir: 'asc',
   })
+  // Scroll to the asked-for interface once, when its row is first on
+  // the page; later refreshes leave the scroll position alone.
+  const focusIfindex = focus ? focus.ifindex : null
+  const focusListed = focusIfindex !== null && ifaces.some((i) => i.ifindex === focusIfindex)
+  const focusRow = useRef<HTMLTableRowElement>(null)
+  useEffect(() => {
+    if (focusListed) focusRow.current?.scrollIntoView({ block: 'center' })
+  }, [focusListed, focus, exporter])
+  // The list holds only interfaces with counter samples in the range;
+  // the search finds every interface SNMP has named. Say so rather
+  // than land on a list that silently lacks the one asked for.
+  const focusMissing = focusIfindex !== null && !focusListed && !q.isLoading && !q.error
   return (
     <div>
+      {focusMissing && (
+        <div
+          className="flex items-baseline gap-3 px-4 py-3 border-b border-line bg-accent-wash font-mono text-[12px] text-dim"
+          data-testid="device-iface-focus-missing"
+        >
+          <span>
+            ifindex {focusIfindex} has no counter samples in {winLabel}, so it is not listed below
+          </span>
+          {onInvestigate && (
+            <button
+              type="button"
+              className="ml-auto text-[10.5px] tracking-[0.06em] text-accent hover:underline"
+              onClick={() =>
+                onInvestigate([
+                  { key: 'exporter', value: exporter, label: exporterLabel || undefined },
+                  {
+                    key: 'output_ifindex',
+                    value: String(focusIfindex),
+                    label: `ifindex ${focusIfindex}`,
+                    keyLabel: 'out iface',
+                  },
+                ])
+              }
+            >
+              investigate its flows →
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex items-baseline gap-3 px-4 py-3 border-b border-line">
         <span className="text-[11px] uppercase tracking-[0.1em] text-dim font-semibold">
           All interfaces
@@ -2291,7 +2401,13 @@ function InterfacesTab({
                 : undefined
               return (
                 <Fragment key={i.ifindex}>
-                  <tr className="hover:bg-surface group">
+                  <tr
+                    ref={i.ifindex === focusIfindex ? focusRow : undefined}
+                    className={`hover:bg-surface group ${i.ifindex === focusIfindex ? 'bg-accent-wash' : ''}`}
+                    data-testid="device-iface-row"
+                    data-ifindex={i.ifindex}
+                    data-focused={i.ifindex === focusIfindex ? 'true' : undefined}
+                  >
                     <td>
                       {investigate ? (
                         <button

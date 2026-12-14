@@ -289,6 +289,7 @@ Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and fl
 | Top-N | `GET /api/top/{talkers,services,protocols,conversations,interfaces,asn}` |
 | Devices | `GET /api/devices` · `/api/devices/{exporter}` · `…/{inventory,bgp,neighbors,resources}` · `POST …/snmp/walk` · `GET /api/topology` |
 | Interfaces | `GET /api/interfaces` · `/api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` |
+| Search | `GET /api/search?q=<text>&limit=N` (devices by name or address, interfaces by name or description; per-group limit, default 8, max 25) |
 | Alerts | `GET /api/alerts` · `/api/alerts/summary` · `POST /api/alerts/{id}/{ack,close}` · CRUD + preview on `/api/alerts/instances` · `/api/alerts/templates` |
 | SNMP | Credentials (`/api/snmp/credentials/{exporter}`, `…/test`), profiles (`/api/snmp/profiles`), discovery (`/api/snmp/scan`, `…/{id}/commit`) |
 | Services | `/api/services/{library,lookup,custom}` |

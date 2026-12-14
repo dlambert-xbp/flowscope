@@ -423,9 +423,15 @@ const P = {
 
 export const FLEET_PARAMS: readonly string[] = Object.values(P)
 
-// Every parameter that belongs to the Devices tab: the selected device,
-// the Discovered inbox, and the fleet table's view.
-export const DEVICES_TAB_PARAMS: readonly string[] = ['device', 'discovered', ...FLEET_PARAMS]
+// ?iface=<ifindex> beside ?device= opens that device on its Interfaces
+// sub-tab with that interface's chart open: where the header search
+// lands for an interface.
+export const DEVICE_IFACE_PARAM = 'iface'
+
+// Every parameter that belongs to the Devices tab: the selected device
+// (and an interface of it), the Discovered inbox, and the fleet table's
+// view.
+export const DEVICES_TAB_PARAMS: readonly string[] = ['device', DEVICE_IFACE_PARAM, 'discovered', ...FLEET_PARAMS]
 
 export function readFleetView(search: string = window.location.search): FleetView {
   const sp = new URLSearchParams(search)
@@ -477,10 +483,11 @@ export function writeFleetView(v: FleetView): void {
   }
 }
 
-// Where on the Devices tab a link lands: one device, the Discovered
-// inbox, or the fleet table in a given view.
+// Where on the Devices tab a link lands: one device (optionally one of
+// its interfaces, by ifindex), the Discovered inbox, or the fleet table
+// in a given view.
 export type DevicesTarget =
-  | { device: string }
+  | { device: string; iface?: number }
   | { discovered: true }
   | { fleet: Partial<FleetView> }
 
@@ -491,8 +498,10 @@ export function devicesHref(target: DevicesTarget): string {
   const sp = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search)
   for (const p of DEVICES_TAB_PARAMS) sp.delete(p)
   sp.set('tab', 'devices')
-  if ('device' in target) sp.set('device', target.device)
-  else if ('discovered' in target) sp.set('discovered', '1')
+  if ('device' in target) {
+    sp.set('device', target.device)
+    if (target.iface !== undefined) sp.set(DEVICE_IFACE_PARAM, String(target.iface))
+  } else if ('discovered' in target) sp.set('discovered', '1')
   else applyFleetView(sp, target.fleet)
   return hrefFor(sp)
 }

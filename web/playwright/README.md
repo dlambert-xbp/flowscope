@@ -114,6 +114,15 @@ notice immediately if broken:
     way back keeps the view, and the CSV export holds the filtered
     rows with formula-like names made safe. A rail group lists 50
     devices until asked for all; the rail filter searches every device.
+19. Header search (`/api/search`, the device list, the device and its
+    interfaces stubbed): Ctrl+K and "/" focus the box, one character is
+    not searched for, a device and an interface are listed, the arrow
+    keys move the active row and Enter opens the device on the Devices
+    tab, a click opens the interface on that device's Interfaces
+    sub-tab (`?iface=`), Escape and a click outside close the list. An
+    address, a port or an AS number lists flow searches that open
+    Flows → Investigate with that filter. A failed search shows an
+    error row, not "no matches".
 20. Flows → Live tail follows the filter chips (/api/flows/recent
     stubbed): with a chip in the URL the request carries it and the
     tail says it is filtered, without chips it says "all exporters";

@@ -19,7 +19,8 @@ import { ThemeToggle } from './theme'
 import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
-import { DEVICES_TAB_PARAMS } from './lib/fleet'
+import { DEVICES_TAB_PARAMS, devicesHref } from './lib/fleet'
+import { GlobalSearch } from './components/GlobalSearch'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
@@ -114,6 +115,24 @@ export function App() {
     },
     [setTab],
   )
+  // The header search can land on the tab that is already showing,
+  // whose components read the address only as they mount or on
+  // back/forward. So after writing the address it announces the change
+  // the way back/forward does, and they read it again.
+  const searchOpenDevice = useCallback(
+    (exporter: string, ifindex?: number) => {
+      openDevices(devicesHref({ device: exporter, iface: ifindex }))
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    },
+    [openDevices],
+  )
+  const searchInvestigate = useCallback(
+    (chips: Filter[]) => {
+      navigateToFlowsInvestigate(chips)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    },
+    [navigateToFlowsInvestigate],
+  )
   const tr = useTimeRange()
   const showRange = TIME_TABS.has(tab)
   const qc = useQueryClient()
@@ -123,7 +142,17 @@ export function App() {
       style={{ gridTemplateRows: '32px 44px 32px 1fr 24px' }}
     >
       <Strip />
-      <Bar tab={tab} onTab={setTab} />
+      <Bar
+        tab={tab}
+        onTab={setTab}
+        search={
+          <GlobalSearch
+            onOpenDevice={searchOpenDevice}
+            onOpenInterface={searchOpenDevice}
+            onInvestigate={searchInvestigate}
+          />
+        }
+      />
       <PageContext tab={tab} showRange={showRange} range={tr.range} onRangeChange={tr.set} />
       <main className="overflow-auto" data-testid={`tab-panel-${tab}`}>
         {/* A render crash stays inside the tab; switching tabs clears it. */}
@@ -420,7 +449,7 @@ function useDevicesBar() {
   })
 }
 
-function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
+function Bar({ tab, onTab, search }: { tab: Tab; onTab: (t: Tab) => void; search: ReactNode }) {
   const summary = useHeadlineSummary()
   const devices = useDevicesBar()
   // Alerts are not time-windowed: the badge keeps updating even when
@@ -468,17 +497,7 @@ function Bar({ tab, onTab }: { tab: Tab; onTab: (t: Tab) => void }) {
         <TabBtn id="alerts" active={tab} onTab={onTab} label="Alerts" count={fmt.compact(openAlertCount)} tone={alertTone} />
         <TabBtn id="settings" active={tab} onTab={onTab} label="Settings" />
       </div>
-      <div className="px-4">
-        <div className="flex items-center gap-2 px-3 h-7 bg-surface border border-line">
-          <span className="text-faint text-[12px]">⌕</span>
-          <input
-            disabled
-            placeholder="search exporters, interfaces, IPs (coming soon)"
-            className="w-full text-[12.5px] placeholder:text-faint disabled:cursor-not-allowed bg-transparent outline-none"
-          />
-          <span className="text-faint text-[10.5px] border border-line px-1.5 py-px font-mono">⌘K</span>
-        </div>
-      </div>
+      <div className="px-4">{search}</div>
       <div className="flex items-center justify-end gap-3 px-4 h-full border-l border-line">
         <ThemeToggle />
         <a className="text-faint text-[11px] hover:text-text" href="/metrics">/metrics</a>
@@ -619,9 +638,7 @@ function Cmd() {
       <Kbd>Enter</Kbd>
       <span>open</span>
       <Kbd>/</Kbd>
-      <span>filter</span>
-      <Kbd>⌘K</Kbd>
-      <span>command</span>
+      <span>search</span>
       <Kbd>?</Kbd>
       <span>help</span>
       <div className="ml-auto flex gap-4">
