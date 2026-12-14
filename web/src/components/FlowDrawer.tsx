@@ -74,6 +74,7 @@ export function FlowDrawer({
       className="fixed inset-0 z-30"
       role="dialog"
       aria-modal="true"
+      data-testid="flow-drawer"
       aria-label={`Flow drilldown: ${drill.title}`}
     >
       <button

@@ -239,6 +239,7 @@ func run() error {
 		r.Get("/api/topology", h.topology)
 		r.Get("/api/interfaces", h.interfaces)
 		r.Get("/api/exporters/heard", h.exportersHeard)
+		r.Get("/api/search", h.search)
 		r.Get("/api/interfaces/{exporter}/{ifindex}/timeseries", h.interfaceTimeseries)
 		r.Get("/api/top/talkers", h.topTalkers)
 		r.Get("/api/top/services", h.topServices)

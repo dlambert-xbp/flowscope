@@ -93,6 +93,35 @@ export type Device = {
   last_walked: string
 }
 
+// One device matched by /api/search (store.SearchDevice): the fields of
+// a Device that say which device it is.
+export type SearchDevice = {
+  exporter: string
+  sys_name: string // empty when SNMP has not walked it
+  // Absent when the device was never heard from (SNMP only).
+  last_heard?: string
+}
+
+// One interface matched by /api/search (store.SearchInterface). The
+// names come from SNMP, so every match has been walked.
+export type SearchInterface = {
+  exporter: string
+  sys_name: string
+  ifindex: number
+  if_descr: string
+  if_alias: string
+}
+
+// The /api/search answer. limit is per group; truncated says which
+// groups had more matches than that.
+export type SearchResults = {
+  query: string
+  limit: number
+  devices: SearchDevice[]
+  interfaces: SearchInterface[]
+  truncated: { devices: boolean; interfaces: boolean }
+}
+
 // isEpoch returns true when the supplied ISO timestamp represents the
 // unix epoch (or earlier). Used to distinguish "no data" from "stale
 // data" — the QueryDevices SQL substitutes epoch via ifNull() when a
@@ -1053,6 +1082,13 @@ export const api = {
   // sFlow counter samples, NetFlow v9 / IPFIX templates.
   exportersHeard: (seconds: number) =>
     getJSON<{ heard: number; window: string }>(`/api/exporters/heard?seconds=${seconds}`),
+  // search finds devices by name or address and interfaces by name or
+  // description, for the header search box. The server answers with
+  // empty groups for fewer than two characters and 400s above 100.
+  search: (q: string, limit?: number) =>
+    getJSON<SearchResults>(
+      `/api/search?q=${encodeURIComponent(q)}${limit ? `&limit=${limit}` : ''}`,
+    ),
   healthStreams: (range?: TimeRangeArg) =>
     getJSON<{ count: number; rows: StreamRow[]; window: string }>(
       `/api/health/streams?${timeQuery(range)}`,
