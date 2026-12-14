@@ -45,44 +45,45 @@
 
 /* Light theme — same trading-terminal grammar (hairline grid, single
    accent, semantic state colors) on a dimmed warm paper ground: the
-   page is a mid grey-beige (luminance 0.76, not 0.94), so nothing on
-   screen glares, and panels, headers and hovers step darker from it.
-   Every text tier clears 4.5:1 on every background. The state colours
-   clear it on ink, surface and raise; on hover, accent, warn and ok
-   drop to about 4.3:1.
+   page is a mid grey-beige (luminance 0.58; it was 0.76 and still read
+   as bright), so nothing on screen glares, and panels, headers and
+   hovers step darker from it. Hairlines are 2:1 against the page so
+   rules and bar tracks stay visible. Every text tier clears 4.5:1 on
+   every background. The state colours clear it on ink, surface and
+   raise; on hover, accent drops to 4.3:1.
    Activated by [data-theme="light"] on <html>; the bootstrap script in
    index.html sets the attribute synchronously to avoid a flash. */
 :root[data-theme="light"] {
-  --color-ink: #e4e2dd;
-  --color-surface: #dcd9d2;
-  --color-raise: #d6d2c9;
-  --color-hover: #cfcbc1;
-  --color-line: #b4afa2;
-  --color-line-soft: #ccc7bb;
+  --color-ink: #cbc8c0;
+  --color-surface: #c3bfb6;
+  --color-raise: #bcb8ae;
+  --color-hover: #b4b0a5;
+  --color-line: #928d81;
+  --color-line-soft: #aaa59a;
 
-  --color-text: #161618;
-  --color-dim: #3d3c36;
-  --color-faint: #565550;
+  --color-text: #121214;
+  --color-dim: #302f2a;
+  --color-faint: #42413b;
 
-  --color-accent: #a33203;
-  --color-accent-dim: #832602;
+  --color-accent: #832702;
+  --color-accent-dim: #6b1f02;
   --color-accent-wash: rgba(255, 91, 31, 0.10);
 
-  --color-crit: #890517;
+  --color-crit: #7a0414;
   --color-crit-wash: rgba(224, 70, 70, 0.12);
 
-  --color-warn: #745407;
+  --color-warn: #584004;
   --color-warn-wash: rgba(212, 160, 23, 0.16);
 
-  --color-ok: #096740;
+  --color-ok: #064f2d;
   --color-ok-wash: rgba(90, 156, 95, 0.11);
 
-  --color-grid-line: #c4bfb3;
+  --color-grid-line: #a8a398;
   --color-selection: rgba(200, 64, 13, 0.22);
 
-  --color-series-2: #035493;
-  --color-series-3: #088a79;
-  --color-series-4: #6f44bc;
+  --color-series-2: #04467c;
+  --color-series-3: #065f53;
+  --color-series-4: #57329a;
 }
 
 html, body, #root { height: 100%; }

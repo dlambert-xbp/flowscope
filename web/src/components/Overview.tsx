@@ -865,7 +865,7 @@ function StreamsPanel({
                     <span className="text-dim">{fmt.bytes(r.bytes)}</span>
                   </div>
                 </div>
-                <div className="mt-1.5 h-px bg-line w-full overflow-hidden">
+                <div className="mt-1.5 h-0.5 bg-line w-full overflow-hidden">
                   <div
                     className="h-full bg-accent"
                     style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
@@ -1372,7 +1372,7 @@ function TopDevices({
                       </span>
                     </div>
                   </div>
-                  <div className="mt-1.5 h-px bg-line w-full overflow-hidden">
+                  <div className="mt-1.5 h-0.5 bg-line w-full overflow-hidden">
                     <div
                       className="h-full bg-accent"
                       style={{ width: `${Math.min(100, Math.max(0, share))}%` }}
