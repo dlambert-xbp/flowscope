@@ -33,6 +33,7 @@ import { getConfig } from '../config'
 import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
 import { FleetTable } from './FleetTable'
 import { DEVICE_IFACE_PARAM } from '../lib/fleet'
+import { isSearchArrival } from '../lib/search'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -291,15 +292,19 @@ export function Devices({
   // Whether the Discovered inbox is showing instead of a device or the
   // fleet table.
   const [discoveredOpen, setDiscoveredOpenState] = useState<boolean>(() => readDiscoveredFromURL())
-  // The interface ?iface= asks the selected device to show. A new
-  // object each time the address is read, so arriving at the same
-  // interface twice (the header search, again) shows it again.
+  // The interface ?iface= asks the selected device to show. The header
+  // search arriving makes a new object, so picking the same interface
+  // twice shows it again. Any other reason to read the address again
+  // (back/forward, a device forgotten) keeps the object while the
+  // interface is the same, and so leaves the list where it is.
   const [ifaceFocus, setIfaceFocus] = useState<IfaceFocus | null>(() => readIfaceFocus())
   useEffect(() => {
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
       setSelectedState(readDeviceFromURL())
       setDiscoveredOpenState(readDiscoveredFromURL())
-      setIfaceFocus(readIfaceFocus())
+      const next = readIfaceFocus()
+      const asked = isSearchArrival(e)
+      setIfaceFocus((prev) => (!asked && prev && next && prev.ifindex === next.ifindex ? prev : next))
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -2244,12 +2249,20 @@ function InterfacesTab({
   // ifindex. Reset whenever the selected exporter changes — many
   // devices share interface names / ifindexes, so a "stale" open
   // chart from a previous device would silently show that other
-  // device's data. A request for one interface opens that one alone.
+  // device's data. A request for one interface opens its chart beside
+  // those the operator already opened on this device.
   const [activeIfindexes, setActiveIfindexes] = useState<Set<number>>(
     () => new Set(focus ? [focus.ifindex] : []),
   )
+  const chartsOf = useRef(exporter)
   useEffect(() => {
-    setActiveIfindexes(new Set(focus ? [focus.ifindex] : []))
+    if (chartsOf.current !== exporter) {
+      chartsOf.current = exporter
+      setActiveIfindexes(new Set(focus ? [focus.ifindex] : []))
+      return
+    }
+    if (!focus) return
+    setActiveIfindexes((prev) => (prev.has(focus.ifindex) ? prev : new Set(prev).add(focus.ifindex)))
   }, [exporter, focus])
   const toggleChart = (ifindex: number) => {
     setActiveIfindexes((prev) => {

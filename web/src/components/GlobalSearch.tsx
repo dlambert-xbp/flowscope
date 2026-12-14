@@ -7,6 +7,8 @@ import {
   SEARCH_MIN_CHARS,
   flowSuggestions,
   isEditableTarget,
+  modalOpen,
+  stillMatching,
   type FlowSuggestion,
 } from '../lib/search'
 
@@ -65,11 +67,16 @@ export function GlobalSearch({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Chrome sends a keydown without a key when it fills a field in.
+      if (typeof e.key !== 'string') return
       const k = e.key.toLowerCase()
       const focusBox =
         (k === 'k' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) ||
         (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditableTarget(e.target))
       if (!focusBox) return
+      // Under a dialog or drawer the box is out of reach: the focus,
+      // and the dialog's own Escape, stay where they are.
+      if (modalOpen()) return
       e.preventDefault()
       inputRef.current?.focus()
       inputRef.current?.select()
@@ -96,9 +103,17 @@ export function GlobalSearch({
       return typeof was === 'string' && (term.startsWith(was) || was.startsWith(term)) ? prev : undefined
     },
   })
-  // Rows from the server belong to `term`; they are shown only while
-  // the box still holds something to search for.
-  const found = searchable && term.length >= SEARCH_MIN_CHARS ? q.data : undefined
+  // Rows from the server answer `term`, or an earlier text while
+  // `term` loads, and the box may already hold something else. Until
+  // the answer for what it holds arrives, only the rows that match
+  // that text too stay listed: Enter never opens one the text rules
+  // out.
+  const answered = live === term && !q.isPlaceholderData
+  const data = searchable && term.length >= SEARCH_MIN_CHARS ? q.data : undefined
+  const found = useMemo(
+    () => (data && !answered ? stillMatching(data, live) : data),
+    [data, answered, live],
+  )
   const waiting = searchable && (live !== term || q.isFetching)
   const failed = searchable && live === term && q.isError ? q.error : null
 
@@ -157,6 +172,10 @@ export function GlobalSearch({
     }
     if (e.key === 'Enter' && open && activeIdx >= 0) {
       e.preventDefault()
+      // Opening a row takes the focus out of the box; the same Enter
+      // must not go on to a page that acts on it (Investigate would
+      // open its highlighted flow).
+      e.nativeEvent.stopPropagation()
       activate(items[activeIdx])
     }
   }

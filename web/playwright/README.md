@@ -122,6 +122,10 @@ notice immediately if broken:
     sub-tab (`?iface=`), Escape and a click outside close the list. An
     address, a port or an AS number lists flow searches that open
     Flows → Investigate with that filter. A failed search shows an
+    error row, not "no matches". While an answer is on the way no row
+    the typed text rules out is listed. On Flows → Investigate (flow
+    list stubbed) Enter on a search row does not also open a flow, and
+    under the flow drawer the shortcuts leave the focus alone.
     error row, not "no matches".
 20. Flows → Live tail follows the filter chips (/api/flows/recent
     stubbed): with a chip in the URL the request carries it and the

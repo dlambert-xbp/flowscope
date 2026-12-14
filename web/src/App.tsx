@@ -20,6 +20,7 @@ import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
 import { DEVICES_TAB_PARAMS, devicesHref } from './lib/fleet'
+import { searchArrival } from './lib/search'
 import { GlobalSearch } from './components/GlobalSearch'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
@@ -122,14 +123,14 @@ export function App() {
   const searchOpenDevice = useCallback(
     (exporter: string, ifindex?: number) => {
       openDevices(devicesHref({ device: exporter, iface: ifindex }))
-      window.dispatchEvent(new PopStateEvent('popstate'))
+      window.dispatchEvent(searchArrival())
     },
     [openDevices],
   )
   const searchInvestigate = useCallback(
     (chips: Filter[]) => {
       navigateToFlowsInvestigate(chips)
-      window.dispatchEvent(new PopStateEvent('popstate'))
+      window.dispatchEvent(searchArrival())
     },
     [navigateToFlowsInvestigate],
   )

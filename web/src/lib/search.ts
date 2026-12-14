@@ -1,6 +1,7 @@
 // Pure helpers for the header search box: what the typed text could
 // mean as a flow filter, worked out in the browser with no request.
 
+import type { SearchResults } from '../api'
 import type { Filter } from '../filters'
 
 // The server answers only for at least this many characters, and
@@ -95,4 +96,38 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+// stillMatching keeps the rows of an answer to earlier text that also
+// match the text now in the box, by the server's own test (the text as
+// a substring of a device's name or address, or of an interface's name
+// or description, ignoring case). While the answer for the new text is
+// on its way the list then never offers a row the text rules out.
+export function stillMatching(res: SearchResults, text: string): SearchResults {
+  const t = text.trim().toLowerCase()
+  const has = (s: string) => s.toLowerCase().includes(t)
+  return {
+    ...res,
+    devices: res.devices.filter((d) => has(d.sys_name) || has(d.exporter)),
+    interfaces: res.interfaces.filter((i) => has(i.if_descr) || has(i.if_alias)),
+  }
+}
+
+// A modal (ui/Dialog, AlertDetail, FlowDrawer) covers the header: the
+// search shortcuts must not move the focus out from under it.
+export function modalOpen(): boolean {
+  return document.querySelector('[aria-modal="true"]') !== null
+}
+
+// The header search announces where it went with a popstate event that
+// carries this state, so a listener can tell it from back/forward and
+// from the other code that announces an address change.
+const SEARCH_ARRIVAL = 'flowscope.search'
+
+export function searchArrival(): PopStateEvent {
+  return new PopStateEvent('popstate', { state: SEARCH_ARRIVAL })
+}
+
+export function isSearchArrival(e: Event): boolean {
+  return e instanceof PopStateEvent && e.state === SEARCH_ARRIVAL
 }

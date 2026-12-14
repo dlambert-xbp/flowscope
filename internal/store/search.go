@@ -66,9 +66,12 @@ const sqlSearchAddrText = `if(startsWith(IPv6NumToString(%[1]s), '::ffff:') AND 
               IPv6NumToString(%[1]s))`
 
 // The search text reaches both queries only as bound parameters of
-// positionCaseInsensitive*, which looks for it as a plain substring:
-// %, _ and \ in it mean themselves. Aliases start a_s_ so none of them
-// shadows a column the hidden-exporters subquery reads.
+// positionCaseInsensitive*, which looks for it as a plain substring,
+// and of an equality: %, _ and \ in it mean themselves. Aliases start
+// a_s_ so none of them shadows a column the hidden-exporters subquery
+// reads. A device whose whole name or address is the text comes first:
+// with 10.1.1.1 typed in full, 10.1.1.10 to .19 and .100 to .199 start
+// with it too, and the limit must not cut the one asked for.
 var sqlSearchDevices = `
 WITH
 inv AS (` + sqlLatestInventory + `),
@@ -92,6 +95,7 @@ FROM named
 WHERE positionCaseInsensitiveUTF8(a_s_name, ?) > 0
    OR positionCaseInsensitive(a_s_addr, ?) > 0
 ORDER BY
+    (lowerUTF8(a_s_name) = lowerUTF8(?) OR a_s_addr = lowerUTF8(?)) DESC,
     (positionCaseInsensitiveUTF8(a_s_name, ?) = 1 OR positionCaseInsensitive(a_s_addr, ?) = 1) DESC,
     a_s_name = '',
     a_s_name,
@@ -100,7 +104,8 @@ LIMIT ?`
 
 // Interfaces come from device_snmp_interfaces_latest (each interface's
 // newest walked snapshot), over the 7 days every reader of that table
-// uses. An interface SNMP has not named cannot be found by name.
+// uses. An interface SNMP has not named cannot be found by name. One
+// whose whole name is the text (Ethernet1, not Ethernet10) comes first.
 const sqlSearchInterfaces = `
 WITH
 inv AS (` + sqlLatestInventory + `),` + sqlSearchKnown + `,
@@ -124,6 +129,7 @@ WHERE (positionCaseInsensitiveUTF8(s.a_s_descr, ?) > 0
     OR positionCaseInsensitiveUTF8(s.a_s_alias, ?) > 0)
   AND s.exporter IN (SELECT exporter FROM known)
 ORDER BY
+    (lowerUTF8(s.a_s_descr) = lowerUTF8(?)) DESC,
     (positionCaseInsensitiveUTF8(s.a_s_descr, ?) = 1) DESC,
     a_s_name,
     a_s_exporter,
@@ -144,14 +150,15 @@ func ClampSearchLimit(limit int) int {
 
 // SearchDevices returns the devices whose SNMP name contains q, or
 // whose address as text contains it, ignoring case: at most limit of
-// them, those that start with q first, then by name. truncated reports
-// that more matched. The devices are those of the Devices list without
-// its time range (see sqlSearchKnown); hidden senders are left out.
+// them, one that is q first, then those that start with q, then by
+// name. truncated reports that more matched. The devices are those of
+// the Devices list without its time range (see sqlSearchKnown); hidden
+// senders are left out.
 //
 // The caller validates q (SearchMinQueryLen..SearchMaxQueryLen).
 func SearchDevices(ctx context.Context, conn driver.Conn, q string, limit int) (out []SearchDevice, truncated bool, err error) {
 	limit = ClampSearchLimit(limit)
-	rows, err := conn.Query(ctx, sqlSearchDevices, q, q, q, q, uint64(limit+1))
+	rows, err := conn.Query(ctx, sqlSearchDevices, q, q, q, q, q, q, uint64(limit+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("store: search devices: %w", err)
 	}
@@ -185,14 +192,14 @@ func SearchDevices(ctx context.Context, conn driver.Conn, q string, limit int) (
 
 // SearchInterfaces returns the interfaces whose SNMP name (ifDescr) or
 // description (ifAlias) contains q, ignoring case: at most limit of
-// them, names that start with q first, then by device and ifindex.
-// truncated reports that more matched. Only interfaces of the devices
-// SearchDevices can return are considered.
+// them, names that are q first, then names that start with q, then by
+// device and ifindex. truncated reports that more matched. Only
+// interfaces of the devices SearchDevices can return are considered.
 //
 // The caller validates q (SearchMinQueryLen..SearchMaxQueryLen).
 func SearchInterfaces(ctx context.Context, conn driver.Conn, q string, limit int) (out []SearchInterface, truncated bool, err error) {
 	limit = ClampSearchLimit(limit)
-	rows, err := conn.Query(ctx, sqlSearchInterfaces, q, q, q, uint64(limit+1))
+	rows, err := conn.Query(ctx, sqlSearchInterfaces, q, q, q, q, uint64(limit+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("store: search interfaces: %w", err)
 	}

@@ -234,3 +234,50 @@ func TestSearch(t *testing.T) {
 		}
 	})
 }
+
+// With a fleet, the text an operator types in full is also the start
+// of other devices' addresses and other interfaces' names. The one
+// that is the text must come first, or the limit cuts it and there is
+// nothing more specific left to type.
+func TestSearchExactMatchFirst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	conn := h.Conn
+	walked := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
+
+	// 192.0.2.1 sorts last by name; .10 to .19 start with its address.
+	walkedAt(ctx, t, conn, "192.0.2.1", "zz-edge-1", walked)
+	ifaces := []searchIface{{"192.0.2.1", 1, "Ethernet1", ""}}
+	for i := 10; i < 20; i++ {
+		addr := fmt.Sprintf("192.0.2.%d", i)
+		walkedAt(ctx, t, conn, addr, fmt.Sprintf("access-%d", i), walked)
+		ifaces = append(ifaces, searchIface{addr, uint32(i), fmt.Sprintf("Ethernet%d", i), ""})
+	}
+	// Names that start with zz-edge-1 and sort before it.
+	walkedAt(ctx, t, conn, "198.51.100.1", "ZZ-EDGE-10", walked)
+	walkedAt(ctx, t, conn, "198.51.100.2", "ZZ-EDGE-11", walked)
+	walkedAt(ctx, t, conn, "2001:db8::1", "v6-a", walked)
+	walkedAt(ctx, t, conn, "2001:db8::10", "v6-0", walked)
+	insertSearchIfaces(ctx, t, conn, walked, ifaces...)
+
+	got, truncated := searchDevices(ctx, t, conn, "192.0.2.1", 2)
+	wantRows(t, "192.0.2.1 limit 2", got, "192.0.2.1 zz-edge-1", "192.0.2.10 access-10")
+	if !truncated {
+		t.Errorf("192.0.2.1 limit 2: not truncated, want truncated")
+	}
+	got, _ = searchDevices(ctx, t, conn, "ZZ-Edge-1", 1)
+	wantRows(t, "ZZ-Edge-1 limit 1", got, "192.0.2.1 zz-edge-1")
+	got, _ = searchDevices(ctx, t, conn, "2001:DB8::1", 1)
+	wantRows(t, "2001:DB8::1 limit 1", got, "2001:db8::1 v6-a")
+
+	ifs, truncated := searchIfaces(ctx, t, conn, "ethernet1", 2)
+	wantRows(t, "ethernet1 limit 2", ifs,
+		"192.0.2.1 zz-edge-1 1 Ethernet1|",
+		"192.0.2.10 access-10 10 Ethernet10|")
+	if !truncated {
+		t.Errorf("ethernet1 limit 2: not truncated, want truncated")
+	}
+}

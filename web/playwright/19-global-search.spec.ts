@@ -40,18 +40,26 @@ const coreIface = {
 type Stubs = {
   // Every q /api/search was asked for, in order.
   asked: string[]
+  // The answer for "core-02" waits until this is called.
+  release: () => void
 }
 
 // stub answers /api/search by its text: "core…" finds core-01 and its
 // Ethernet7, "fail…" is a 500, "many…" is cut short, anything else
-// finds nothing.
+// finds nothing. The answer for "core-02" is held back until
+// release().
 async function stub(page: Page): Promise<Stubs> {
-  const s: Stubs = { asked: [] }
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const s: Stubs = { asked: [], release }
   await page.route(
     (url) => url.pathname === '/api/search',
-    (route) => {
+    async (route) => {
       const q = new URL(route.request().url()).searchParams.get('q') ?? ''
       s.asked.push(q)
+      if (q === 'core-02') await held
       if (q.startsWith('fail')) return route.fulfill({ status: 500, json: { error: 'clickhouse is away' } })
       const hit = q.toLowerCase().startsWith('co') || q.startsWith('many')
       return route.fulfill({
@@ -328,5 +336,108 @@ test('header search says when it failed, found nothing, or found more than it li
   await box.fill('many')
   await expect(items).toHaveCount(2)
   await expect(page.getByTestId('global-search-status')).toContainText('more matches')
+  expectNoErrors(errors)
+})
+
+test('header search lists no row the typed text rules out while its answer is on the way', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  const s = await stub(page)
+  await page.goto('/')
+  const box = page.getByTestId('global-search')
+  const items = page.getByTestId('global-search-item')
+  await expect(box).toBeEnabled()
+
+  await box.fill('core')
+  await expect(items).toHaveCount(2)
+  // core-01 and Ethernet7 answered "core"; neither is "core-02", and
+  // its own answer is held back. Enter opens nothing.
+  await box.fill('core-02')
+  await expect(items).toHaveCount(0)
+  await expect(page.getByTestId('global-search-status')).toContainText('searching')
+  await box.press('Enter')
+  await expect.poll(() => s.asked.includes('core-02')).toBe(true)
+  await expect(items).toHaveCount(0)
+  await expect(box).toHaveValue('core-02')
+  await expect(page).not.toHaveURL(/tab=devices/)
+
+  // The answer for the text in the box is listed as the server gave it.
+  s.release()
+  await expect(items).toHaveCount(2)
+  expectNoErrors(errors)
+})
+
+test('header search keeps its keys to itself: Enter does not open a flow, a drawer keeps the focus', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stub(page)
+  // One flow whatever the filter, so Investigate always has a row for
+  // its own Enter to open.
+  await page.route(
+    (url) => url.pathname === '/api/flows/list',
+    (route) => {
+      const sp = new URL(route.request().url()).searchParams
+      return route.fulfill({
+        json: {
+          count: 1,
+          flows: [
+            {
+              observed: '2026-12-13T15:59:58.000Z',
+              exporter: CORE,
+              exporter_name: 'core-01',
+              src_addr: '198.51.100.7',
+              dst_addr: '198.51.100.9',
+              src_port: 51515,
+              dst_port: 443,
+              proto: 6,
+              bytes: 1500,
+              packets: 3,
+              input_ifindex: 7,
+              output_ifindex: 2,
+              src_as: 0,
+              dst_as: 0,
+              tcp_flags: 24,
+              source: 'sflow.v5',
+              sampling_rate: 0,
+            },
+          ],
+          limit: Number(sp.get('limit') ?? 50),
+          offset: Number(sp.get('offset') ?? 0),
+          sort: sp.get('sort') ?? 'observed',
+          dir: sp.get('dir') ?? 'desc',
+          window: '5m0s',
+        },
+      })
+    },
+  )
+  // A proto chip: Investigate needs a filter before it shows the table.
+  await page.goto('/?tab=flows&fs=investigate&proto=6')
+  const table = page.getByTestId('table-flows-investigate')
+  const drawer = page.getByTestId('flow-drawer')
+  const box = page.getByTestId('global-search')
+  const items = page.getByTestId('global-search-item')
+  await expect(table).toBeVisible({ timeout: 10_000 })
+
+  // Enter on a search row is the search's alone: the filter changes
+  // and the highlighted flow's drawer stays shut.
+  await page.keyboard.press('Control+k')
+  await expect(box).toBeFocused()
+  await page.keyboard.type('192.0.2.7')
+  await expect(items.nth(0)).toContainText('flows from 192.0.2.7')
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/src_addr=192\.0\.2\.7/)
+  await expect(box).not.toBeFocused()
+  await expect(table).toBeVisible()
+  await expect(drawer).toHaveCount(0)
+
+  // With the box left, Enter is Investigate's again and opens the
+  // drawer. Under it the search shortcuts leave the focus alone, and
+  // Escape closes the drawer.
+  await page.keyboard.press('Enter')
+  await expect(drawer).toBeVisible()
+  await page.keyboard.press('/')
+  await expect(box).not.toBeFocused()
+  await page.keyboard.press('Control+k')
+  await expect(box).not.toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toHaveCount(0)
   expectNoErrors(errors)
 })
