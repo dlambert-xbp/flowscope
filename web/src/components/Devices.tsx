@@ -31,6 +31,7 @@ import { DEVICE_STATE_LABEL, deviceState } from '../lib/deviceState'
 import { useAppChoice } from './ui/appConfirm'
 import { getConfig } from '../config'
 import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
+import { FleetTable } from './FleetTable'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -71,6 +72,9 @@ const RAIL_COLLAPSED_KEY = 'flowscope.devices.railCollapsed'
 const RAIL_COLLAPSED_WIDTH = 36
 // RAIL_BODY_ID names the device list the rail's fold button controls.
 const RAIL_BODY_ID = 'devices-rail-body'
+// How many devices a rail group lists before its "show all" control.
+const RAIL_GROUP_ROWS = 50
+const NO_HEALTH_ROWS: ExporterHealthRow[] = []
 
 // URL param holding the currently selected exporter on the Devices
 // tab. Named "device" rather than "exporter" so it doesn't collide
@@ -206,11 +210,10 @@ function TwoLine({
   )
 }
 
-// Devices tab — directory of exporters seen in flows on the left,
-// feature view of the selected exporter on the right with three
-// sub-tabs (Summary / Interfaces / Flows). SNMP-driven enrichment
-// (model, OS, uptime, location) lands in a later slice; for now the
-// view shows what we know from observed flows + counter samples.
+// Devices tab — directory of exporters seen in flows on the left; on
+// the right the fleet table of every device, until one is selected,
+// then the feature view of that exporter with its sub-tabs (Summary /
+// Interfaces / Flows / Neighbors / BGP).
 export function Devices({
   range,
   rangeKey,
@@ -252,7 +255,8 @@ export function Devices({
   // below, which writes the URL synchronously before any fetch fires
   // — render-on-state-change rule.
   const [selected, setSelectedState] = useState<string | null>(() => readDeviceFromURL())
-  // Whether the Discovered inbox is showing instead of a device.
+  // Whether the Discovered inbox is showing instead of a device or the
+  // fleet table.
   const [discoveredOpen, setDiscoveredOpenState] = useState<boolean>(() => readDiscoveredFromURL())
   useEffect(() => {
     const onPop = () => {
@@ -262,15 +266,15 @@ export function Devices({
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
-  const setSelected = useCallback((exporter: string) => {
-    writeDeviceToURL(exporter)
+  const setSelected = useCallback((exporter: string | null) => {
     setSelectedState(exporter)
+    writeDeviceToURL(exporter)
   }, [])
   const setDiscoveredOpen = useCallback((open: boolean) => {
     setDiscoveredOpenState(open)
     writeDiscoveredToURL(open)
   }, [])
-  // Clicking a device leaves the inbox; the auto-select below does not.
+  // Clicking a device leaves the inbox.
   const selectDevice = useCallback(
     (exporter: string) => {
       setDiscoveredOpen(false)
@@ -278,11 +282,12 @@ export function Devices({
     },
     [setDiscoveredOpen, setSelected],
   )
-
-  // Auto-select the first device on first load if nothing is selected.
-  if (selected === null && devices.length > 0) {
-    setSelected(devices[0].exporter)
-  }
+  // With no device selected and the inbox closed, the tab shows the
+  // fleet table: every device, not one picked for the operator.
+  const openFleet = useCallback(() => {
+    setDiscoveredOpen(false)
+    setSelected(null)
+  }, [setDiscoveredOpen, setSelected])
 
   const rail = useResizableWidth(
     RAIL_WIDTH_KEY,
@@ -309,6 +314,8 @@ export function Devices({
         onSelect={selectDevice}
         discoveredOpen={discoveredOpen}
         onOpenDiscovered={() => setDiscoveredOpen(true)}
+        fleetOpen={!discoveredOpen && selected === null}
+        onOpenFleet={openFleet}
         loading={list.isLoading}
         error={list.error}
         healthError={health.error}
@@ -320,6 +327,18 @@ export function Devices({
       />
       {discoveredOpen ? (
         <DiscoveredPanel />
+      ) : selected === null ? (
+        <FleetTable
+          devices={devices}
+          loading={list.isLoading}
+          error={list.error}
+          serverNowMs={serverNowMs}
+          health={healthRows}
+          healthLoading={health.isLoading}
+          healthError={health.error}
+          range={range}
+          onSelect={selectDevice}
+        />
       ) : (
         <Feature
           exporter={selected}
@@ -327,6 +346,7 @@ export function Devices({
           rangeKey={rangeKey}
           serverNowMs={serverNowMs}
           onInvestigate={onInvestigate}
+          onBack={openFleet}
         />
       )}
     </div>
@@ -434,6 +454,8 @@ function Directory({
   onSelect,
   discoveredOpen,
   onOpenDiscovered,
+  fleetOpen,
+  onOpenFleet,
   loading,
   error,
   healthError,
@@ -450,6 +472,10 @@ function Directory({
   // The Discovered inbox entry at the top of the rail.
   discoveredOpen: boolean
   onOpenDiscovered: () => void
+  // The "All devices" entry: the fleet table, shown when no device is
+  // selected.
+  fleetOpen: boolean
+  onOpenFleet: () => void
   loading: boolean
   error: Error | null
   healthError: Error | null
@@ -476,6 +502,30 @@ function Directory({
     return false
   })
   const groups = groupDevices(filtered)
+  // Each row reads only its own device's loss rows: scanning the whole
+  // list per row is devices × rows on every refresh.
+  const healthByExporter = useMemo(() => {
+    const out = new Map<string, ExporterHealthRow[]>()
+    for (const r of health) {
+      const list = out.get(r.exporter)
+      if (list) list.push(r)
+      else out.set(r.exporter, [r])
+    }
+    return out
+  }, [health])
+  // Groups the operator asked to see in full. A group lists its first
+  // RAIL_GROUP_ROWS devices until then, so a site with hundreds of
+  // devices does not put hundreds of rows in the rail; the filter box
+  // above still searches every device.
+  const [shownInFull, setShownInFull] = useState<Set<string>>(() => new Set())
+  const toggleShowAll = useCallback((name: string) => {
+    setShownInFull((prev) => {
+      const next = new Set(prev)
+      if (next.has(name)) next.delete(name)
+      else next.add(name)
+      return next
+    })
+  }, [])
 
   // Collapsed-group state is persisted in localStorage so the
   // operator's "I always close the lab folder" preference survives
@@ -574,6 +624,8 @@ function Directory({
         {!railCollapsed && (
           <input
             placeholder="filter exporters…"
+            aria-label="Filter the device list by name, address or location"
+            data-testid="devices-rail-filter"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             className="flex-1 min-w-0 h-7 px-2 bg-ink border border-line text-[12.5px] outline-none focus:border-accent"
@@ -608,6 +660,21 @@ function Directory({
       </div>
       {!railCollapsed && (
         <div id={RAIL_BODY_ID} className="overflow-auto">
+          <button
+            type="button"
+            onClick={onOpenFleet}
+            data-testid="devices-rail-fleet"
+            aria-pressed={fleetOpen}
+            title="Every device in one table"
+            className={`w-full text-left px-3 py-2 border-b border-line flex items-center gap-2 font-mono text-[12px] hover:bg-hover ${
+              fleetOpen ? 'bg-accent-wash' : ''
+            }`}
+          >
+            <span>All devices</span>
+            <span className="ml-auto text-faint text-[10.5px] tabular">
+              {loading || (error && devices.length === 0) ? '' : fmt.num(devices.length)}
+            </span>
+          </button>
           <DiscoveredRailEntry active={discoveredOpen} onOpen={onOpenDiscovered} />
           <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
             <span>exporters</span>
@@ -651,7 +718,9 @@ function Directory({
                 selected={selected}
                 onSelect={onSelect}
                 seconds={rangeSeconds(range)}
-                health={health}
+                showAll={shownInFull.has(g.name)}
+                onToggleShowAll={() => toggleShowAll(g.name)}
+                health={healthByExporter}
                 refMs={refMs}
                 serverNowMs={serverNowMs}
               />
@@ -684,6 +753,8 @@ function DirectoryGroup({
   group,
   collapsed,
   onToggle,
+  showAll,
+  onToggleShowAll,
   selected,
   onSelect,
   seconds,
@@ -694,13 +765,25 @@ function DirectoryGroup({
   group: DeviceGroup
   collapsed: boolean
   onToggle: () => void
+  // showAll lists every device of a group larger than RAIL_GROUP_ROWS.
+  showAll: boolean
+  onToggleShowAll: () => void
   selected: string | null
   onSelect: (exporter: string) => void
   seconds: number
-  health: ExporterHealthRow[]
+  // Loss rows by exporter.
+  health: Map<string, ExporterHealthRow[]>
   refMs: number
   serverNowMs: number
 }) {
+  const capped = group.devices.length > RAIL_GROUP_ROWS
+  let listed = group.devices
+  if (capped && !showAll) {
+    listed = group.devices.slice(0, RAIL_GROUP_ROWS)
+    // The selected device stays in view when it is past the cut.
+    const sel = selected ? group.devices.find((d) => d.exporter === selected) : undefined
+    if (sel && !listed.includes(sel)) listed = [...listed, sel]
+  }
   return (
     <div data-testid={`devices-group-${group.slug}`}>
       <button
@@ -729,18 +812,31 @@ function DirectoryGroup({
         </span>
       </button>
       {!collapsed &&
-        group.devices.map((d) => (
+        listed.map((d) => (
           <DirectoryRow
             key={d.exporter}
             d={d}
             active={d.exporter === selected}
             onSelect={() => onSelect(d.exporter)}
             seconds={seconds}
-            health={health}
+            health={health.get(d.exporter) ?? NO_HEALTH_ROWS}
             refMs={refMs}
             serverNowMs={serverNowMs}
           />
         ))}
+      {!collapsed && capped && (
+        <button
+          type="button"
+          onClick={onToggleShowAll}
+          aria-expanded={showAll}
+          data-testid={`devices-group-show-all-${group.slug}`}
+          className="w-full text-left px-3 py-1.5 border-b border-line-soft font-mono text-[11px] text-accent hover:bg-hover"
+        >
+          {showAll
+            ? `show first ${RAIL_GROUP_ROWS}`
+            : `show all ${fmt.num(group.devices.length)}`}
+        </button>
+      )}
     </div>
   )
 }
@@ -826,12 +922,15 @@ function Feature({
   rangeKey,
   serverNowMs,
   onInvestigate,
+  onBack,
 }: {
   exporter: string | null
   range: TimeRange
   rangeKey: unknown
   serverNowMs: number
   onInvestigate?: (chips: Filter[]) => void
+  // onBack returns to the fleet table.
+  onBack: () => void
 }) {
   const [sub, setSub] = useState<SubTab>('summary')
   // Reuse the same query key FeatureHeader uses so TanStack dedupes —
@@ -855,7 +954,13 @@ function Feature({
   const exporterLabel = inv.data?.sys_name || exporter
   return (
     <article className="overflow-auto">
-      <FeatureHeader exporter={exporter} range={range} rangeKey={rangeKey} serverNowMs={serverNowMs} />
+      <FeatureHeader
+        exporter={exporter}
+        range={range}
+        rangeKey={rangeKey}
+        serverNowMs={serverNowMs}
+        onBack={onBack}
+      />
       <SubTabs active={sub} onChange={setSub} />
       <div>
         {sub === 'summary' && <SummaryTab exporter={exporter} range={range} rangeKey={rangeKey} />}
@@ -888,11 +993,13 @@ function FeatureHeader({
   range,
   rangeKey,
   serverNowMs,
+  onBack,
 }: {
   exporter: string
   range: TimeRange
   rangeKey: unknown
   serverNowMs: number
+  onBack: () => void
 }) {
   const apiRange = toApi(range)
   const q = useQuery({
@@ -943,6 +1050,15 @@ function FeatureHeader({
   return (
     <header className="px-6 pt-6 pb-4 border-b border-line bg-surface">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] uppercase tracking-[0.1em] font-semibold text-dim mb-1">
+        <button
+          type="button"
+          onClick={onBack}
+          data-testid="device-back"
+          title="Back to the table of every device"
+          className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-accent hover:underline"
+        >
+          ← all devices
+        </button>
         <span className={tone} title={q.error?.message}>● {status}</span>
         {q.error && !notFound && (
           <span className="font-mono text-[10.5px] text-crit normal-case tracking-[0.02em] truncate max-w-[60ch]">
@@ -1103,8 +1219,9 @@ function WalkNowButton({ exporter }: { exporter: string }) {
 // ignoring it under Discovered, so it works on a live device too.
 //
 // On success the device leaves the cached lists at once and the
-// selection clears, so the rail picks the next device without waiting
-// for a refetch. A refusal (409: the device is still reporting) or a
+// selection clears, so the page goes to the fleet table, without the
+// device and without waiting for a refetch. A refusal (409: the device
+// is still reporting) or a
 // failure is shown beside the button in the server's words.
 function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string }) {
   const qc = useQueryClient()
@@ -1157,8 +1274,8 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
         return { ...old, devices, count: devices.length }
       },
     )
-    // Clear ?device= and tell the page, which then selects the first
-    // device left. Only if this device is still the one selected: the
+    // Clear ?device= and tell the page, which then shows the fleet
+    // table. Only if this device is still the one selected: the
     // operator may have clicked another while the request was out.
     if (readDeviceFromURL() === exporter) {
       writeDeviceToURL(null)

@@ -42,6 +42,8 @@ test('theme switch repaints the page and redraws every chart', async ({ page }) 
   const plots = page.locator('[data-plot-theme]')
   let charted = false
   if (!(await empty.isVisible())) {
+    // The tab opens on the fleet table: open the first device.
+    await firstRow.click()
     await page.getByTestId('devices-subtab-interfaces').click()
     const chartButton = page.getByRole('button', { name: 'chart →' }).first()
     if (await chartButton.waitFor({ timeout: 10_000 }).then(() => true, () => false)) {

@@ -52,8 +52,9 @@ notice immediately if broken:
 
 1. Overview loads (brand bar + health panel).
 2. Top tab navigation (Overview / Flows / Devices / Alerts / Settings).
-3. Devices table renders rows or empty state.
-4. Walk-now click reaches the API (regression-canary for PR #49).
+3. Devices rail renders rows or empty state.
+4. Walk-now click on the first device reaches the API (regression-canary
+   for PR #49).
 5. Devices → Neighbors sub-tab mounts (neighbors table or empty state).
 6. Settings → Auth & tokens form is interactive.
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
@@ -76,9 +77,10 @@ notice immediately if broken:
     interface names it and offers the interfaces that carried flows.
 14. Devices → forget device: asks first, shows the refusal for a device
     that is still reporting, and on success drops it from the rail and
-    selects the next one (every request stubbed).
+    goes back to the fleet table without it (every request stubbed).
 15. Overview accuracy (every request stubbed): device state comes from
-    last_heard on the server's clock (reporting / down / SNMP only),
+    last_heard on the server's clock (reporting / down / SNMP only, in
+    the state counts and the needs-attention list),
     the ingest tile is the last-60-seconds rate, retention is the flow
     history kept, acknowledged alerts count as unresolved and "all
     clear" needs none, alert age is since the first open, the loss
@@ -98,6 +100,20 @@ notice immediately if broken:
 17. Timezone setting (config stubbed): the top strip clock is shown in
     the zone from Settings > General, and a zone the browser does not
     know falls back to UTC without breaking the page.
+18. Overview and Devices for a large fleet (devices, loss, alerts and
+    the Discovered inbox stubbed):
+    Overview shows counts by state, at most ten devices that need
+    attention (down, then alerting, then losing datagrams) each with
+    its reason, and the top ten by traffic, all linking into the
+    Devices tab; a failed alerts, loss or device fetch is never shown as
+    "all clear" or as no devices; loss from a sender that is not a
+    listed device is counted on Overview and shown under the fleet
+    table and in its CSV. The Devices tab opens on the fleet table:
+    50 rows a page over 120 devices, sort and filters over all of them,
+    filter, sort and page in the URL, a row opens its device and the
+    way back keeps the view, and the CSV export holds the filtered
+    rows with formula-like names made safe. A rail group lists 50
+    devices until asked for all; the rail filter searches every device.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

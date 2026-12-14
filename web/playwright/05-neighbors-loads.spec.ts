@@ -27,9 +27,10 @@ test('devices → neighbors sub-tab mounts', async ({ page }) => {
     test.skip(true, 'empty stack: no devices → no Neighbors sub-tab')
   }
 
-  // The Neighbors sub-tab only renders once an exporter is selected.
-  // Auto-selection handles that on first paint; the sub-tab button
-  // appears in the header.
+  // The Neighbors sub-tab only renders once an exporter is selected:
+  // the tab opens on the fleet table, so open the first device in
+  // the rail.
+  await firstRow.click()
   await page.getByTestId('devices-subtab-neighbors').click()
 
   // NeighborsTable settles on the table (neighbors walked) or its

@@ -20,11 +20,24 @@ import {
 } from '../timeRange'
 import {
   countDeviceStates,
-  deviceState,
   DEVICE_STATE_LABEL,
   type DeviceState,
   type DeviceStateCounts,
 } from '../lib/deviceState'
+import {
+  attentionOrder,
+  buildFleetRows,
+  devicesHref,
+  fleetName,
+  fmtLossPct,
+  isPlainClick,
+  unlistedLoss,
+  type AttentionKind,
+  type DevicesTarget,
+  type FleetRow,
+  type UnlistedLoss,
+} from '../lib/fleet'
+import { useDiscovered } from './Discovered'
 import {
   ingestRecent,
   ingestTotals,
@@ -33,7 +46,6 @@ import {
   type IngestRecent,
   type IngestSample,
 } from '../lib/ingestRecent'
-import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 /* --------------------------- Storage health --------------------------- */
 
@@ -163,7 +175,8 @@ function pipelineHealth(
 //
 // Five rails, in priority order for an operator's eye:
 //   1. Ingest pipeline (flow rate, volume, lag).
-//   2. Exporter state (reporting / down / SNMP only counts).
+//   2. Devices (reporting / down / SNMP only counts, the few that need
+//      attention, the few carrying the most traffic).
 //   3. Streams (per-source breakdown — NetFlow / sFlow / gNMI).
 //   4. Alerts (open by severity + most recent).
 //   5. Storage / retention (insert lag, flow history kept).
@@ -175,9 +188,14 @@ function pipelineHealth(
 export function Overview({
   range,
   rangeKey,
+  onOpenDevices,
 }: {
   range: TimeRange
   rangeKey: unknown
+  // onOpenDevices switches to the Devices tab at the address a link on
+  // this page points to (a device, the fleet table in some view, or
+  // the Discovered inbox).
+  onOpenDevices: (href: string) => void
 }) {
   const apiRange = toApi(range)
   const summary = useQuery({
@@ -283,15 +301,20 @@ export function Overview({
         />
       </div>
       <div className="border-b border-line">
-        <ExportersPanel
+        <FleetPanel
           devices={deviceList}
-          accuracy={exporterHealth.data?.rows ?? []}
-          loading={devices.isLoading || exporterHealth.isLoading}
+          devicesLoading={devices.isLoading}
           devicesError={devices.error}
+          accuracy={exporterHealth.data?.rows ?? []}
+          accuracyLoading={exporterHealth.isLoading}
           accuracyError={exporterHealth.error}
+          alerts={openAlerts.data?.alerts}
+          alertsLoading={openAlerts.isLoading}
+          alertsError={openAlerts.error}
           status={exporterStatus}
           range={range}
           nowMs={nowMs}
+          onOpenDevices={onOpenDevices}
         />
       </div>
       <div className="border-b border-line">
@@ -874,79 +897,96 @@ function prettySource(s: string): string {
   }
 }
 
-/* ---------------------------- Exporters panel --------------------------- */
+/* ------------------------------ Fleet panel ----------------------------- */
 
-type ExporterPanelRow = {
-  exporter: string
-  sys_name: string
-  source: string | null
-  datagrams: number
-  seq_gaps: number
-  loss_pct: number
-  last_heard?: string
+const STATE_KINDS: DeviceState['kind'][] = ['reporting', 'down', 'snmp_only']
+
+const STATE_COUNT_TONE: Record<DeviceState['kind'], string> = {
+  reporting: 'text-ok',
+  down: 'text-crit',
+  snmp_only: 'text-dim',
 }
 
-// EXPORTER_COLS sorts the Exporters panel by what each column shows. A
-// row without a source shows "—" for its datagram stats, and a device
-// never heard from has no last-heard time: no value, so those sort
-// last either way.
-const EXPORTER_COLS: SortColumns<ExporterPanelRow> = {
-  exporter: (r) => r.sys_name || r.exporter,
-  source: (r) => r.source || null,
-  datagrams: (r) => (r.source ? r.datagrams : null),
-  seq_gaps: (r) => (r.source ? r.seq_gaps : null),
-  loss: (r) => (r.source ? r.loss_pct : null),
-  last_heard: (r) => (r.last_heard ? new Date(r.last_heard).getTime() : null),
+const REASON_TONE: Record<AttentionKind, string> = {
+  down: 'text-crit',
+  alerts: 'text-warn',
+  loss: 'text-warn',
 }
 
-// STATE_ORDER is the Exporters panel's default order: down first
-// (loudest), then reporting, then SNMP only.
-const STATE_ORDER: Record<DeviceState['kind'], number> = { down: 0, reporting: 1, snmp_only: 2 }
+// How many devices each of the two lists names. The fleet table on the
+// Devices tab has every device.
+const FLEET_LIST_ROWS = 10
 
-const STATE_TONE: Record<DeviceState['kind'], { dot: string; text: string }> = {
-  reporting: { dot: 'bg-ok', text: 'text-faint' },
-  down: { dot: 'bg-crit', text: 'text-crit' },
-  snmp_only: { dot: 'bg-faint', text: 'text-faint' },
+// DevicesLink is a link to a place on the Devices tab. A plain click
+// switches tab in the page; any other click is left to the browser, so
+// the link also opens in a new tab.
+function DevicesLink({
+  target,
+  onOpen,
+  testId,
+  className,
+  title,
+  children,
+}: {
+  target: DevicesTarget
+  onOpen: (href: string) => void
+  testId?: string
+  className?: string
+  title?: string
+  children: ReactNode
+}) {
+  const href = devicesHref(target)
+  return (
+    <a
+      href={href}
+      data-testid={testId}
+      title={title}
+      className={className}
+      onClick={(e) => {
+        if (!isPlainClick(e)) return
+        e.preventDefault()
+        onOpen(href)
+      }}
+    >
+      {children}
+    </a>
+  )
 }
 
-// exporterStateText names a row's state and when the device was last
-// heard from. A pinned range does not refetch, so "Ns ago" would go
-// stale there: it shows the time itself.
-function exporterStateText(
-  state: DeviceState,
-  lastHeard: string | undefined,
-  pinned: boolean,
-): string {
-  const label = DEVICE_STATE_LABEL[state.kind]
-  if (state.kind === 'snmp_only' || !lastHeard) return label
-  if (!pinned) return `${label} · ${formatSince(state.since)}`
-  return `${label} · ${state.kind === 'down' ? fmt.time(lastHeard) : fmt.clock(lastHeard)}`
-}
-
-// ExportersPanel unifies device state (one per exporter, from
-// lib/deviceState) with per-(exporter, source) datagram-loss stats
-// from the ingest tracker. Each row in the body keys on (exporter,
-// source). A device without ingest-tracker snapshots in the range gets
-// a single row with "—" in the source/datagrams/gaps/loss columns, so
-// the operator still sees it and its state.
-function ExportersPanel({
+// FleetPanel summarises the devices instead of listing them: how many
+// are in each state, the few that need attention, and the few carrying
+// the most traffic. Every figure links to the fleet table on the
+// Devices tab, which has the per-device detail (loss and sequence gaps
+// included) for all of them.
+function FleetPanel({
   devices,
-  accuracy: accuracyRows,
-  loading,
+  devicesLoading,
   devicesError,
+  accuracy: accuracyRows,
+  accuracyLoading,
   accuracyError,
+  alerts,
+  alertsLoading,
+  alertsError,
   status,
   range,
   nowMs,
+  onOpenDevices,
 }: {
   devices: Device[]
-  accuracy: ExporterHealthRow[]
-  loading: boolean
+  devicesLoading: boolean
   devicesError: Error | null
+  accuracy: ExporterHealthRow[]
+  accuracyLoading: boolean
   accuracyError: Error | null
+  // Opened and acknowledged alerts; undefined until they have loaded.
+  alerts: Alert[] | undefined
+  alertsLoading: boolean
+  alertsError: Error | null
   status: DeviceStateCounts
   range: TimeRange
   nowMs: number
+  onOpenDevices: (href: string) => void
 }) {
   const winLabel = rangeLabel(range)
   // A failed /api/health/exporters fetch must not leave the last good
@@ -973,55 +1013,31 @@ function ExportersPanel({
         ? 'no loss'
         : `gaps on ${gapExporters} exporter${gapExporters === 1 ? '' : 's'}`
   const pinned = range.kind === 'absolute'
-  // Build merged rows. Use accuracy as the primary source so multi-source
-  // exporters get one row per source. For exporters present in the device
-  // list but missing from accuracy, emit a single "—" row so they still
-  // surface their state.
-  const byExporter = new Map<string, Device>()
-  for (const d of devices) byExporter.set(d.exporter, d)
-  const covered = new Set<string>()
-  const rows: ExporterPanelRow[] = []
-  for (const a of accuracy) {
-    covered.add(a.exporter)
-    const d = byExporter.get(a.exporter)
-    rows.push({
-      exporter: a.exporter,
-      sys_name: a.sys_name || d?.sys_name || '',
-      source: a.source,
-      datagrams: a.datagrams,
-      seq_gaps: a.seq_gaps,
-      loss_pct: a.loss_pct,
-      // A loss row for an address that is not a listed device still
-      // proves datagrams arrived: its own newest time stands in.
-      last_heard: d ? d.last_heard : a.last_seen,
-    })
-  }
-  for (const d of devices) {
-    if (covered.has(d.exporter)) continue
-    rows.push({
-      exporter: d.exporter,
-      sys_name: d.sys_name ?? '',
-      source: null,
-      datagrams: 0,
-      seq_gaps: 0,
-      loss_pct: 0,
-      last_heard: d.last_heard,
-    })
-  }
-  // Sort by state (STATE_ORDER), and within each by worst loss desc so
-  // the noisy ingest gets attention. That is the order until the
-  // operator sorts by a column.
-  rows.sort((a, b) => {
-    const aTier = STATE_ORDER[deviceState(a.last_heard, nowMs).kind]
-    const bTier = STATE_ORDER[deviceState(b.last_heard, nowMs).kind]
-    if (aTier !== bTier) return aTier - bTier
-    return b.loss_pct - a.loss_pct
+  // Loss and alerts that failed to load, or have not loaded yet, are
+  // unknown to the rows, never "none".
+  const lossKnown = !accuracyError && !accuracyLoading
+  const alertsKnown = !alertsError && alerts !== undefined
+  const rows = buildFleetRows({
+    devices,
+    nowMs,
+    health: lossKnown ? accuracyRows : undefined,
+    alerts: alertsKnown ? alerts : undefined,
+    pinned,
   })
-  const { sortedRows, thProps } = useTableSort(rows, EXPORTER_COLS)
+  // Senders with sequence gaps that are not listed devices: the loss
+  // header counts them, so the list below has to account for them.
+  const unlistedGaps = lossKnown
+    ? unlistedLoss(devices, accuracyRows).filter((u) => u.loss.seq_gaps > 0)
+    : []
+  // Senders waiting under Devices → Discovered: the same cache entry
+  // as the Devices rail reads.
+  const discovered = useDiscovered('pending', 0)
+  const pending = discovered.data?.pending_total ?? 0
   return (
     <PanelShell
-      title="Exporters"
-      sub={`state ${pinned ? 'when loaded' : 'now'} · per-source loss over ${winLabel}`}
+      title="Devices"
+      sub={`state ${pinned ? 'when loaded' : 'now'} · traffic and loss over ${winLabel}`}
+      testId="overview-fleet-panel"
       right={
         devicesError ? (
           <FetchErrorLabel />
@@ -1050,94 +1066,335 @@ function ExportersPanel({
         )
       }
     >
-      {loading ? (
+      {devicesLoading ? (
         <Loading />
       ) : devicesError ? (
-        <PanelError what="exporters" error={devicesError} />
+        <PanelError what="devices" error={devicesError} />
       ) : (
         <>
-          {accuracyError && <PanelError what="datagram loss" error={accuracyError} />}
-          {rows.length === 0 ? (
+          <div
+            data-testid="overview-fleet-counts"
+            className="flex flex-wrap border-b border-line-soft"
+          >
+            {STATE_KINDS.map((kind) => (
+              <DevicesLink
+                key={kind}
+                target={{ fleet: { state: kind } }}
+                onOpen={onOpenDevices}
+                testId={`overview-fleet-count-${kind}`}
+                title={`Show the ${DEVICE_STATE_LABEL[kind]} devices`}
+                className="px-4 py-3 min-w-[150px] border-r border-line-soft hover:bg-surface flex items-baseline gap-2"
+              >
+                <span
+                  data-testid={`overview-fleet-count-${kind}-value`}
+                  className={`font-mono text-[22px] font-medium tabular leading-[1.1] ${
+                    status[kind] > 0 ? STATE_COUNT_TONE[kind] : 'text-faint'
+                  }`}
+                >
+                  {fmt.num(status[kind])}
+                </span>
+                <span className="text-[10px] uppercase tracking-[0.1em] text-faint font-semibold">
+                  {DEVICE_STATE_LABEL[kind]}
+                </span>
+              </DevicesLink>
+            ))}
+            {pending > 0 && (
+              <DevicesLink
+                target={{ discovered: true }}
+                onOpen={onOpenDevices}
+                testId="overview-fleet-count-discovered"
+                title="Senders waiting under Devices → Discovered to be added or ignored"
+                className="px-4 py-3 min-w-[150px] border-r border-line-soft hover:bg-surface flex items-baseline gap-2"
+              >
+                <span
+                  data-testid="overview-fleet-count-discovered-value"
+                  className="font-mono text-[22px] font-medium tabular leading-[1.1] text-warn"
+                >
+                  {fmt.num(pending)}
+                </span>
+                <span className="text-[10px] uppercase tracking-[0.1em] text-faint font-semibold">
+                  waiting in Discovered
+                </span>
+              </DevicesLink>
+            )}
+            {/* A list that cannot be read is not "nobody waiting". */}
+            {discovered.error && !discovered.data && (
+              <span
+                data-testid="overview-fleet-discovered-error"
+                title={discovered.error.message}
+                className="px-4 py-3 self-center font-mono text-[11px] text-crit"
+              >
+                Discovered unavailable
+              </span>
+            )}
+          </div>
+          {devices.length === 0 ? (
             <Empty>no devices known</Empty>
           ) : (
-            <DataTable id="overview-exporters" className="w-full">
-              <colgroup>
-                <col />
-                <col style={{ width: '110px' }} />
-                <col style={{ width: '120px' }} />
-                <col style={{ width: '100px' }} />
-                <col style={{ width: '90px' }} />
-                <col style={{ width: '180px' }} />
-              </colgroup>
-              <thead>
-                <tr>
-                  <Th {...thProps('exporter')}>exporter</Th>
-                  <Th {...thProps('source')}>source</Th>
-                  <Th {...thProps('datagrams')} align="r">datagrams</Th>
-                  <Th {...thProps('seq_gaps')} align="r">seq gaps</Th>
-                  <Th {...thProps('loss')} align="r">loss</Th>
-                  <Th {...thProps('last_heard')} align="r">state · last heard</Th>
-                </tr>
-              </thead>
-              <tbody>
-                {sortedRows.map((r) => {
-                  const state = deviceState(r.last_heard, nowMs)
-                  const fresh = STATE_TONE[state.kind]
-                  const tone =
-                    r.loss_pct >= 5
-                      ? 'text-crit'
-                      : r.loss_pct >= 0.5
-                        ? 'text-warn'
-                        : r.source
-                          ? 'text-ok'
-                          : 'text-faint'
-                  // (exporter, source) is unique: the loss rows are one
-                  // per pair, and an exporter only gets a source-less
-                  // row when it has none.
-                  return (
-                    <tr
-                      key={`${r.exporter}|${r.source ?? ''}`}
-                      data-testid={`overview-exporter-${r.exporter}${r.source ? `-${r.source}` : ''}`}
-                      className="hover:bg-surface"
-                    >
-                      <td>
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fresh.dot}`} />
-                          <div className="min-w-0 flex-1">
-                            <div className="font-mono truncate">
-                              {r.sys_name || r.exporter}
-                            </div>
-                            {r.sys_name && (
-                              <div className="font-mono italic text-faint text-[10.5px] truncate">
-                                {r.exporter}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="font-mono text-dim">{r.source ?? '—'}</td>
-                      <td className="r n">{r.source ? fmt.num(r.datagrams) : '—'}</td>
-                      <td className={`r n ${r.seq_gaps > 0 ? 'text-warn' : 'text-faint'}`}>
-                        {r.source ? fmt.num(r.seq_gaps) : '—'}
-                      </td>
-                      <td className={`r n ${tone}`}>
-                        {r.source ? `${r.loss_pct.toFixed(2)}%` : '—'}
-                      </td>
-                      <td
-                        className={`r n tabular ${fresh.text}`}
-                        title={r.last_heard ? fmt.time(r.last_heard) : undefined}
-                      >
-                        {exporterStateText(state, r.last_heard, pinned)}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </DataTable>
+            <div className="grid grid-cols-1 lg:grid-cols-2">
+              <NeedsAttention
+                rows={rows}
+                loading={accuracyLoading || alertsLoading}
+                alertsKnown={alertsKnown}
+                lossKnown={lossKnown}
+                alertsError={alertsError}
+                lossError={accuracyError}
+                unlistedGaps={unlistedGaps}
+                onOpenDevices={onOpenDevices}
+              />
+              <TopDevices rows={rows} range={range} onOpenDevices={onOpenDevices} />
+            </div>
           )}
         </>
       )}
     </PanelShell>
+  )
+}
+
+function SubHead({ title, sub }: { title: string; sub?: string }) {
+  return (
+    <div className="flex items-baseline gap-3 px-4 py-2 border-b border-line-soft">
+      <span className="text-[10.5px] uppercase tracking-[0.1em] text-faint font-semibold">
+        {title}
+      </span>
+      {sub && <span className="font-mono text-[10.5px] text-faint">{sub}</span>}
+    </div>
+  )
+}
+
+// NeedsAttention names the devices an operator should look at first,
+// worst first (lib/fleet attentionOrder), each with why. It only says
+// nothing needs attention when devices, alerts and loss all loaded: a
+// failed fetch is named, and what it would have shown is not guessed.
+function NeedsAttention({
+  rows,
+  loading,
+  alertsKnown,
+  lossKnown,
+  alertsError,
+  lossError,
+  unlistedGaps,
+  onOpenDevices,
+}: {
+  rows: FleetRow[]
+  // Alerts or loss still on their first fetch.
+  loading: boolean
+  // Whether the rows carry current alert and loss figures.
+  alertsKnown: boolean
+  lossKnown: boolean
+  alertsError: Error | null
+  lossError: Error | null
+  // Senders with sequence gaps that are not listed devices, most loss
+  // first. They are no device's row, so they are counted in one line
+  // under the list, which links to where each is shown.
+  unlistedGaps: UnlistedLoss[]
+  onOpenDevices: (href: string) => void
+}) {
+  const all = attentionOrder(rows)
+  const top = all.slice(0, FLEET_LIST_ROWS)
+  const more = all.length - top.length
+  const unchecked = [alertsKnown ? '' : 'alerts', lossKnown ? '' : 'loss'].filter(Boolean)
+  return (
+    <div data-testid="overview-attention" className="lg:border-r lg:border-line-soft min-w-0">
+      <SubHead
+        title="Needs attention"
+        sub={loading ? undefined : `${fmt.num(all.length)} of ${fmt.num(rows.length)} devices`}
+      />
+      {alertsError && (
+        <div
+          data-testid="overview-attention-alerts-error"
+          className="px-4 py-2 text-[12px] font-mono text-crit leading-[1.5] border-b border-line-soft"
+        >
+          alerts unavailable, so devices with alerts are not listed: {alertsError.message}
+        </div>
+      )}
+      {lossError && (
+        <div
+          data-testid="overview-attention-loss-error"
+          className="px-4 py-2 text-[12px] font-mono text-crit leading-[1.5] border-b border-line-soft"
+        >
+          loss unavailable, so devices with sequence loss are not listed: {lossError.message}
+        </div>
+      )}
+      {loading ? (
+        <Loading />
+      ) : all.length === 0 && unlistedGaps.length === 0 ? (
+        unchecked.length > 0 ? (
+          <div
+            data-testid="overview-attention-unchecked"
+            className="px-4 py-8 text-center text-[12px] font-mono text-warn"
+          >
+            no device is down · {unchecked.join(' and ')} could not be checked
+          </div>
+        ) : (
+          <div
+            data-testid="overview-attention-empty"
+            className="px-4 py-8 text-center text-[12px] font-mono text-ok"
+          >
+            no device needs attention
+          </div>
+        )
+      ) : (
+        <ul>
+          {top.map((r) => (
+            <li key={r.device.exporter} className="border-b border-line-soft last:border-b-0">
+              <DevicesLink
+                target={{ device: r.device.exporter }}
+                onOpen={onOpenDevices}
+                testId="overview-attention-row"
+                className="block px-4 py-2 hover:bg-surface"
+              >
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      r.reasons[0].kind === 'down' ? 'bg-crit' : 'bg-warn'
+                    }`}
+                  />
+                  <span
+                    data-testid="overview-attention-name"
+                    className="font-mono text-[12.5px] text-text truncate"
+                  >
+                    {fleetName(r)}
+                  </span>
+                  {r.device.sys_name && (
+                    <span className="font-mono italic text-[10.5px] text-faint shrink-0">
+                      {r.device.exporter}
+                    </span>
+                  )}
+                </div>
+                <div
+                  data-testid="overview-attention-reason"
+                  className="font-mono text-[11px] ml-3.5 flex flex-wrap gap-x-3"
+                >
+                  {r.reasons.map((reason) => (
+                    <span key={reason.kind} className={`${REASON_TONE[reason.kind]} truncate max-w-full`}>
+                      {reason.text}
+                    </span>
+                  ))}
+                </div>
+              </DevicesLink>
+            </li>
+          ))}
+          {more > 0 && (
+            <li className="px-4 py-2 font-mono text-[11px] text-dim">
+              <DevicesLink
+                target={{ fleet: { attention: true } }}
+                onOpen={onOpenDevices}
+                testId="overview-attention-more"
+                className="text-accent hover:underline"
+              >
+                +{fmt.num(more)} more need attention · show all {fmt.num(all.length)}
+              </DevicesLink>
+            </li>
+          )}
+          {unlistedGaps.length > 0 && (
+            <li className="px-4 py-2 font-mono text-[11px] text-dim">
+              <DevicesLink
+                target={{ fleet: { loss: true } }}
+                onOpen={onOpenDevices}
+                testId="overview-attention-unlisted"
+                title="Datagrams from an address no device is listed under, usually a device that sends sFlow from another address than its agent address"
+                className="text-warn hover:underline"
+              >
+                sequence gaps from {fmt.num(unlistedGaps.length)}{' '}
+                {unlistedGaps.length === 1 ? 'sender' : 'senders'} not listed as devices · worst{' '}
+                {fmtLossPct(unlistedGaps[0].loss.loss_pct)}
+              </DevicesLink>
+            </li>
+          )}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+// TopDevices lists the devices that carried the most bytes in the
+// selected range, each with its share of what all listed devices
+// carried. /api/devices lists devices most bytes first, so the first
+// rows are the top ones.
+function TopDevices({
+  rows,
+  range,
+  onOpenDevices,
+}: {
+  rows: FleetRow[]
+  range: TimeRange
+  onOpenDevices: (href: string) => void
+}) {
+  const total = rows.reduce((a, r) => a + r.device.bytes, 0)
+  const top = [...rows]
+    .filter((r) => r.device.bytes > 0)
+    .sort((a, b) => b.device.bytes - a.device.bytes)
+    .slice(0, FLEET_LIST_ROWS)
+  return (
+    <div data-testid="overview-top-devices" className="min-w-0">
+      <SubHead title="Top devices by traffic" sub={`${rangeLabel(range)} · bytes · share · flows`} />
+      {top.length === 0 ? (
+        <Empty>no flow traffic from any device in this range</Empty>
+      ) : (
+        <ul>
+          {top.map((r) => {
+            const share = total > 0 ? (r.device.bytes / total) * 100 : 0
+            return (
+              <li key={r.device.exporter} className="border-b border-line-soft">
+                <DevicesLink
+                  target={{ device: r.device.exporter }}
+                  onOpen={onOpenDevices}
+                  testId="overview-top-row"
+                  className="block px-4 py-2 hover:bg-surface"
+                >
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div className="min-w-0 flex items-baseline gap-2">
+                      <span
+                        data-testid="overview-top-name"
+                        className="font-mono text-[12.5px] text-text truncate"
+                      >
+                        {fleetName(r)}
+                      </span>
+                      {r.device.sys_name && (
+                        <span className="font-mono italic text-[10.5px] text-faint shrink-0">
+                          {r.device.exporter}
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[12px] tabular shrink-0 flex gap-3">
+                      <span data-testid="overview-top-bytes" className="text-text">
+                        {fmt.bytes(r.device.bytes)}
+                      </span>
+                      <span data-testid="overview-top-share" className="text-dim w-[52px] text-right">
+                        {share.toFixed(1)}%
+                      </span>
+                      <span
+                        data-testid="overview-top-flows"
+                        className="text-dim min-w-[92px] text-right whitespace-nowrap"
+                      >
+                        {fmt.num(r.device.flows)} flows
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 h-px bg-line w-full overflow-hidden">
+                    <div
+                      className="h-full bg-accent"
+                      style={{ width: `${Math.min(100, Math.max(0, share))}%` }}
+                    />
+                  </div>
+                </DevicesLink>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      <div className="px-4 py-2 font-mono text-[11px]">
+        <DevicesLink
+          target={{ fleet: { sort: 'bytes', dir: 'desc' } }}
+          onOpen={onOpenDevices}
+          testId="overview-top-all"
+          className="text-accent hover:underline"
+        >
+          all {fmt.num(rows.length)} devices by traffic
+        </DevicesLink>
+      </div>
+    </div>
   )
 }
 

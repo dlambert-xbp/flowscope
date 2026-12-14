@@ -3,7 +3,8 @@ import { recordConsoleErrors } from './helpers'
 
 // Scenario 14: Devices → "forget device". The button asks first, shows
 // the server's refusal when the device is still reporting, and on
-// success drops the device from the rail and selects the next one.
+// success drops the device from the rail and goes back to the fleet
+// table, which no longer lists it.
 //
 // The device list, the device detail and the DELETE are all stubbed:
 // no request from this test can forget a real device.
@@ -88,11 +89,14 @@ test('forget device asks first, shows a refusal, then drops the device from the 
   await expect(page.getByTestId('device-row')).toHaveCount(2)
   await expect(page).toHaveURL(new RegExp(`device=${GONE.replaceAll('.', '\\.')}`))
 
-  // Forgotten: gone from the rail, the next device is selected.
+  // Forgotten: gone from the rail; no device is selected, so the fleet
+  // table shows, without it.
   await button.click()
   await page.getByTestId('app-confirm-ok').click()
   await expect(page.getByTestId('device-row')).toHaveCount(1)
-  await expect(page).toHaveURL(new RegExp(`device=${KEPT.replaceAll('.', '\\.')}`))
+  await expect(page).not.toHaveURL(/[?&]device=/)
+  await expect(page.getByTestId('fleet-row')).toHaveCount(1)
+  await expect(page.getByTestId('fleet-row').getByTestId('fleet-address')).toHaveText(KEPT)
   await expect(page.getByTestId('forget-device-error')).toHaveCount(0)
   expect(deletes).toHaveLength(2)
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
