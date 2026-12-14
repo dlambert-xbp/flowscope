@@ -285,7 +285,7 @@ Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and fl
 | Group | Endpoints |
 |---|---|
 | Summary & health | `GET /api/summary` · `/api/health/{ingest,storage,exporters,streams}` · `/healthz` |
-| Flows | `GET /api/flows/{recent,list,timeseries,flags-timeseries}` |
+| Flows | `GET /api/flows/{recent,list,timeseries,flags-timeseries}` · `GET /api/flows/export.csv` (every matching row as CSV, streamed; no row limit unless `limit=N` is given) · `GET /api/flows/export/count` (how many rows that is) |
 | Top-N | `GET /api/top/{talkers,services,protocols,conversations,interfaces,asn}` |
 | Devices | `GET /api/devices` · `/api/devices/{exporter}` · `…/{inventory,bgp,neighbors,resources}` · `POST …/snmp/walk` · `GET /api/topology` |
 | Interfaces | `GET /api/interfaces` · `/api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` |
@@ -311,6 +311,7 @@ Every service exposes Prometheus `/metrics`. Counters that show where data was l
 | `flowscope_template_cache_misses_total` | NetFlow v9 / IPFIX data that arrived before its template |
 | `flowscope_snmp_replies_lost_total{exporter}` | SNMP replies that never arrived (often IP fragmentation) |
 | `flowscope_snmp_walk_failures_total{stage}` | Walk stages that failed or returned incomplete tables |
+| `flowscope_flow_export_aborted_total{reason}` | Flow CSV exports cut off after the download began (the connection is dropped, so the download fails instead of saving a short file) |
 
 The **Overview** tab and `GET /api/health/*` show the same signals in the UI.
 

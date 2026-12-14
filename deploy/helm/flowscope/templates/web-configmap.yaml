@@ -33,6 +33,18 @@ data:
         # Same-origin proxy to the api Service. No path after the port,
         # so the client's URI and query string pass through unchanged.
         location /api/     { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+        # The flow CSV export has no row limit: the api streams it for
+        # as long as the query and the download take. Same settings as
+        # web/nginx.conf, which explains each. HTTP/1.1 so a cut-off
+        # export fails the download instead of passing for a short
+        # file; no buffering to a temporary file; no 60 s timeout.
+        location = /api/flows/export.csv {
+            proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }};
+            proxy_http_version 1.1;
+            proxy_buffering off;
+            proxy_read_timeout 1h;
+            proxy_send_timeout 1h;
+        }
         location /auth/    { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         location /healthz  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         location /metrics  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }

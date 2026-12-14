@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
@@ -1887,17 +1888,122 @@ func scanFlowsListRow(rows driver.Rows) (RecentFlow, error) {
 	return rf, nil
 }
 
-// FlowsExportMaxRows caps one flow export. An export is built in memory
-// before it is sent, at roughly 150 bytes a row, and a spreadsheet
-// struggles well before a million rows; narrower filters or a shorter
-// window reach the rest.
-const FlowsExportMaxRows = 100_000
+// FlowsExportMaxDuration is how long one export query may run, the time
+// its client takes to download the rows included. It is not a row
+// limit: it is the ceiling a query needs so that one nobody is reading
+// any more cannot run for ever. It also replaces two shorter limits
+// that would otherwise cut a long export off: the connection's
+// max_execution_time (60 s, client.go) and the driver's read timeout
+// (5 minutes for a whole result unless the context carries a deadline).
+const FlowsExportMaxDuration = 24 * time.Hour
 
-// ExportFlows runs the Investigate query (same columns, filters and
-// order as QueryFlowsList) without paging, and hands each row to fn in
-// order, at most maxRows rows, clamped to [1, FlowsExportMaxRows].
-// truncated reports that more rows matched than were handed over. The
-// first error from fn stops the export and is returned.
+// FlowsExportMaxSpillBytes caps the temporary data one export query may
+// hold on ClickHouse's disk while it sorts. ClickHouse keeps its
+// temporary files on the data volume unless it is configured otherwise
+// and by default sets no cap, so the sort of a very large export could
+// otherwise fill the volume flows are stored on, and inserts and merges
+// would fail until the export ended. A query that reaches the cap fails
+// instead (an error status if that is within the api's wait for the
+// first row, a failed download after it). It is not a row limit: sorted
+// runs are compressed, and this much holds the sort of well over a
+// hundred million flows. An api replica runs at most two exports at a
+// time, so the most they hold together is twice this.
+const FlowsExportMaxSpillBytes = 8 << 30
+
+// flowsExportSettings are the ClickHouse settings of an export query.
+var flowsExportSettings = clickhouse.Settings{
+	// An export sorts every matching row, with no LIMIT to cut the sort
+	// short. Past this much sort data ClickHouse writes sorted runs to
+	// its temporary directory and merges them from disk, so a large
+	// export is slower instead of failing at the memory limit. 512 MiB
+	// holds a few million rows in memory, so ordinary exports never
+	// touch the disk, and is small beside the memory of any host that
+	// stores enough flows to exceed it.
+	"max_bytes_before_external_sort": int64(512 << 20),
+	// See FlowsExportMaxSpillBytes.
+	"max_temporary_data_on_disk_size_for_query": int64(FlowsExportMaxSpillBytes),
+	// The server gives up on a result the client has not read for
+	// send_timeout (5 minutes by default). Rows are read from
+	// ClickHouse only as fast as the browser takes the file, so a slow
+	// download can leave a block waiting longer than that.
+	"send_timeout": int64(3600),
+}
+
+// FlowsExport is an open export query. Rows arrive as ClickHouse sends
+// them, a block at a time, so memory stays bounded whatever the row
+// count. It is not safe for concurrent use. Close it when done.
+type FlowsExport struct {
+	rows   driver.Rows
+	cancel context.CancelFunc
+}
+
+// OpenFlowsExport starts the Investigate query (same columns, filters
+// and order as QueryFlowsList, hidden senders left out) without paging.
+// limit caps the rows when it is 1 or more; 0 or less means every
+// matching row. A filter that does not parse, or a query ClickHouse
+// refuses, is an error here, before any row. Cancelling ctx stops the
+// query.
+func OpenFlowsExport(
+	ctx context.Context,
+	conn driver.Conn,
+	tr TimeRange,
+	sort FlowsListSort,
+	dir FlowsListDir,
+	f FlowFilter,
+	limit int,
+) (*FlowsExport, error) {
+	whereSQL, args, err := buildWhereQualified("f.", tr, f)
+	if err != nil {
+		return nil, err
+	}
+	q := flowsListSQL(whereSQL, sort, dir)
+	if limit > 0 {
+		q += `
+LIMIT ?`
+		args = append(args, uint64(limit))
+	}
+	// The deadline does three things in the driver: it becomes the
+	// query's max_execution_time (overriding the connection's 60 s),
+	// it replaces the read timeout on the socket, and reaching it
+	// cancels the query.
+	ctx, cancel := context.WithTimeout(ctx, FlowsExportMaxDuration)
+	rows, err := conn.Query(clickhouse.Context(ctx, clickhouse.WithSettings(flowsExportSettings)), q, args...)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("store: query flows export: %w", err)
+	}
+	return &FlowsExport{rows: rows, cancel: cancel}, nil
+}
+
+// Next returns the next row. ok is false at the end of the result; a
+// non-nil error means the export stopped early (the query failed, or
+// its context was cancelled) and the rows so far are not the whole
+// result.
+func (e *FlowsExport) Next() (rf RecentFlow, ok bool, err error) {
+	if !e.rows.Next() {
+		if err := e.rows.Err(); err != nil {
+			return RecentFlow{}, false, fmt.Errorf("store: read flows export: %w", err)
+		}
+		return RecentFlow{}, false, nil
+	}
+	rf, err = scanFlowsListRow(e.rows)
+	if err != nil {
+		return RecentFlow{}, false, err
+	}
+	return rf, true, nil
+}
+
+// Close stops the query if it is still running and releases its
+// connection. The cancel comes first: closing the driver's rows alone
+// reads the rest of the result to its end.
+func (e *FlowsExport) Close() {
+	e.cancel()
+	_ = e.rows.Close()
+}
+
+// ExportFlows opens an export (OpenFlowsExport) and hands each row to
+// fn in order. The first error from fn stops the export and is
+// returned.
 func ExportFlows(
 	ctx context.Context,
 	conn driver.Conn,
@@ -1905,44 +2011,44 @@ func ExportFlows(
 	sort FlowsListSort,
 	dir FlowsListDir,
 	f FlowFilter,
-	maxRows int,
+	limit int,
 	fn func(RecentFlow) error,
-) (truncated bool, err error) {
-	if maxRows <= 0 || maxRows > FlowsExportMaxRows {
-		maxRows = FlowsExportMaxRows
-	}
-	whereSQL, args, err := buildWhereQualified("f.", tr, f)
+) error {
+	e, err := OpenFlowsExport(ctx, conn, tr, sort, dir, f, limit)
 	if err != nil {
-		return false, err
+		return err
 	}
-	// One row past the cap tells a truncated export from one that
-	// matched exactly maxRows rows.
-	q := flowsListSQL(whereSQL, sort, dir) + `
-LIMIT ?`
-	args = append(args, uint64(maxRows)+1)
-	rows, err := conn.Query(ctx, q, args...)
-	if err != nil {
-		return false, fmt.Errorf("store: query flows export: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	n := 0
-	for rows.Next() {
-		if n == maxRows {
-			return true, nil
-		}
-		rf, err := scanFlowsListRow(rows)
+	defer e.Close()
+	for {
+		rf, ok, err := e.Next()
 		if err != nil {
-			return false, err
+			return err
+		}
+		if !ok {
+			return nil
 		}
 		if err := fn(rf); err != nil {
-			return false, err
+			return err
 		}
-		n++
 	}
-	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("store: read flows export: %w", err)
+}
+
+// CountFlowsExport returns how many rows an export of the same time
+// range and filter would hold: count() over the export's WHERE, hidden
+// senders left out. The export's join adds and removes no rows (the
+// inventory side has one row per exporter), so it is not repeated
+// here. For a trailing window the answer is for the moment it was
+// asked: flows keep arriving.
+func CountFlowsExport(ctx context.Context, conn driver.Conn, tr TimeRange, f FlowFilter) (uint64, error) {
+	whereSQL, args, err := buildWhereQualified("f.", tr, f)
+	if err != nil {
+		return 0, err
 	}
-	return false, nil
+	var n uint64
+	if err := conn.QueryRow(ctx, `SELECT count() FROM flows AS f WHERE `+whereSQL, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count flows export: %w", err)
+	}
+	return n, nil
 }
 
 // FlowTimeseriesPoint is one bucket on the per-filter flow chart

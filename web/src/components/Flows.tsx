@@ -1,6 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, fmt, saveFile } from '../api'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import { api, fmt } from '../api'
 import type {
   FlowsListDir,
   FlowsListResponse,
@@ -24,6 +31,7 @@ import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
 import { ColumnResizer, DataTable, Th, useResizable } from './sortable'
+import { useAppConfirm } from './ui/appConfirm'
 
 // Flows tab — page chrome:
 //   Live tail (collapsible, expanded by default)
@@ -2211,16 +2219,81 @@ const DESC_FIRST: ReadonlySet<FlowsListSort> = new Set<FlowsListSort>([
   'bytes',
 ])
 
+// EXPORT_CONFIRM_ROWS is the size above which an export asks first: a
+// file that large is hundreds of megabytes and more than a spreadsheet
+// opens.
+const EXPORT_CONFIRM_ROWS = 1_000_000
+
+// EXPORT_ROW_BYTES is roughly what one flow takes in the CSV file; the
+// size shown is an estimate and says so.
+const EXPORT_ROW_BYTES = 150
+
+// exportSizeText is the approximate size of a CSV file of rows flows,
+// in decimal units as a file manager shows them.
+function exportSizeText(rows: number): string {
+  const bytes = rows * EXPORT_ROW_BYTES
+  if (bytes < 1e6) return `about ${Math.max(1, Math.round(bytes / 1e3))} KB`
+  if (bytes < 1e9) {
+    const mb = bytes / 1e6
+    return `about ${mb.toFixed(mb < 10 ? 1 : 0)} MB`
+  }
+  const gb = bytes / 1e9
+  return `about ${gb.toFixed(gb < 100 ? 1 : 0)} GB`
+}
+
+// exportRowsText says what an export of rows flows holds.
+function exportRowsText(rows: number): string {
+  if (rows === 0) return 'no matching rows · the file holds the header only'
+  return `${fmt.num(rows)} ${rows === 1 ? 'row' : 'rows'} · ${exportSizeText(rows)}`
+}
+
+// A refused export is reported by whichever ExportCSV is on screen. The
+// request belongs to the page, not to the component that started it
+// (api.startFlowsExport), so the answer can arrive after that component
+// has gone: the reason is then kept for the next one to show.
+let showExportRefusal: ((message: string) => void) | null = null
+let unshownExportRefusal: string | null = null
+
+function exportRefused(message: string) {
+  if (showExportRefusal) showExportRefusal(message)
+  else unshownExportRefusal = message
+}
+
+// EXPORT_STARTED_TEXT is the note once the request is with the browser.
+// The download is not in the browser's list yet: it appears when the
+// api sends its headers, which for a large export is some seconds on.
+const EXPORT_STARTED_TEXT =
+  'export started · the browser lists the download, and its progress, once the server answers'
+
 type ExportState =
   | { kind: 'idle' }
-  | { kind: 'busy' }
-  | { kind: 'done'; previousView: boolean; rows: number; truncated: boolean }
-  | { kind: 'error'; previousView: boolean; message: string }
+  // Asking the api how many rows match.
+  | { kind: 'counting' }
+  // Over EXPORT_CONFIRM_ROWS: the confirm dialog is open.
+  | { kind: 'confirming'; rows: number }
+  // The count failed. The download is still on offer.
+  | { kind: 'uncounted'; message: string }
+  // The request is with the browser, which saves the file when the api
+  // answers. rows is null when it was started without a count.
+  | { kind: 'started'; rows: number | null }
+  // The api answered the download request with a refusal.
+  | { kind: 'refused'; message: string }
 
 // ExportCSV downloads every row the Investigate table pages through,
-// for the same filters, window and order, as one CSV file. The server
-// caps the rows in a file; when more matched, the note says so rather
-// than letting a short file pass for the whole set.
+// for the same filters, window and order, as one CSV file, however many
+// rows that is.
+//
+// The file is a download of the browser's own (api.startFlowsExport),
+// so it never passes through this page's memory and its progress shows
+// in the browser's download list, not here. That also means this page
+// is told nothing once the download has begun, so it asks first: a
+// count of the matching rows says what is about to be downloaded, shows
+// a bad filter as a message, and above EXPORT_CONFIRM_ROWS waits for a
+// yes. If the api turns the download itself down (another export is
+// running, say), its reason is shown here (exportRefused).
+//
+// An export, once started, does not depend on this component: leaving
+// the view or starting another export does not cancel it.
 function ExportCSV({
   qs,
   range,
@@ -2232,80 +2305,127 @@ function ExportCSV({
   sort: FlowsListSort
   dir: FlowsListDir
 }) {
+  const confirm = useAppConfirm()
   const [state, setState] = useState<ExportState>({ kind: 'idle' })
   // shape names the rows an export covers: filters, window and order.
   const shape = `${qs.toString()}|${JSON.stringify(range)}|${sort}|${dir}`
   const shapeRef = useRef(shape)
-  // A finished export's note describes the file it saved, so it goes
-  // when the view changes. An export still running carries on; its
-  // note, when it lands, says the file is for the previous view, so a
-  // truncated file is never saved without the warning.
+  // counting is the count request in flight, if any.
+  const counting = useRef<AbortController | null>(null)
+  // The note describes an export of the view as it was. When the view
+  // changes, a count still running is dropped and the note goes. An
+  // export already started carries on.
   useEffect(() => {
+    if (shapeRef.current === shape) return // mounting: nothing to clear
     shapeRef.current = shape
-    setState((s) => (s.kind === 'done' || s.kind === 'error' ? { kind: 'idle' } : s))
+    counting.current?.abort()
+    counting.current = null
+    setState({ kind: 'idle' })
   }, [shape])
-  // Leaving the view cancels a running export rather than saving a
-  // file nobody is waiting for.
-  const running = useRef<AbortController | null>(null)
-  useEffect(() => () => running.current?.abort(), [])
+  useEffect(() => () => counting.current?.abort(), [])
+  // Refusals come here while this is on screen, with one that arrived
+  // while nothing was.
+  useEffect(() => {
+    const show = (message: string) => setState({ kind: 'refused', message })
+    showExportRefusal = show
+    if (unshownExportRefusal !== null) {
+      show(unshownExportRefusal)
+      unshownExportRefusal = null
+    }
+    return () => {
+      if (showExportRefusal === show) showExportRefusal = null
+    }
+  }, [])
+
+  const start = (rows: number | null) => {
+    api.startFlowsExport(qs, range, { sort, dir }, exportRefused)
+    setState({ kind: 'started', rows })
+  }
   const run = async () => {
     const ranWith = shape
     const ctl = new AbortController()
-    running.current = ctl
-    setState({ kind: 'busy' })
+    counting.current?.abort()
+    counting.current = ctl
+    setState({ kind: 'counting' })
+    let rows: number
     try {
-      const out = await api.exportFlowsCSV(qs, range, { sort, dir }, ctl.signal)
-      if (ctl.signal.aborted) return
-      saveFile(out.blob, out.filename)
-      setState({
-        kind: 'done',
-        previousView: shapeRef.current !== ranWith,
-        rows: out.rows,
-        truncated: out.truncated,
-      })
+      rows = await api.flowsExportCount(qs, range, ctl.signal)
     } catch (e) {
       if (ctl.signal.aborted) return
-      setState({
-        kind: 'error',
-        previousView: shapeRef.current !== ranWith,
-        message: (e as Error).message,
-      })
+      setState({ kind: 'uncounted', message: (e as Error).message })
+      return
     } finally {
-      if (running.current === ctl) running.current = null
+      if (counting.current === ctl) counting.current = null
     }
+    if (ctl.signal.aborted) return
+    if (rows > EXPORT_CONFIRM_ROWS) {
+      setState({ kind: 'confirming', rows })
+      const ok = await confirm({
+        title: `Export ${fmt.num(rows)} rows?`,
+        body: (
+          <>
+            The file will hold {fmt.num(rows)} rows, {exportSizeText(rows)}. That is more than a
+            spreadsheet opens, and it can take a while to download. Narrow the filters or the time
+            range for a smaller file.
+          </>
+        ),
+        confirmLabel: 'download',
+        tone: 'warn',
+      })
+      // The view changed under the dialog: that count is for other rows.
+      if (shapeRef.current !== ranWith) return
+      if (!ok) {
+        setState({ kind: 'idle' })
+        return
+      }
+    }
+    start(rows)
   }
-  const prefix =
-    (state.kind === 'done' || state.kind === 'error') && state.previousView
-      ? 'previous view · '
-      : ''
+
+  const busy = state.kind === 'counting' || state.kind === 'confirming'
   return (
     <div className="flex items-center gap-2">
-      {state.kind === 'done' && (
-        <span
-          role="status"
-          data-testid="flows-export-status"
-          className={`font-mono text-[11px] ${state.truncated ? 'text-warn' : 'text-faint'}`}
-        >
-          {prefix}
-          {state.truncated
-            ? `exported the first ${fmt.num(state.rows)} rows, the export limit · narrow the filters or window for the rest`
-            : `exported ${fmt.num(state.rows)} ${state.rows === 1 ? 'row' : 'rows'}`}
+      {state.kind === 'confirming' && (
+        <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-warn">
+          {exportRowsText(state.rows)}
         </span>
       )}
-      {state.kind === 'error' && (
+      {state.kind === 'started' && (
+        <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-faint">
+          {state.rows !== null && `${exportRowsText(state.rows)} · `}
+          {EXPORT_STARTED_TEXT}
+        </span>
+      )}
+      {state.kind === 'uncounted' && (
+        <>
+          <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-warn">
+            could not count the rows · {state.message}
+          </span>
+          <button
+            type="button"
+            onClick={() => start(null)}
+            data-testid="flows-export-anyway"
+            title="Start the download without knowing its size"
+            className="font-mono text-[11px] tracking-[0.06em] px-2 py-0.5 border border-warn text-warn hover:bg-warn/10"
+          >
+            download anyway
+          </button>
+        </>
+      )}
+      {state.kind === 'refused' && (
         <span role="status" data-testid="flows-export-status" className="font-mono text-[11px] text-crit">
-          {prefix}export failed · {state.message}
+          export refused · {state.message}
         </span>
       )}
       <button
         type="button"
         onClick={run}
-        disabled={state.kind === 'busy'}
+        disabled={busy}
         data-testid="flows-export-csv"
-        title="Download every row matching these filters in this window, in this order, as CSV"
+        title="Download every row matching these filters in this window, in this order, as CSV. There is no row limit; the size is shown first."
         className="font-mono text-[11px] tracking-[0.06em] px-2 py-0.5 border border-line text-dim hover:text-text hover:border-accent disabled:opacity-60 disabled:cursor-wait"
       >
-        {state.kind === 'busy' ? 'exporting…' : 'export csv'}
+        {state.kind === 'counting' ? 'counting…' : 'export csv'}
       </button>
     </div>
   )

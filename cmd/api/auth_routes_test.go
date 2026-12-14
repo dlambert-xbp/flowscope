@@ -51,6 +51,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		r.Get("/api/flows/recent", mark("flows-recent"))
 		r.Get("/api/flows/list", mark("flows-list"))
 		r.Get("/api/flows/export.csv", mark("flows-export"))
+		r.Get("/api/flows/export/count", mark("flows-export-count"))
 		r.Get("/api/flows/timeseries", mark("flows-timeseries"))
 		r.Get("/api/flows/flags-timeseries", mark("flows-flags-timeseries"))
 		r.Get("/api/devices", mark("devices"))
@@ -81,6 +82,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		r.Get("/api/services/library", mark("services-library"))
 		r.Get("/api/services/custom", mark("services-custom"))
 	})
+	r.With(flowExportFormToken, authCfg.RequireRead()).Post("/api/flows/export.csv", mark("flows-export-post"))
 
 	type gatedCase struct {
 		method string
@@ -99,6 +101,8 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		{"GET", "/api/flows/recent"},
 		{"GET", "/api/flows/list"},
 		{"GET", "/api/flows/export.csv"},
+		{"POST", "/api/flows/export.csv"},
+		{"GET", "/api/flows/export/count"},
 		{"GET", "/api/flows/timeseries"},
 		{"GET", "/api/devices"},
 		{"GET", "/api/devices/192.0.2.1"},

@@ -227,6 +227,7 @@ func run() error {
 		r.Get("/api/flows/recent", h.recentFlows)
 		r.Get("/api/flows/list", h.flowsList)
 		r.Get("/api/flows/export.csv", h.flowsExport)
+		r.Get("/api/flows/export/count", h.flowsExportCount)
 		r.Get("/api/flows/timeseries", h.flowsTimeseries)
 		r.Get("/api/flows/flags-timeseries", h.flowsFlagsTimeseries)
 		r.Get("/api/devices", h.devices)
@@ -269,6 +270,12 @@ func run() error {
 		r.Get("/api/services/library", h.servicesLibrary)
 		r.Get("/api/services/custom", h.listCustomServices)
 	})
+
+	// The same export, started by the SPA as a native browser download:
+	// a form post, with the token (when there is one) in the form body.
+	// Outside the group above because the token has to be lifted into
+	// the header before RequireRead looks for it.
+	r.With(flowExportFormToken, authCfg.RequireRead()).Post("/api/flows/export.csv", h.flowsExport)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authCfg.RequireWrite())

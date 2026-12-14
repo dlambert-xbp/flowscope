@@ -404,16 +404,6 @@ export type FlowsListSort =
   | 'service'
 export type FlowsListDir = 'asc' | 'desc'
 
-// FlowsExport is one CSV file from api.exportFlowsCSV: rows data rows,
-// at most limit, and truncated when more flows matched than limit.
-export type FlowsExport = {
-  blob: Blob
-  filename: string
-  rows: number
-  limit: number
-  truncated: boolean
-}
-
 export type FlowTimeseriesPoint = {
   ts: string
   bytes: number
@@ -1081,6 +1071,9 @@ function presetToSeconds(p: string): number {
   }
 }
 
+// flowsExportSeq numbers the hidden frames of api.startFlowsExport.
+let flowsExportSeq = 0
+
 export const api = {
   summary: (range?: TimeRangeArg) =>
     getJSON<Summary>(`/api/summary?${timeQuery(range)}`),
@@ -1140,20 +1133,16 @@ export const api = {
         filters,
       ),
     ),
-  // exportFlowsCSV fetches the Investigate rows for the same filters,
-  // range and order as flowsList, without paging, as a CSV file. The
-  // server caps the rows in a file and says whether more matched.
-  // Aborting signal cancels the request and the download.
-  exportFlowsCSV: async (
+  // flowsExportCount asks how many rows a CSV export of these filters
+  // and this range would hold. A failure rejects with an HttpError
+  // carrying the server's reason (a filter it cannot parse, say). For
+  // a trailing window the answer is for the moment it was asked.
+  flowsExportCount: async (
     filters: URLSearchParams,
     range: TimeRangeArg | undefined,
-    { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
     signal?: AbortSignal,
-  ): Promise<FlowsExport> => {
-    const url = withFilters(
-      `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
-      filters,
-    )
+  ): Promise<number> => {
+    const url = withFilters(`/api/flows/export/count?${timeQuery(range)}`, filters)
     const r = await fetch(url, {
       cache: 'no-store',
       headers: authHeaders(false),
@@ -1166,14 +1155,85 @@ export const api = {
       }
       throw new HttpError(await errorMessage(r), r.status)
     }
-    const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')
-    return {
-      blob: await r.blob(),
-      filename: name?.[1] ?? 'flowscope-flows.csv',
-      rows: Number(r.headers.get('X-Flowscope-Rows') ?? 0),
-      limit: Number(r.headers.get('X-Flowscope-Limit') ?? 0),
-      truncated: r.headers.get('X-Flowscope-Truncated') === 'true',
+    const body = (await r.json()) as { rows?: unknown }
+    if (typeof body.rows !== 'number') throw new Error('the count answer has no row count')
+    return body.rows
+  },
+  // startFlowsExport hands the CSV export (the Investigate rows for the
+  // same filters, range and order as flowsList, without paging and
+  // without a row limit) to the browser as a download of its own: the
+  // file goes from the network to disk and never through this page's
+  // memory, whatever its size.
+  //
+  // It posts a form into a hidden frame made for this one export. A
+  // file answer is saved by the browser and leaves the frame as it was;
+  // any other answer (the api refusing: busy, a bad filter, not signed
+  // in) loads in the frame as text, which is handed to onRefused, and
+  // the app itself is never navigated away.
+  //
+  // The frame belongs to the document, not to the component that asked,
+  // and each export has its own. The request lives in its frame until
+  // the api answers, which for a large export is after ClickHouse has
+  // begun its sort: a frame that went away with a component (a tab
+  // switch, a collapsed panel) would cancel the export, and so would a
+  // second export posted into the same frame. A frame that got a file
+  // stays, empty, for the life of the page: nothing tells the page that
+  // a download began, so there is no safe moment to remove it. A frame
+  // that got a refusal is removed once read. Its one navigation
+  // replaces the frame's initial empty page, so the browser's Back
+  // button never steps through export answers.
+  //
+  // The session cookie travels with the post as with any same-origin
+  // request. A saved API token cannot go in a header here, and must
+  // not go in the URL (proxy logs and the browser's download list keep
+  // URLs), so it is sent as a form field in the body. The form is
+  // removed again at once.
+  startFlowsExport: (
+    filters: URLSearchParams,
+    range: TimeRangeArg | undefined,
+    { sort, dir }: { sort: FlowsListSort; dir: FlowsListDir },
+    onRefused: (message: string) => void,
+  ): void => {
+    const frame = document.createElement('iframe')
+    frame.name = `flows-export-${Date.now()}-${++flowsExportSeq}`
+    frame.title = 'flow export download'
+    frame.hidden = true
+    // The frame loads a document only when the api answered with
+    // something other than a file. The frame is same-origin, so its
+    // text can be read; a browser error page is not, and reads as null.
+    frame.addEventListener('load', () => {
+      let text: string | null = null
+      try {
+        const doc = frame.contentDocument
+        if (doc && doc.location.href === 'about:blank') return // the empty frame itself
+        text = doc?.body?.innerText ?? null
+      } catch {
+        text = null
+      }
+      frame.remove()
+      const message = (text ?? '').trim().replace(/\s+/g, ' ').slice(0, 300)
+      onRefused(message || 'the server did not answer the download request')
+    })
+    document.body.appendChild(frame)
+    const form = document.createElement('form')
+    form.method = 'POST'
+    form.action = withFilters(
+      `/api/flows/export.csv?${timeQuery(range)}&sort=${sort}&dir=${dir}`,
+      filters,
+    )
+    form.target = frame.name
+    form.style.display = 'none'
+    const tok = settingsAuthToken()
+    if (tok) {
+      const field = document.createElement('input')
+      field.type = 'hidden'
+      field.name = 'auth_token'
+      field.value = tok
+      form.appendChild(field)
     }
+    document.body.appendChild(form)
+    form.submit()
+    form.remove()
   },
   flowsTimeseries: (
     filters: URLSearchParams,
