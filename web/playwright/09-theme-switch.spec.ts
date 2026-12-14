@@ -55,7 +55,7 @@ test('theme switch repaints the page and redraws every chart', async ({ page }) 
 
   await pick(page, 'Light')
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
-  expect(await ink(page)).toBe('#e4e2dd')
+  expect(await ink(page)).toBe('#cbc8c0')
   if (charted) {
     for (const plot of await plots.all()) {
       await expect(plot).toHaveAttribute('data-plot-theme', 'light')
