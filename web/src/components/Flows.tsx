@@ -535,15 +535,15 @@ function DeviceInput({
   })
   const rows = devices.data?.devices ?? []
   const t = text.trim().toLowerCase()
+  // Every match is listed and the list scrolls: a cap here hides
+  // devices the operator can only reach by already knowing their name.
   const matches = t
-    ? rows
-        .filter(
-          (d) =>
-            (d.sys_name && d.sys_name.toLowerCase().includes(t)) ||
-            d.exporter.toLowerCase().includes(t),
-        )
-        .slice(0, 8)
-    : rows.slice(0, 8)
+    ? rows.filter(
+        (d) =>
+          (d.sys_name && d.sys_name.toLowerCase().includes(t)) ||
+          d.exporter.toLowerCase().includes(t),
+      )
+    : rows
   const submit = (d: { exporter: string; sys_name: string }) => {
     onSubmit({
       key: 'exporter',
@@ -766,7 +766,6 @@ function InterfacePicker({
         ifaceDirBytes(seen.byIfindex.get(b.ifindex), direction) -
           ifaceDirBytes(seen.byIfindex.get(a.ifindex), direction),
     )
-    .slice(0, 12)
   const chooseDirection = (next: IfaceKey) => {
     setPickDirection(next)
     if (chipped && chipped !== next && directionChip) {
