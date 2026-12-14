@@ -30,7 +30,7 @@ import { LiveTail } from './LiveTail'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
-import { ColumnResizer, DataTable, Th, useResizable } from './sortable'
+import { ColumnResizer, DataTable, Th, isRowClick, useResizable } from './sortable'
 import { useAppConfirm } from './ui/appConfirm'
 
 // Flows tab — page chrome:
@@ -2114,7 +2114,14 @@ function Rows<T>({
         return (
           <li
             key={keyOf(r)}
-            className="px-4 py-2 border-b border-line-soft hover:bg-surface group"
+            onClick={
+              drill && onDrill
+                ? (e) => {
+                    if (isRowClick(e)) onDrill(drill)
+                  }
+                : undefined
+            }
+            className={`px-4 py-2 border-b border-line-soft hover:bg-surface group ${drill && onDrill ? 'cursor-pointer' : ''}`}
           >
             <div className="flex items-baseline justify-between gap-3">
               <div className="min-w-0 truncate">{renderLeft(r)}</div>
@@ -2124,7 +2131,7 @@ function Rows<T>({
                   <button
                     type="button"
                     onClick={() => onDrill(drill)}
-                    className="font-mono text-[10.5px] tracking-[0.06em] text-accent opacity-0 group-hover:opacity-100 hover:underline"
+                    className="font-mono text-[10.5px] tracking-[0.06em] text-accent opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:underline"
                   >
                     inspect →
                   </button>
@@ -2641,7 +2648,7 @@ function Investigate({
               <NoFlowsForInterface qs={qs} range={range} onAdd={onAdd} />
             </div>
           ) : (
-            <DataTable id="flows-investigate" className="w-full table-fixed">
+            <DataTable id="flows-investigate" className="w-full table-fixed" pinLast={INSPECT_COL_PX}>
               <colgroup>
                 <col style={{ width: '110px' }} />
                 <col style={{ width: '240px' }} />
@@ -2650,7 +2657,7 @@ function Investigate({
                 <col style={{ width: '90px' }} />
                 <col style={{ width: '90px' }} />
                 <col style={{ width: '100px' }} />
-                <col style={{ width: '76px' }} />
+                <col style={{ width: `${INSPECT_COL_PX}px` }} />
               </colgroup>
               <thead>
                 <tr>
@@ -2719,12 +2726,19 @@ function Investigate({
   )
 }
 
-// InvestigateRow renders one row of the Investigate flow list.
-// Lifted from Investigate.tbody.map so it can call useReverseDNS for
+// The width of the Investigate table's pinned "inspect →" column: the
+// button on one line plus the cell padding.
+const INSPECT_COL_PX = 92
+
+// InvestigateRow renders one row of the Investigate flow list. A click
+// anywhere on the row that is not on one of its filter values opens
+// the flow, as its "inspect →" button does; the button stays for the
+// keyboard, pinned to the right edge so it is in view however wide the
+// table is.
+// It is a component of its own so it can call useReverseDNS for
 // src/dst (dedupes against the <Hostname> queries already firing in
 // the same row) and useServiceName for the dst_port chip — populating
 // the human label ("service · https") for the chip the trigger emits.
-// Renders the full row markup unchanged from the previous inline JSX.
 function InvestigateRow({
   f,
   onAdd,
@@ -2742,10 +2756,26 @@ function InvestigateRow({
   const dstRDNS = useReverseDNS(f.dst_addr)?.hostname
   const dstService = useServiceName(f.proto, f.dst_port)
   const dstPortLabel = dstService.data?.found ? dstService.data.primary.name : undefined
+  const inspect = () =>
+    onDrill({
+      title: `${f.src_addr}:${f.src_port} → ${f.dst_addr}:${f.dst_port}`,
+      subtitle: `5-tuple · ${fmt.proto(f.proto)}`,
+      filters: [
+        { key: 'src_addr', value: f.src_addr },
+        { key: 'src_port', value: String(f.src_port) },
+        { key: 'dst_addr', value: f.dst_addr },
+        { key: 'dst_port', value: String(f.dst_port) },
+        { key: 'proto', value: String(f.proto), label: fmt.proto(f.proto) },
+      ],
+    })
   return (
     <tr
       ref={rowRef}
-      className={`hover:bg-surface group ${highlighted ? 'bg-accent-wash' : ''}`}
+      data-testid="investigate-row"
+      onClick={(e) => {
+        if (isRowClick(e)) inspect()
+      }}
+      className={`hover:bg-surface group cursor-pointer ${highlighted ? 'bg-accent-wash' : ''}`}
     >
       <td className="n text-faint">{fmt.clock(f.observed)}</td>
       <td className="overflow-hidden">
@@ -2819,20 +2849,9 @@ function InvestigateRow({
       <td className="r">
         <button
           type="button"
-          onClick={() =>
-            onDrill({
-              title: `${f.src_addr}:${f.src_port} → ${f.dst_addr}:${f.dst_port}`,
-              subtitle: `5-tuple · ${fmt.proto(f.proto)}`,
-              filters: [
-                { key: 'src_addr', value: f.src_addr },
-                { key: 'src_port', value: String(f.src_port) },
-                { key: 'dst_addr', value: f.dst_addr },
-                { key: 'dst_port', value: String(f.dst_port) },
-                { key: 'proto', value: String(f.proto), label: fmt.proto(f.proto) },
-              ],
-            })
-          }
-          className="font-mono text-[10.5px] tracking-[0.06em] text-accent opacity-0 group-hover:opacity-100 hover:underline"
+          onClick={inspect}
+          data-testid="investigate-inspect"
+          className="font-mono text-[10.5px] tracking-[0.06em] text-accent whitespace-nowrap hover:underline"
         >
           inspect →
         </button>
@@ -2900,7 +2919,7 @@ function ServerTh({
           </Fragment>
         )
       })}
-      <ColumnResizer />
+      <ColumnResizer name={sorts[0]?.key} />
     </th>
   )
 }

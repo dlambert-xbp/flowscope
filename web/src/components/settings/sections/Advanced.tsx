@@ -80,7 +80,7 @@ function FieldTable({ svc, items }: { svc: string; items: AdvancedField[] }) {
   // Service names aren't ids ("snmp + api"): kebab-case them.
   const slug = svc.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'other'
   return (
-    <DataTable id={`settings-advanced-${slug}`} className="w-full">
+    <DataTable id={`settings-advanced-${slug}`} className="w-full" wrapCells>
       <thead>
         {/* font-mono here: the header cells inherit it. */}
         <tr className="border-b border-line bg-raise font-mono">

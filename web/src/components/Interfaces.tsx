@@ -3,7 +3,7 @@ import { fmt, labelExporter, labelInterface } from '../api'
 import type { InterfaceRow } from '../api'
 import { InterfaceChart } from './InterfaceChart'
 import { rangeLabel, type TimeRange, DEFAULT_TIME_RANGE } from '../timeRange'
-import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
+import { DataTable, Th, isRowClick, useTableSort, type SortColumns } from './sortable'
 
 function TwoLine({
   primary,
@@ -23,6 +23,10 @@ function TwoLine({
     </div>
   )
 }
+
+// The width of the pinned "chart →" column: the button plus the cell
+// padding.
+const CHART_COL_PX = 80
 
 const IFACE_COLS: SortColumns<InterfaceRow> = {
   exporter: (r) => labelExporter(r).primary,
@@ -63,7 +67,7 @@ export function Interfaces({
         </div>
       )}
       {rows.length > 0 && (
-        <DataTable id="interfaces-top" className="w-full table-fixed">
+        <DataTable id="interfaces-top" className="w-full table-fixed" pinLast={CHART_COL_PX}>
           <colgroup>
             <col style={{ width: '24%' }} />
             <col style={{ width: '24%' }} />
@@ -72,7 +76,7 @@ export function Interfaces({
             <col />
             <col />
             <col style={{ width: '92px' }} />
-            <col style={{ width: '80px' }} />
+            <col style={{ width: `${CHART_COL_PX}px` }} />
           </colgroup>
           <thead>
             <tr>
@@ -91,9 +95,19 @@ export function Interfaces({
               const isActive = active?.exporter === r.exporter && active?.ifindex === r.ifindex
               const eLbl = labelExporter(r)
               const iLbl = labelInterface(r)
+              const toggleChart = () =>
+                setActive(isActive ? null : { exporter: r.exporter, ifindex: r.ifindex })
               return (
                 <Fragment key={`${r.exporter}_${r.ifindex}`}>
-                  <tr className="hover:bg-surface">
+                  {/* A click anywhere on the row opens or closes its
+                      chart; the button is the same for the keyboard. */}
+                  <tr
+                    className="hover:bg-surface cursor-pointer"
+                    data-testid="top-iface-row"
+                    onClick={(e) => {
+                      if (isRowClick(e)) toggleChart()
+                    }}
+                  >
                     <td>
                       <TwoLine primary={eLbl.primary} secondary={eLbl.secondary || undefined} />
                     </td>
@@ -107,12 +121,11 @@ export function Interfaces({
                     <td className="r n text-faint">{fmt.clock(r.last_seen)}</td>
                     <td className="r">
                       <button
-                        className={`text-[11px] font-mono ${isActive ? 'text-text' : 'text-accent hover:underline'}`}
-                        onClick={() =>
-                          setActive(
-                            isActive ? null : { exporter: r.exporter, ifindex: r.ifindex },
-                          )
-                        }
+                        type="button"
+                        data-testid="top-iface-chart"
+                        aria-expanded={isActive}
+                        className={`text-[11px] font-mono whitespace-nowrap ${isActive ? 'text-text' : 'text-accent hover:underline'}`}
+                        onClick={toggleChart}
                       >
                         {isActive ? '× close' : 'chart →'}
                       </button>
