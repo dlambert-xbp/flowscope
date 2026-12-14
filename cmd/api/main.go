@@ -230,6 +230,7 @@ func run() error {
 		r.Get("/api/flows/timeseries", h.flowsTimeseries)
 		r.Get("/api/flows/flags-timeseries", h.flowsFlagsTimeseries)
 		r.Get("/api/devices", h.devices)
+		r.Get("/api/devices/discovered", h.discovered)
 		r.Get("/api/devices/{exporter}", h.device)
 		r.Get("/api/devices/{exporter}/inventory", h.deviceInventory)
 		r.Get("/api/devices/{exporter}/resources", h.deviceResources)
@@ -281,6 +282,9 @@ func run() error {
 		r.Delete("/api/snmp/scan/{id}", h.cancelScan)
 		r.Post("/api/devices/{exporter}/snmp/walk", h.requestSnmpWalk)
 		r.Delete("/api/devices/{exporter}", h.forgetDevice)
+		r.Post("/api/devices/discovered/add", h.addDiscovered)
+		r.Post("/api/devices/discovered/ignore", h.ignoreDiscovered)
+		r.Post("/api/devices/discovered/clear", h.clearDiscovered)
 	})
 
 	mountSettingsRoutes(r, authCfg, h)

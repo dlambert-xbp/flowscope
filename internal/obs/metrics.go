@@ -60,6 +60,29 @@ var (
 	// in deny-by-default mode should fronted the listener with a UDP
 	// firewall rule that limits sources to the management subnet —
 	// the same rule that would normally precede an allowlist anyway.
+	// IngestDroppedIgnored counts UDP datagrams dropped at the listener
+	// because an operator ignored the sender (device_decisions, newest
+	// decision "ignored"). Labeled by exporter: the label set is the
+	// operator's own ignore list, so it stays as small as that list.
+	IngestDroppedIgnored = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_ingest_dropped_ignored_total",
+			Help: "UDP datagrams dropped at the listener because an operator ignored the sender.",
+		},
+		[]string{"exporter"},
+	)
+
+	// IngestIgnoredRefreshFailures counts failed reads of the ignored
+	// senders. Ingest keeps dropping the list it last read, so a
+	// sender ignored or un-ignored since then is not picked up until a
+	// read succeeds.
+	IngestIgnoredRefreshFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_ingest_ignored_refresh_failures_total",
+			Help: "Failed reads of the ignored-senders list by ingest. The previous list stays in force.",
+		},
+	)
+
 	IngestDroppedUnauthorized = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_ingest_dropped_unauthorized_total",
@@ -337,8 +360,10 @@ var (
 	// exporters SNMP discovery takes from flows, by source:
 	// "last_seen" = the exporter_last_seen read failed and discovery
 	// scanned a day of raw flows instead; "flows" = that scan failed too,
-	// and the tick walked nothing; "forgotten" = the forgotten-devices
-	// read failed and the tick walked the full list.
+	// and the tick walked nothing; "forgotten" = the read of hidden
+	// senders (forgotten, ignored, pending approval) failed and the tick
+	// left out the senders hidden at the last good read, or walked
+	// nothing when there was none.
 	// AuditWriteFailuresTotal counts audit_events rows that could not
 	// be written. The change being audited still went through; this is
 	// the only trace that its ledger entry is missing.
@@ -349,10 +374,22 @@ var (
 		},
 	)
 
+	// DeviceDecisionWriteFailuresTotal counts Discovered-inbox writes
+	// (add, ignore, stop ignoring, and the "added" rows written when
+	// the site switches to approval mode) that ClickHouse refused. The
+	// request that made them failed too; this is what shows it on
+	// /metrics.
+	DeviceDecisionWriteFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_device_decision_write_failures_total",
+			Help: "Discovered-inbox decisions (add, ignore, stop ignoring, mode switch) that could not be written.",
+		},
+	)
+
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",
-			Help: "SNMP discovery reads of the exporter list that failed, by source. 'last_seen' fell back to scanning flows; 'flows' skipped the tick; 'forgotten' walked forgotten devices too.",
+			Help: "SNMP discovery reads of the exporter list that failed, by source. 'last_seen' fell back to scanning flows; 'flows' skipped the tick; 'forgotten' is the read of hidden senders (forgotten, ignored, pending): the tick reused the last good list, or walked nothing without one.",
 		},
 		[]string{"source"},
 	)

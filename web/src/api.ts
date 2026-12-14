@@ -295,6 +295,9 @@ export type IngestHealth = {
   // Datagrams the exporter allowlist refused, all sources together.
   // Absent from an ingest older than the field.
   dropped_unauthorized_total?: number
+  // Datagrams dropped because an operator ignored the sender
+  // (Devices → Discovered). Absent from an ingest older than the field.
+  dropped_ignored_total?: number
   template_cache: { hits: number; misses: number; size: number }
   ring_size: number
   // Fields below are newer than the endpoint itself: an older ingest
@@ -649,6 +652,49 @@ export type ExporterAllowlistEntry = {
   notes?: string
   updated_at?: string
   updated_by?: string
+}
+
+// NewDevicesMode is the "new devices" site setting: 'auto' lists every
+// sender as a device as soon as it is heard from, 'approval' holds new
+// senders in the Discovered inbox until someone adds them.
+export type NewDevicesMode = 'auto' | 'approval'
+
+export type DiscoveredState = 'pending' | 'ignored'
+
+// DiscoveredSender is a sender that is not a device: waiting for a
+// decision (pending) or ignored.
+export type DiscoveredSender = {
+  exporter: string
+  state: DiscoveredState
+  // What it sends: 'health' is NetFlow v9 / IPFIX datagrams, templates
+  // included.
+  sources: ('flows' | 'counters' | 'health')[]
+  // null: not heard from in the last 30 days (an ignored sender).
+  last_heard: string | null
+  flows_5m: number
+  // Who ignored it and when; absent for a pending sender.
+  decided_by?: string
+  decided_at?: string
+}
+
+export type DiscoveredPage = {
+  mode: NewDevicesMode
+  state: DiscoveredState
+  rows: DiscoveredSender[]
+  // total is how many senders are in `state`; rows is one page of them.
+  total: number
+  pending_total: number
+  ignored_total: number
+  limit: number
+  offset: number
+  server_time: string
+}
+
+export type DiscoveredDecision = {
+  decision: 'added' | 'ignored' | 'cleared'
+  ok: number
+  failed: number
+  results: { exporter: string; ok: boolean; error?: string }[]
 }
 
 export type AppSettingValue = {
@@ -1127,8 +1173,12 @@ export const api = {
   // forgetDevice removes a device from the Devices list and deletes its
   // SNMP credential. 409 = it is still reporting; the error's message is
   // the server's explanation, ready to show.
-  forgetDevice: async (exporter: string) => {
-    const r = await fetch(`/api/devices/${encodeURIComponent(exporter)}`, {
+  //
+  // With ignore, the device is also ignored: ingest drops what it sends
+  // and it stays hidden until someone stops ignoring it, so a device
+  // that is still reporting is not refused.
+  forgetDevice: async (exporter: string, opts?: { ignore?: boolean }) => {
+    const r = await fetch(`/api/devices/${encodeURIComponent(exporter)}${opts?.ignore ? '?ignore=1' : ''}`, {
       method: 'DELETE',
       headers: authHeaders(false),
     })
@@ -1145,7 +1195,31 @@ export const api = {
       }
       throw new HttpError(msg || `forget ${exporter} → ${r.status}`, r.status)
     }
-    return r.json() as Promise<{ ok: boolean; exporter: string; forgotten_at: string }>
+    return r.json() as Promise<{ ok: boolean; exporter: string; forgotten_at: string; ignored?: boolean }>
+  },
+  // discovered lists one page of the senders that are not devices:
+  // pending ones (approval mode only) or ignored ones, with both totals
+  // and the current mode.
+  discovered: (state: DiscoveredState, limit = 100, offset = 0) =>
+    getJSON<DiscoveredPage>(`/api/devices/discovered?state=${state}&limit=${limit}&offset=${offset}`),
+  // decideDiscovered adds senders as devices, ignores them, or stops
+  // ignoring them ('clear'). The answer has a result per address: one
+  // address can fail while the rest go through. A failed request
+  // rejects with the server's reason.
+  decideDiscovered: async (action: 'add' | 'ignore' | 'clear', exporters: string[]) => {
+    const r = await fetch(`/api/devices/discovered/${action}`, {
+      method: 'POST',
+      headers: authHeaders(true),
+      body: JSON.stringify({ exporters }),
+      credentials: 'same-origin',
+    })
+    if (!r.ok) {
+      if (maybeRedirectToLogin(r)) {
+        throw new HttpError(`${action} → 401 (redirecting to /auth/login)`, 401)
+      }
+      throw new HttpError(await errorMessage(r), r.status)
+    }
+    return (await r.json()) as DiscoveredDecision
   },
   device: (exporter: string, range?: TimeRangeArg) =>
     getJSON<Device>(

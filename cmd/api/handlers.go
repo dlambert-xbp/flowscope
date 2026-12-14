@@ -18,6 +18,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/audit"
 	"github.com/dlambert-xbp/flowscope/internal/authz"
 	"github.com/dlambert-xbp/flowscope/internal/notifier"
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/rdns"
 	"github.com/dlambert-xbp/flowscope/internal/snmpx"
 	"github.com/dlambert-xbp/flowscope/internal/store"
@@ -565,10 +566,12 @@ func (h *handlers) putCredential(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	if _, err := netip.ParseAddr(exporter); err != nil {
+	addr, err := netip.ParseAddr(exporter)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid exporter address")
 		return
 	}
+	addr = addr.Unmap().WithZone("")
 	body.Exporter = exporter
 
 	// Preserve existing secrets when the operator left them blank.
@@ -589,6 +592,20 @@ func (h *handlers) putCredential(w http.ResponseWriter, r *http.Request) {
 	if err := h.creds.Set(r.Context(), body, actorFromRequest(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// In approval mode a binding is the operator adding the device: it
+	// gets an "added" decision, so it is not hidden as pending when it
+	// first sends. The binding is already saved. If the decision fails,
+	// say so: the request can be repeated.
+	added, err := store.AddBoundDevice(r.Context(), h.conn, addr, time.Now().UTC(), decisionActor(r))
+	if err != nil {
+		obs.DeviceDecisionWriteFailuresTotal.Inc()
+		writeError(w, http.StatusInternalServerError, "credential saved, but the device was not added: "+err.Error())
+		return
+	}
+	if added {
+		h.recordAudit(r, audit.ActionUpdate, audit.ResourceDeviceDecision, store.DecisionAdded+" 1", nil,
+			map[string]any{"decision": store.DecisionAdded, "reason": "SNMP credential bound", "exporters": []string{addr.String()}})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter})
 }
@@ -710,11 +727,19 @@ const forgetStillReporting = 5 * time.Minute
 // samples or templates again, or when a credential is bound to it.
 //
 // A device heard from in the last forgetStillReporting is refused with
-// 409: to stop ingesting a live exporter, mute it on the allowlist.
-// Forgetting an address FlowScope never saw succeeds and changes
-// nothing visible.
+// 409, unless the request also ignores it. Forgetting an address
+// FlowScope never saw succeeds and changes nothing visible.
+//
+// With ?ignore=1 ("forget and ignore") the device is also recorded as
+// ignored: ingest drops what it sends and it stays hidden until an
+// operator stops ignoring it. That is what keeps a live device from
+// coming back, so the still-reporting refusal does not apply.
+//
+// In approval mode a forgotten device that sends again is pending,
+// not listed: the forget outlives its earlier "added" decision.
 //
 //	DELETE /api/devices/{exporter}
+//	DELETE /api/devices/{exporter}?ignore=1
 func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 	// The web client percent-encodes the address, and chi hands back
 	// the path segment still encoded when it holds an escape: an IPv6
@@ -730,18 +755,29 @@ func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exporter := addr.Unmap().String()
-	now := time.Now().UTC()
-	heard, ok, err := store.ExporterLastHeard(r.Context(), h.conn, addr)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	var andIgnore bool
+	switch r.URL.Query().Get("ignore") {
+	case "", "0", "false":
+	case "1", "true":
+		andIgnore = true
+	default:
+		writeError(w, http.StatusBadRequest, "ignore must be 1 or 0")
 		return
 	}
-	if ok && now.Sub(heard) < forgetStillReporting {
-		writeError(w, http.StatusConflict, fmt.Sprintf(
-			"%s is still reporting (last heard from %s ago), so it would come straight back. "+
-				"To stop ingesting it, mute it in Settings → Exporters.",
-			exporter, now.Sub(heard).Round(time.Second)))
-		return
+	now := time.Now().UTC()
+	if !andIgnore {
+		heard, ok, err := store.ExporterLastHeard(r.Context(), h.conn, addr)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if ok && now.Sub(heard) < forgetStillReporting {
+			writeError(w, http.StatusConflict, fmt.Sprintf(
+				"%s is still reporting (last heard from %s ago), so it would come straight back. "+
+					"To stop it coming back, forget and ignore it.",
+				exporter, now.Sub(heard).Round(time.Second)))
+			return
+		}
 	}
 	// The binding goes first: if the forget row then fails, the device
 	// is merely unbound and the operator can retry, whereas a forget
@@ -766,7 +802,19 @@ func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, audit.ActionDelete, audit.ResourceDevice, exporter, nil, nil)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter, "forgotten_at": at})
+	if andIgnore {
+		// The forget is already recorded. If the ignore fails, say so:
+		// a device that is still sending will be back, and the request
+		// can be repeated.
+		if err := store.RecordDeviceDecisions(r.Context(), h.conn, []netip.Addr{addr.Unmap()}, store.DecisionIgnored, at, actor); err != nil {
+			obs.DeviceDecisionWriteFailuresTotal.Inc()
+			writeError(w, http.StatusInternalServerError, "forgotten, but not ignored: "+err.Error())
+			return
+		}
+		h.recordAudit(r, audit.ActionUpdate, audit.ResourceDeviceDecision, store.DecisionIgnored+" 1", nil,
+			map[string]any{"decision": store.DecisionIgnored, "exporters": []string{exporter}})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter, "forgotten_at": at, "ignored": andIgnore})
 }
 
 // alerts lists alerts in the supplied state bucket.

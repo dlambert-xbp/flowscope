@@ -31,6 +31,10 @@ type IngestHealth struct {
 	// unbounded, so it stays on /metrics.
 	DroppedUnauthorized uint64 `json:"dropped_unauthorized_total"`
 
+	// DroppedIgnored is the datagrams refused because an operator
+	// ignored the sender, summed over senders.
+	DroppedIgnored uint64 `json:"dropped_ignored_total"`
+
 	// Listener and kernel receive health, by listener. UDPSocketDrops
 	// is empty (not zero) where the kernel's per-socket counters can't
 	// be read, so the UI can say "unavailable" instead of "0".
@@ -93,6 +97,7 @@ func SnapshotIngestHealth() IngestHealth {
 		RingSize: gaugeValue(RingSize),
 
 		DroppedUnauthorized: counterVecSum(IngestDroppedUnauthorized),
+		DroppedIgnored:      counterVecSum(IngestDroppedIgnored),
 
 		ListenerUp:     gaugeVecToMap(ListenerUp, "listener"),
 		UDPSocketDrops: counterVecToMap(UDPSocketDrops, "listener"),

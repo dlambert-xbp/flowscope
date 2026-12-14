@@ -53,7 +53,7 @@ function readTabFromURL(): Tab {
 // URL once the operator navigates elsewhere. ?device= is meaningful
 // only on Devices; ?s= (Settings sub-section) only on Settings.
 const TAB_SCOPED_PARAMS: Partial<Record<Tab, readonly string[]>> = {
-  devices: ['device'],
+  devices: ['device', 'discovered'],
   settings: ['s', 'item'],
 }
 

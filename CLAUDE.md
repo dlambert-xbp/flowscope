@@ -103,6 +103,8 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_SNMP_WORKERS` | snmp | Worker pool size (default 8) |
 | `FLOWSCOPE_SNMP_MOCK` | snmp | `1` to use mock client; build-tag-gated |
 
+Site settings live in the `app_settings` table and are edited in Settings → General, not through environment variables. One of them changes what the services do: `new_devices` is `auto` (default: every sender becomes a device as soon as it is heard from) or `approval` (a new sender waits in Devices → Discovered until an operator adds it). Switching to `approval` records every device listed at that moment as added (heard from, walked by SNMP in the last 7 days, or bound to an SNMP credential), in the same request, so nothing disappears. Binding an SNMP credential in approval mode adds the device too.
+
 `FLOWSCOPE_SNMP_KEY_REF` resolves to a master key the snmp service uses to derive an AES-256-GCM key via HKDF-SHA256 for credential encryption at rest. The resolved value MUST stay constant across restarts — rotating it invalidates every stored v3 credential.
 
 ## Architecture
@@ -126,6 +128,14 @@ Every parser (NetFlow v5, NetFlow v9/IPFIX, sFlow v5) produces a canonical `reco
 3. Updates per-exporter / per-interface counter aggregates used by the Overview tab.
 
 **Asymmetry for sFlow / gNMI counter samples.** Counter samples bypass the flow-derived aggregation path and write directly to `iface_counter_samples` in ClickHouse with absolute octets/packets. The per-interface timeseries endpoint diffs successive counter samples to compute authoritative bytes/sec. When no counter samples exist (NetFlow-only exporters), it falls back to flow-bucketed aggregation and labels the response `"source": "flows"`. This `counters > flows` invariant is non-negotiable — see VISION.md §3.3.
+
+### Which senders are devices (the Discovered inbox)
+
+Operator decisions about a sender are appended to `device_decisions` (`added`, `ignored`, `cleared`; newest row per exporter wins, no TTL). `store.SQLHiddenExporters` is the **single definition** of a sender that is not a device right now: forgotten (`store.SQLForgottenExporters`, unchanged), ignored (either mode), or, in approval mode, pending — heard from (`exporter_last_seen`) with no decision, or with an `added` older than its newest forget. The fragment reads the mode from `app_settings` itself, so no caller is told the mode. The Devices list and detail, the heard-from count on the top strip, the per-exporter loss rows behind Overview (`/api/health/exporters`), the `exporter_silent` and `device_unreachable` rules, and SNMP discovery and auto-bind all use it; anything new that enumerates devices must too. When SNMP discovery cannot read it, the tick leaves out the senders hidden at the last good read (or walks nothing if there was none) and counts the failure.
+
+- **Keep but hide.** A pending sender's flows and counters are stored as usual; adding it shows its history from the first packet. Flow-level screens (Investigate, Top-N, live tail) are not filtered.
+- **Ignored senders are dropped at the listener.** Ingest re-reads the ignored set on its allowlist refresh tick (30 s) and drops their datagrams before parse, counted in `flowscope_ingest_dropped_ignored_total{exporter}` and summed as `dropped_ignored_total` in `/health/ingest`. An sFlow datagram is also checked against its agent address after parse, because that is the address its data is stored under. Ignoring deletes nothing; SNMP walks stop because discovery skips hidden senders.
+- **API.** `GET /api/devices/discovered?state=pending|ignored&limit=&offset=` (paged, with both totals, the mode and the server time); `POST /api/devices/discovered/{add,ignore,clear}` with `{"exporters": [...]}` answers per address; `DELETE /api/devices/{exporter}?ignore=1` is "forget and ignore".
 
 ### NetFlow v9 / IPFIX templates
 

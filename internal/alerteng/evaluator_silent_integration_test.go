@@ -364,3 +364,55 @@ func TestEvaluator_ExporterSilent_ScopeMatchesIPv4Exporters(t *testing.T) {
 		})
 	}
 }
+
+// TestEvaluator_ExporterSilent_SkipsIgnoredAndPendingSenders: an
+// ignored sender never alerts for being silent, in either mode: ingest
+// drops what it sends. In approval mode a sender that is still pending
+// is not a device yet and does not alert either; once added it does.
+// A sender that stopped being ignored a moment ago is given the usual
+// grace, because its last_seen is as old as the ignore.
+func TestEvaluator_ExporterSilent_SkipsIgnoredAndPendingSenders(t *testing.T) {
+	ctx, h := startSilentCH(t)
+	now := time.Now().UTC()
+	decide := func(ip, decision string, at time.Time) {
+		t.Helper()
+		insertOne(ctx, t, h.Conn, `INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
+			toIPv6Bytes(ip), decision, at, "tester")
+	}
+	// All five were last heard from 5 minutes ago.
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"} {
+		insertLastSeen(ctx, t, h.Conn, ip, "counters", now.Add(-5*time.Minute))
+	}
+	// .1 has no decision. .2 was added. .3 is ignored. .4 was ignored
+	// and stopped being ignored an hour ago. .5 stopped being ignored
+	// 10 seconds ago.
+	decide("192.0.2.2", "added", now.Add(-time.Hour))
+	decide("192.0.2.3", "ignored", now.Add(-time.Hour))
+	decide("192.0.2.4", "ignored", now.Add(-2*time.Hour))
+	decide("192.0.2.4", "cleared", now.Add(-time.Hour))
+	decide("192.0.2.5", "ignored", now.Add(-2*time.Hour))
+	decide("192.0.2.5", "cleared", now.Add(-10*time.Second))
+
+	rule := ExporterSilent{SilentSeconds: 60, ActiveSeconds: 600}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate in auto mode: %v", err)
+	}
+	wantSilent(t, violations, "192.0.2.1", "192.0.2.2", "192.0.2.4")
+
+	insertOne(ctx, t, h.Conn, `INSERT INTO app_settings (name, value_json, updated_at, updated_by)`,
+		"new_devices", `"approval"`, time.Now().UTC(), "tester")
+	violations, err = rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate in approval mode: %v", err)
+	}
+	// .1 and .4 are pending now; only the added .2 is a device.
+	wantSilent(t, violations, "192.0.2.2")
+
+	decide("192.0.2.1", "added", time.Now().UTC())
+	violations, err = rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate after adding .1: %v", err)
+	}
+	wantSilent(t, violations, "192.0.2.1", "192.0.2.2")
+}

@@ -84,6 +84,17 @@ notice immediately if broken:
     clear" needs none, alert age is since the first open, the loss
     header names exporters with sequence gaps, and ingest drops are the
     change between polls.
+16. Devices → Discovered (every request stubbed): in approval mode the
+    rail entry counts the senders waiting; a sender is added or ignored
+    from its row, several from a selection, a refused address is named
+    and stays waiting, the empty inbox says what the mode is and where
+    to change it, and the ignored filter shows who ignored each sender
+    and stops ignoring one. In auto mode the entry appears only once a
+    sender is ignored, and "forget and ignore" sends the forget with
+    ignore=1. A request that fails as a whole keeps the selection,
+    emptying a later page steps back to one with rows, the folded rail
+    marks senders waiting, and the forget dialog in approval mode says
+    a returning device waits under Discovered.
 17. Timezone setting (config stubbed): the top strip clock is shown in
     the zone from Settings > General, and a zone the browser does not
     know falls back to UTC without breaking the page.

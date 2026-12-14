@@ -230,19 +230,45 @@ func TestDiscoverExporters_SkipsForgotten(t *testing.T) {
 	}
 }
 
-// A failed forgotten-devices read does not stop discovery: the full
-// list is walked and the failure is counted.
-func TestDiscoverExporters_ForgottenReadFailureFailsOpen(t *testing.T) {
-	conn := &countingConn{lastSeen: []string{"10.0.0.1"}, forgottenErr: errors.New("clickhouse down")}
+// A failed hidden-senders read never gets a hidden sender walked: the
+// tick leaves out the senders hidden at the last good read, and with no
+// good read yet it walks nothing. Each failure is counted.
+func TestDiscoverExporters_HiddenReadFailureKeepsLastList(t *testing.T) {
+	conn := &countingConn{
+		lastSeen:     []string{"10.0.0.1", "10.0.0.2"},
+		forgotten:    []string{"::ffff:10.0.0.2"},
+		forgottenErr: errors.New("clickhouse down"),
+	}
 	s := NewScheduler(conn, nil, nil, time.Minute, 1)
+	ctx := context.Background()
 	before := failures("forgotten")
 
-	got, err := s.discoverExporters(context.Background(), nil)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("discover: got %v err %v, want the 1 exporter", got, err)
+	// No good read yet: the tick fails rather than walk everything.
+	if got, err := s.discoverExporters(ctx, nil); err == nil {
+		t.Fatalf("discover with no hidden list ever read = %v, want an error", got)
 	}
 	if d := failures("forgotten") - before; d != 1 {
 		t.Fatalf("forgotten failures rose by %v, want 1", d)
+	}
+
+	// A good read, then a failed one: 10.0.0.2 stays out, forced or not.
+	conn.forgottenErr = nil
+	if got, err := s.discoverExporters(ctx, nil); err != nil || !slices.Equal(got, []string{"10.0.0.1"}) {
+		t.Fatalf("discover after a good read: got %v err %v, want [10.0.0.1]", got, err)
+	}
+	conn.forgottenErr = errors.New("clickhouse down")
+	got, err := s.discoverExporters(ctx, map[string]time.Time{"10.0.0.2": time.Now()})
+	if err != nil || !slices.Equal(got, []string{"10.0.0.1"}) {
+		t.Fatalf("discover on a failed hidden read: got %v err %v, want [10.0.0.1]", got, err)
+	}
+	if d := failures("forgotten") - before; d != 2 {
+		t.Fatalf("forgotten failures rose by %v, want 2", d)
+	}
+
+	// The next good read replaces the kept list.
+	conn.forgottenErr, conn.forgotten = nil, nil
+	if got, err := s.discoverExporters(ctx, nil); err != nil || len(got) != 2 {
+		t.Fatalf("discover after recovery: got %v err %v, want both exporters", got, err)
 	}
 }
 

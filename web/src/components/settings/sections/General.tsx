@@ -15,6 +15,7 @@ type Form = {
   timezone: string
   flow_retention_days: number
   counter_retention_days: number
+  new_devices: 'auto' | 'approval'
 }
 
 const DEFAULTS: Form = {
@@ -23,6 +24,7 @@ const DEFAULTS: Form = {
   timezone: 'UTC',
   flow_retention_days: 30,
   counter_retention_days: 30,
+  new_devices: 'auto',
 }
 
 // timeZoneOptions lists UTC, then every zone the browser knows. The
@@ -70,8 +72,9 @@ export function General() {
         await api.putGeneralSetting(key, value)
       }
     },
-    // Re-read the effective config so a new timezone or default shows
-    // on the next render without a page reload.
+    // Re-read the effective config so a new timezone, default or
+    // "new devices" mode shows on the next render without a page
+    // reload, then refetch everything that depends on them.
     onSuccess: async () => {
       await hydrateConfig()
       return qc.invalidateQueries()
@@ -169,6 +172,24 @@ export function General() {
                   {tz}
                 </option>
               ))}
+            </select>
+          </Field>
+          <Field
+            label="new devices"
+            hint={
+              form.new_devices === 'approval'
+                ? 'a new sender waits in Devices → Discovered until you add it · its data is stored meanwhile · devices listed when you turn this on stay listed'
+                : 'every sender becomes a device as soon as it is heard from'
+            }
+          >
+            <select
+              value={form.new_devices}
+              onChange={(e) => set('new_devices', e.target.value as Form['new_devices'])}
+              className="s-input"
+              data-testid="settings-new-devices"
+            >
+              <option value="auto">add automatically</option>
+              <option value="approval">require approval</option>
             </select>
           </Field>
         </div>

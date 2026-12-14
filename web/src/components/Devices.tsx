@@ -28,7 +28,9 @@ import {
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { formatModel } from '../lib/oidModels'
 import { DEVICE_STATE_LABEL, deviceState } from '../lib/deviceState'
-import { useAppConfirm } from './ui/appConfirm'
+import { useAppChoice } from './ui/appConfirm'
+import { getConfig } from '../config'
+import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -90,6 +92,27 @@ function writeDeviceToURL(exporter: string | null) {
   } else {
     sp.delete(DEVICE_PARAM)
   }
+  const qs = sp.toString()
+  const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+  if (window.location.pathname + window.location.search !== next) {
+    window.history.replaceState({}, '', next)
+  }
+}
+
+// ?discovered=1 shows the Discovered inbox in place of a device's
+// detail, so a reload or a shared link lands on it.
+const DISCOVERED_PARAM = 'discovered'
+
+function readDiscoveredFromURL(): boolean {
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get(DISCOVERED_PARAM) === '1'
+}
+
+function writeDiscoveredToURL(open: boolean) {
+  if (typeof window === 'undefined') return
+  const sp = new URLSearchParams(window.location.search)
+  if (open) sp.set(DISCOVERED_PARAM, '1')
+  else sp.delete(DISCOVERED_PARAM)
   const qs = sp.toString()
   const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
   if (window.location.pathname + window.location.search !== next) {
@@ -229,8 +252,13 @@ export function Devices({
   // below, which writes the URL synchronously before any fetch fires
   // — render-on-state-change rule.
   const [selected, setSelectedState] = useState<string | null>(() => readDeviceFromURL())
+  // Whether the Discovered inbox is showing instead of a device.
+  const [discoveredOpen, setDiscoveredOpenState] = useState<boolean>(() => readDiscoveredFromURL())
   useEffect(() => {
-    const onPop = () => setSelectedState(readDeviceFromURL())
+    const onPop = () => {
+      setSelectedState(readDeviceFromURL())
+      setDiscoveredOpenState(readDiscoveredFromURL())
+    }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
@@ -238,6 +266,18 @@ export function Devices({
     writeDeviceToURL(exporter)
     setSelectedState(exporter)
   }, [])
+  const setDiscoveredOpen = useCallback((open: boolean) => {
+    setDiscoveredOpenState(open)
+    writeDiscoveredToURL(open)
+  }, [])
+  // Clicking a device leaves the inbox; the auto-select below does not.
+  const selectDevice = useCallback(
+    (exporter: string) => {
+      setDiscoveredOpen(false)
+      setSelected(exporter)
+    },
+    [setDiscoveredOpen, setSelected],
+  )
 
   // Auto-select the first device on first load if nothing is selected.
   if (selected === null && devices.length > 0) {
@@ -265,8 +305,10 @@ export function Devices({
       <Directory
         devices={devices}
         health={healthRows}
-        selected={selected}
-        onSelect={setSelected}
+        selected={discoveredOpen ? null : selected}
+        onSelect={selectDevice}
+        discoveredOpen={discoveredOpen}
+        onOpenDiscovered={() => setDiscoveredOpen(true)}
         loading={list.isLoading}
         error={list.error}
         healthError={health.error}
@@ -276,13 +318,17 @@ export function Devices({
         railCollapsed={railCollapsed}
         onRailCollapsedChange={setRailCollapsed}
       />
-      <Feature
-        exporter={selected}
-        range={range}
-        rangeKey={rangeKey}
-        serverNowMs={serverNowMs}
-        onInvestigate={onInvestigate}
-      />
+      {discoveredOpen ? (
+        <DiscoveredPanel />
+      ) : (
+        <Feature
+          exporter={selected}
+          range={range}
+          rangeKey={rangeKey}
+          serverNowMs={serverNowMs}
+          onInvestigate={onInvestigate}
+        />
+      )}
     </div>
   )
 }
@@ -386,6 +432,8 @@ function Directory({
   health,
   selected,
   onSelect,
+  discoveredOpen,
+  onOpenDiscovered,
   loading,
   error,
   healthError,
@@ -399,6 +447,9 @@ function Directory({
   health: ExporterHealthRow[]
   selected: string | null
   onSelect: (e: string) => void
+  // The Discovered inbox entry at the top of the rail.
+  discoveredOpen: boolean
+  onOpenDiscovered: () => void
   loading: boolean
   error: Error | null
   healthError: Error | null
@@ -459,6 +510,10 @@ function Directory({
   useEffect(() => {
     saveCollapsedGroups(collapsed)
   }, [collapsed])
+  // Senders waiting under Discovered, for the dot on the folded rail,
+  // where the Discovered entry and its count are not shown. The same
+  // cache entry as that entry reads.
+  const pendingSenders = useDiscovered('pending', 0).data?.pending_total ?? 0
 
   // Cross-tab navigation (Neighbors → click a neighbor) can change
   // the selection to a device in a collapsed group after mount; the
@@ -531,7 +586,9 @@ function Directory({
             railCollapsed
               ? error || healthError
                 ? 'Expand device list (it has an error to show)'
-                : 'Expand device list'
+                : pendingSenders > 0
+                  ? 'Expand device list (senders are waiting under Discovered)'
+                  : 'Expand device list'
               : 'Collapse device list'
           }
           aria-label={railCollapsed ? 'Expand device list' : 'Collapse device list'}
@@ -544,10 +601,14 @@ function Directory({
           {railCollapsed && (error || healthError) && (
             <span aria-hidden className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-crit" data-testid="devices-rail-error-dot" />
           )}
+          {railCollapsed && pendingSenders > 0 && (
+            <span aria-hidden className="absolute top-0.5 left-0.5 h-1.5 w-1.5 rounded-full bg-warn" data-testid="devices-rail-pending-dot" />
+          )}
         </button>
       </div>
       {!railCollapsed && (
         <div id={RAIL_BODY_ID} className="overflow-auto">
+          <DiscoveredRailEntry active={discoveredOpen} onOpen={onOpenDiscovered} />
           <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
             <span>exporters</span>
             <span>
@@ -1035,18 +1096,28 @@ function WalkNowButton({ exporter }: { exporter: string }) {
 // Devices list until it is heard from again or a credential is bound
 // to it. Flow history is kept. It asks first, in the app's own dialog.
 //
+// The dialog has two ways to go ahead. "Forget" lasts until the device
+// sends again, so the server refuses it for one that is still
+// reporting. "Forget and ignore" also ignores the device: ingest drops
+// what it sends and it stays out of the list until someone stops
+// ignoring it under Discovered, so it works on a live device too.
+//
 // On success the device leaves the cached lists at once and the
 // selection clears, so the rail picks the next device without waiting
 // for a refetch. A refusal (409: the device is still reporting) or a
 // failure is shown beside the button in the server's words.
 function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string }) {
   const qc = useQueryClient()
-  const confirm = useAppConfirm()
+  const choose = useAppChoice()
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  // In approval mode a forgotten device that sends again is pending,
+  // not listed, and the dialog says so. The Discovered list carries the
+  // current mode; until it loads, the mode the page loaded with stands.
+  const approval = (useDiscovered('pending', 0).data?.mode ?? getConfig().new_devices) === 'approval'
   const run = async () => {
     setErr('')
-    const ok = await confirm({
+    const choice = await choose({
       title: `Forget ${name}?`,
       body: (
         <>
@@ -1054,17 +1125,23 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
           Devices list. Its flow history is kept.
           <br />
           <br />
-          It comes back by itself if it sends flows or counters again, or when you add an SNMP
-          credential for it.
+          {approval
+            ? 'If it sends flows or counters again it waits under Devices → Discovered until you add it. Adding an SNMP credential for it brings it back.'
+            : 'It comes back by itself if it sends flows or counters again, or when you add an SNMP credential for it.'}
+          <br />
+          <br />
+          Forget and ignore also stops storing what it sends, so it stays gone even if it is still
+          sending. You can stop ignoring it later under Devices → Discovered.
         </>
       ),
       confirmLabel: 'Forget this device',
+      altLabel: 'Forget and ignore',
       tone: 'crit',
     })
-    if (!ok) return
+    if (choice === 'cancel') return
     setBusy(true)
     try {
-      await api.forgetDevice(exporter)
+      await api.forgetDevice(exporter, { ignore: choice === 'alt' })
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
       setBusy(false)
@@ -1088,6 +1165,7 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
       window.dispatchEvent(new PopStateEvent('popstate'))
     }
     void qc.invalidateQueries({ queryKey: ['devices'] })
+    void qc.invalidateQueries({ queryKey: ['discovered'] })
   }
   return (
     <>
@@ -1096,7 +1174,11 @@ function ForgetDeviceButton({ exporter, name }: { exporter: string; name: string
         onClick={run}
         disabled={busy}
         data-testid="forget-device-button"
-        title="Remove this device from FlowScope: delete its SNMP credential and hide it until it reports again"
+        title={
+          approval
+            ? 'Remove this device from FlowScope: delete its SNMP credential and hide it until it reports again and is added'
+            : 'Remove this device from FlowScope: delete its SNMP credential and hide it until it reports again'
+        }
         className="ml-auto font-mono text-[10px] uppercase tracking-[0.1em] px-2 py-0.5 border border-line text-dim hover:border-crit hover:text-crit disabled:cursor-wait"
       >
         {busy ? 'forgetting…' : 'forget this device'}

@@ -47,6 +47,9 @@ const (
 	ResourceSNMPCredential    = "snmp_credential"
 	// ResourceDevice with ActionDelete is a "forget device".
 	ResourceDevice = "device"
+	// ResourceDeviceDecision is a Discovered-inbox decision about one
+	// or more senders: added, ignored, or an ignore cleared.
+	ResourceDeviceDecision = "device_decision"
 )
 
 // Event is one ledger row. Before / After are arbitrary structs the
