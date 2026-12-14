@@ -91,8 +91,8 @@ function writeSubTabToURL(next: FlowSubTab) {
 
 // FilterAPI is the shape returned by useFilters() — passed down from
 // Flows() so the parent owns the chip set and child sub-views read
-// the same source. Lifted because LiveTail also needs to push chips
-// (and switch sub-tab) without remounting the underlying state.
+// the same source. Lifted because LiveTail reads and pushes chips
+// too, and a sub-tab switch must not remount the underlying state.
 export type FilterAPI = {
   filters: Filter[]
   add: (f: Filter) => void
@@ -102,10 +102,11 @@ export type FilterAPI = {
 
 // Flows is the parent surface — a sub-tab bar (Top-N / Live tail /
 // Investigate) plus the active sub-view. Filter chips live at the
-// parent level so they carry across switches without remounting,
-// and so LiveTail can push a chip and switch sub-tab atomically.
-// Top-N and Investigate both narrow by chips; LiveTail was filter-
-// agnostic but now chips a value-and-jumps-to-Investigate on click.
+// parent level so they carry across switches without remounting.
+// All three sub-views narrow by the chips. Top-N and Investigate
+// also follow the page time range; Live tail does not — it is always
+// the newest matching flows — so its filter bar says so in place of
+// the range.
 export function Flows({
   range,
   rangeKey,
@@ -124,18 +125,6 @@ export function Flows({
     writeSubTabToURL(next)
   }, [])
   const filterApi = useFilters()
-  // Live tail chip handler: add the chip and switch to Investigate
-  // so the operator sees the filtered slice immediately. The pause
-  // state on LiveTail is in-memory; sub-tab swap unmounts it, which
-  // means streaming will resume when the operator comes back. That's
-  // intentional — chip-and-investigate is a forward motion.
-  const liveTailAdd = useCallback(
-    (f: Filter) => {
-      filterApi.add(f)
-      setSub('investigate')
-    },
-    [filterApi, setSub],
-  )
   return (
     <div>
       <FlowSubTabs active={sub} onChange={setSub} />
@@ -143,10 +132,24 @@ export function Flows({
         <FlowsTopN range={range} rangeKey={rangeKey} filterApi={filterApi} />
       )}
       {sub === 'live' && (
-        <LiveTail
-          storageKey="flowscope.liveTab.collapsed"
-          onAdd={liveTailAdd}
-        />
+        <>
+          {/* Clicking a value in a row adds a chip and stays here: the
+              tail narrows in place. The bar above it is where those
+              chips are seen and removed. */}
+          <FilterBar
+            filters={filterApi.filters}
+            onAdd={filterApi.add}
+            onRemove={filterApi.remove}
+            onClear={filterApi.clear}
+            range={range}
+            windowNote="newest flows, not the page range"
+          />
+          <LiveTail
+            storageKey="flowscope.liveTab.collapsed"
+            filters={filterApi.filters}
+            onAdd={filterApi.add}
+          />
+        </>
       )}
       {sub === 'investigate' && (
         <FlowsInvestigate range={range} rangeKey={rangeKey} filterApi={filterApi} />
@@ -389,6 +392,7 @@ function FilterBar({
   onRemove,
   onClear,
   range,
+  windowNote,
   excludeKeys,
   lockedExporter,
   lockedNote,
@@ -398,6 +402,10 @@ function FilterBar({
   onRemove: (key: FilterKey, value?: string) => void
   onClear: () => void
   range: TimeRange
+  // windowNote replaces the page range in the window chip, for a view
+  // that does not follow it (Live tail). range still feeds the
+  // interface picker's "carried flows" marks.
+  windowNote?: string
   // excludeKeys hides dimensions from the FilterBuilder (e.g. when an
   // exporter is locked by parent context — the dropdown shouldn't
   // offer to add another exporter filter).
@@ -450,7 +458,7 @@ function FilterBar({
         <span className="text-[10.5px] uppercase tracking-[0.1em] text-faint font-semibold mr-1">
           Filters
         </span>
-        <Chip neutral>window · {rangeLabel(range)}</Chip>
+        <Chip neutral>window · {windowNote ?? rangeLabel(range)}</Chip>
         {lockedNote && (
           <Chip neutral>
             <span className="text-faint">{lockedNote.label} ·</span>{' '}

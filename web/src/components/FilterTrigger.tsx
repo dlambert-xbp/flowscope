@@ -16,6 +16,7 @@ export function FilterTrigger({
   keyLabel,
   onAdd,
   block,
+  testId,
   children,
 }: {
   k: FilterKey
@@ -24,10 +25,13 @@ export function FilterTrigger({
   keyLabel?: string
   onAdd: (f: Filter) => void
   block?: boolean
+  // testId, when set, is the button's data-testid.
+  testId?: string
   children: ReactNode
 }) {
   return (
     <button
+      data-testid={testId}
       onClick={() => onAdd({ key: k, value, label, keyLabel })}
       className={
         block

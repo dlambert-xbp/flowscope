@@ -114,6 +114,11 @@ notice immediately if broken:
     way back keeps the view, and the CSV export holds the filtered
     rows with formula-like names made safe. A rail group lists 50
     devices until asked for all; the rail filter searches every device.
+20. Flows → Live tail follows the filter chips (/api/flows/recent
+    stubbed): with a chip in the URL the request carries it and the
+    tail says it is filtered, without chips it says "all exporters";
+    clicking a value in a row adds the chip and stays on Live tail; a
+    filtered tail with no rows says nothing matched in the window.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

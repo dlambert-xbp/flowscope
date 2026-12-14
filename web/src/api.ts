@@ -1068,11 +1068,14 @@ export const api = {
     getJSON<{ count: number; rows: ExporterHealthRow[]; window: string }>(
       `/api/health/exporters?${timeQuery(range)}`,
     ),
-  recentFlows: (limit = 20, exporter?: string) =>
-    getJSON<{ count: number; flows: RecentFlow[] }>(
-      exporter
-        ? `/api/flows/recent?limit=${limit}&exporter=${encodeURIComponent(exporter)}`
-        : `/api/flows/recent?limit=${limit}`,
+  // recentFlows is the live tail: the newest flows matching filters
+  // (the same chips as the top-N calls; none = every flow). It takes
+  // no time range — the server searches a fixed trailing window and
+  // reports it as window_seconds, so a narrow filter can return fewer
+  // than limit rows.
+  recentFlows: (limit = 20, filters?: URLSearchParams) =>
+    getJSON<{ count: number; flows: RecentFlow[]; window_seconds: number }>(
+      withFilters(`/api/flows/recent?limit=${limit}`, filters ?? new URLSearchParams()),
     ),
   flowsList: (
     filters: URLSearchParams,
