@@ -535,3 +535,57 @@ func TestEvaluator_DeviceUnreachable_QuietWhenHealthy(t *testing.T) {
 		t.Fatalf("expected 0 violations on healthy poll, got %d: %+v", len(violations), violations)
 	}
 }
+
+// TestEvaluator_DeviceUnreachable_SkipsIgnoredAndPendingSenders:
+// ignoring a sender stops its walks (its credential binding is kept),
+// and a sender pending approval is not walked either, so a stale
+// inventory is expected for both and must not alert.
+func TestEvaluator_DeviceUnreachable_SkipsIgnoredAndPendingSenders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC()
+	// All three: last walked 90 minutes ago, stale at 30 minutes, and
+	// heard from a minute ago.
+	insertInventory(ctx, t, h.Conn, []fixtureInventory{
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "192.0.2.1", SysName: "ignored-sw", PollStatus: "ok"},
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "192.0.2.2", SysName: "undecided-sw", PollStatus: "ok"},
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "192.0.2.3", SysName: "added-sw", PollStatus: "ok"},
+	})
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		insertOne(ctx, t, h.Conn, `INSERT INTO exporter_last_seen (exporter, source, last_seen)`,
+			toIPv6Bytes(ip), "flows", now.Add(-time.Minute))
+	}
+	insertOne(ctx, t, h.Conn, `INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
+		toIPv6Bytes("192.0.2.1"), "ignored", now.Add(-time.Hour), "tester")
+	insertOne(ctx, t, h.Conn, `INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
+		toIPv6Bytes("192.0.2.3"), "added", now.Add(-time.Hour), "tester")
+
+	unreachable := func() string {
+		t.Helper()
+		violations, err := DeviceUnreachable{StaleSeconds: 1800, LookbackHours: 24}.Evaluate(ctx, h.Conn)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		got := make([]string, 0, len(violations))
+		for _, v := range violations {
+			got = append(got, v.Labels["exporter"])
+		}
+		sort.Strings(got)
+		return strings.Join(got, ",")
+	}
+	// Auto mode: only the ignored sender is skipped.
+	if got := unreachable(); got != "192.0.2.2,192.0.2.3" {
+		t.Fatalf("auto mode: unreachable = %s, want 192.0.2.2,192.0.2.3", got)
+	}
+	// Approval mode: the undecided sender is pending and skipped too.
+	insertOne(ctx, t, h.Conn, `INSERT INTO app_settings (name, value_json, updated_at, updated_by)`,
+		"new_devices", `"approval"`, time.Now().UTC(), "tester")
+	if got := unreachable(); got != "192.0.2.3" {
+		t.Fatalf("approval mode: unreachable = %s, want 192.0.2.3", got)
+	}
+}

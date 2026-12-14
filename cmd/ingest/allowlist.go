@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"strings"
@@ -26,7 +28,13 @@ import (
 // packets we are about to throw away. It is also the cheapest place
 // to enforce policy: a single map lookup under an RLock.
 //
-// Concurrency: the embedded map is guarded by mu. Refresh is the
+// It also drops what an operator has ignored (device_decisions, newest
+// decision "ignored"), whatever the allowlist says and also when the
+// allowlist is empty: counted in
+// flowscope_ingest_dropped_ignored_total{exporter=<ip>}. The ignored
+// set is re-read on the same tick as the allowlist.
+//
+// Concurrency: both maps are guarded by mu. Refresh is the
 // only writer; listeners are readers. The refresh tick is 30s by
 // default (see refreshInterval); allowlist mutations made via the
 // API are visible to ingest within that window. Operators can speed
@@ -40,6 +48,12 @@ type allowlistGate struct {
 	enabled map[netip.Addr]bool
 	// empty == true when the table has zero rows; gate accepts all.
 	empty bool
+	// ignored holds the senders an operator ignored. Guarded by mu.
+	ignored map[netip.Addr]struct{}
+	// listIgnored reads the ignored senders. Nil (standalone mode, and
+	// most tests) means nothing is ignored. Set before the refresher
+	// starts and never changed afterwards, so it needs no lock.
+	listIgnored func(context.Context) ([]netip.Addr, error)
 }
 
 func newAllowlistGate() *allowlistGate {
@@ -62,6 +76,11 @@ func newAllowlistGate() *allowlistGate {
 func (g *allowlistGate) Allow(src netip.Addr) bool {
 	src = src.Unmap()
 	g.mu.RLock()
+	if _, ignored := g.ignored[src]; ignored {
+		g.mu.RUnlock()
+		obs.IngestDroppedIgnored.WithLabelValues(src.String()).Inc()
+		return false
+	}
 	if g.empty {
 		g.mu.RUnlock()
 		return true
@@ -75,6 +94,49 @@ func (g *allowlistGate) Allow(src netip.Addr) bool {
 	return false
 }
 
+// AllowAgent reports whether a parsed sFlow datagram from agent should
+// be kept. Allow has already passed the datagram's UDP source; this
+// second check is for an agent whose address differs from that source.
+// Flows and counter samples are stored under the agent address, so
+// that is the address an operator ignores, and the UDP source alone
+// would never match it. Only the ignored set is consulted: the
+// allowlist is matched against the UDP source on purpose. A dropped
+// datagram is counted here.
+func (g *allowlistGate) AllowAgent(agent netip.Addr) bool {
+	agent = agent.Unmap()
+	g.mu.RLock()
+	_, ignored := g.ignored[agent]
+	g.mu.RUnlock()
+	if ignored {
+		obs.IngestDroppedIgnored.WithLabelValues(agent.String()).Inc()
+		return false
+	}
+	return true
+}
+
+// refreshIgnored re-reads the ignored senders and swaps them in. On a
+// failed read the previous set stays in force and the failure is
+// counted: dropping a sender for one more interval, or accepting it
+// for one more, is better than forgetting every ignore.
+func (g *allowlistGate) refreshIgnored(ctx context.Context) error {
+	if g.listIgnored == nil {
+		return nil
+	}
+	addrs, err := g.listIgnored(ctx)
+	if err != nil {
+		obs.IngestIgnoredRefreshFailures.Inc()
+		return fmt.Errorf("ignored senders: %w", err)
+	}
+	next := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		next[a.Unmap()] = struct{}{}
+	}
+	g.mu.Lock()
+	g.ignored = next
+	g.mu.Unlock()
+	return nil
+}
+
 // replace atomically swaps the gate's view of the allowlist. Callers
 // build the next map outside the lock so we hold the write lock for
 // only a pointer swap, never the duration of a ClickHouse round-trip.
@@ -85,13 +147,16 @@ func (g *allowlistGate) replace(next map[netip.Addr]bool, empty bool) {
 	g.mu.Unlock()
 }
 
-// refreshOnce reloads the allowlist into a fresh map and swaps it in.
+// refreshOnce reloads the allowlist into a fresh map and swaps it in,
+// and does the same for the ignored senders. The two reads are
+// independent: one failing does not keep the other from applying.
 // It is split out so unit tests can exercise the priming + refresh
 // path without a ticker.
 func (g *allowlistGate) refreshOnce(ctx context.Context, store settings.AllowlistStore) error {
+	ignoredErr := g.refreshIgnored(ctx)
 	rows, err := store.List(ctx)
 	if err != nil {
-		return err
+		return errors.Join(err, ignoredErr)
 	}
 	next := make(map[netip.Addr]bool, len(rows))
 	for _, e := range rows {
@@ -105,7 +170,7 @@ func (g *allowlistGate) refreshOnce(ctx context.Context, store settings.Allowlis
 		next[addr.Unmap()] = e.Enabled
 	}
 	g.replace(next, len(next) == 0)
-	return nil
+	return ignoredErr
 }
 
 // runRefresher primes the gate once synchronously, then loops on a

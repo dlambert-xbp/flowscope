@@ -130,6 +130,11 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// exporter_last_seen, so they are cleared with it.
 		"device_forgotten",
 		"snmp_credentials",
+		// Operator decisions about senders (000028) and the "new
+		// devices" mode in app_settings (000005): together they decide
+		// which senders are hidden, so both start empty.
+		"device_decisions",
+		"app_settings",
 		// Exporters muted or admitted on the Exporters page (000005);
 		// exporter_silent skips muted ones, so its tests seed rows here.
 		"exporter_allowlist",

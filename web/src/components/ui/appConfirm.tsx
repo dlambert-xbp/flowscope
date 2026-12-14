@@ -20,28 +20,36 @@ export type ConfirmOptions = {
   confirmLabel?: string
   cancelLabel?: string
   tone?: 'crit' | 'warn' | 'accent'
+  // altLabel adds a second way to go ahead, shown between cancel and
+  // confirm. Only useAppChoice can tell which one was picked.
+  altLabel?: string
 }
 
 type ConfirmFn = (opts: ConfirmOptions) => Promise<boolean>
 
-const Ctx = createContext<ConfirmFn | null>(null)
+// Choice is what the operator picked: the confirm button, the
+// alternative (altLabel), or neither.
+export type Choice = 'ok' | 'alt' | 'cancel'
+type ChoiceFn = (opts: ConfirmOptions) => Promise<Choice>
+
+const Ctx = createContext<ChoiceFn | null>(null)
 
 // AppConfirmProvider mounts once at the app root. Children call
 // useAppConfirm() to obtain the imperative confirm function.
 export function AppConfirmProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{
     opts: ConfirmOptions
-    resolve: (v: boolean) => void
+    resolve: (v: Choice) => void
   } | null>(null)
 
-  const confirm: ConfirmFn = useCallback((opts) => {
-    return new Promise<boolean>((resolve) => {
+  const confirm: ChoiceFn = useCallback((opts) => {
+    return new Promise<Choice>((resolve) => {
       setState({ opts, resolve })
     })
   }, [])
 
   const close = useCallback(
-    (v: boolean) => {
+    (v: Choice) => {
       if (!state) return
       state.resolve(v)
       setState(null)
@@ -58,7 +66,7 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
   return (
     <Ctx.Provider value={confirm}>
       {children}
-      <Dialog open={!!state} onClose={() => close(false)} title={state?.opts.title} width={460}>
+      <Dialog open={!!state} onClose={() => close('cancel')} title={state?.opts.title} width={460}>
         {state?.opts.body && (
           <div className="text-[13px] text-text leading-[1.55] mb-4" data-testid="app-confirm-body">
             {state.opts.body}
@@ -67,15 +75,25 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
         <div className="flex items-center justify-end gap-2 mt-2">
           <button
             type="button"
-            onClick={() => close(false)}
+            onClick={() => close('cancel')}
             data-testid="app-confirm-cancel"
             className="font-mono text-[11px] uppercase tracking-[0.06em] px-3 py-1.5 border border-line text-dim hover:text-text"
           >
             {state?.opts.cancelLabel ?? 'cancel'}
           </button>
+          {state?.opts.altLabel && (
+            <button
+              type="button"
+              onClick={() => close('alt')}
+              data-testid="app-confirm-alt"
+              className={`font-mono text-[11px] uppercase tracking-[0.06em] px-3 py-1.5 border ${toneClass}`}
+            >
+              {state.opts.altLabel}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => close(true)}
+            onClick={() => close('ok')}
             data-testid="app-confirm-ok"
             className={`font-mono text-[11px] uppercase tracking-[0.06em] px-3 py-1.5 border ${toneClass}`}
           >
@@ -93,7 +111,20 @@ export function AppConfirmProvider({ children }: { children: ReactNode }) {
 // always be present.
 export function useAppConfirm(): ConfirmFn {
   const ctx = useContext(Ctx)
-  if (ctx) return ctx
-  return ({ title, body }) =>
-    Promise.resolve(window.confirm(`${title}${body ? `\n\n${body}` : ''}`))
+  return useCallback<ConfirmFn>(
+    (opts) => {
+      if (ctx) return ctx(opts).then((c) => c === 'ok')
+      const { title, body } = opts
+      return Promise.resolve(window.confirm(`${title}${body ? `\n\n${body}` : ''}`))
+    },
+    [ctx],
+  )
+}
+
+// useAppChoice is useAppConfirm for a dialog with two ways to go ahead
+// (altLabel): it says which was picked. It needs the provider; without
+// one it answers 'cancel', so nothing destructive happens unasked.
+export function useAppChoice(): ChoiceFn {
+  const ctx = useContext(Ctx)
+  return useCallback<ChoiceFn>((opts) => (ctx ? ctx(opts) : Promise.resolve('cancel')), [ctx])
 }

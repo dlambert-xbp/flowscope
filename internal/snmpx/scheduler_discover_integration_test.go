@@ -17,6 +17,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/dlambert-xbp/flowscope/internal/store"
 	"github.com/dlambert-xbp/flowscope/test/integration"
 )
 
@@ -121,5 +122,116 @@ func TestDiscoverExporters_Integration(t *testing.T) {
 	}
 	if d := failures("last_seen") - before; d != 1 {
 		t.Fatalf("last_seen failures rose by %v, want 1", d)
+	}
+}
+
+// Discovery leaves out ignored senders in either mode, and senders
+// pending approval in approval mode, and autoBind does not probe them.
+func TestDiscoverExporters_SkipsIgnoredAndPendingSenders(t *testing.T) {
+	ctx := context.Background()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	conn := h.Conn
+	now := time.Now().UTC()
+	put := func(insert string, values ...any) {
+		t.Helper()
+		batch, err := conn.PrepareBatch(ctx, insert)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", insert, err)
+		}
+		if err := batch.Append(values...); err != nil {
+			t.Fatalf("append %q: %v", insert, err)
+		}
+		if err := batch.Send(); err != nil {
+			t.Fatalf("send %q: %v", insert, err)
+		}
+	}
+	decide := func(exporter, decision string) {
+		t.Helper()
+		put(`INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
+			discoverIP(t, exporter), decision, time.Now().UTC(), "tester")
+	}
+
+	// .1 has no decision, .2 is added, .3 is ignored.
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"} {
+		insertLastSeen(ctx, t, conn, ip, "flows", now)
+	}
+	decide("192.0.2.2", "added")
+	decide("192.0.2.3", "ignored")
+
+	creds := &profileCountingCreds{}
+	s := NewScheduler(conn, nil, nil, time.Minute, 1)
+	if got, want := discoverSorted(ctx, t, s), []string{"192.0.2.1", "192.0.2.2"}; !slices.Equal(got, want) {
+		t.Fatalf("auto mode: discovered = %v, want %v", got, want)
+	}
+	// A manual walk request does not get an ignored sender walked.
+	s.mu.Lock()
+	s.flowExportersExpires = time.Time{}
+	s.mu.Unlock()
+	forced, err := s.discoverExporters(ctx, map[string]time.Time{"192.0.2.3": now})
+	if err != nil || slices.Contains(forced, "192.0.2.3") {
+		t.Fatalf("forced walk of an ignored sender: %v, %v; want it left out", forced, err)
+	}
+
+	put(`INSERT INTO app_settings (name, value_json, updated_at, updated_by)`,
+		"new_devices", `"approval"`, time.Now().UTC(), "tester")
+	if got, want := discoverSorted(ctx, t, s), []string{"192.0.2.2"}; !slices.Equal(got, want) {
+		t.Fatalf("approval mode: discovered = %v, want %v", got, want)
+	}
+
+	// autoBind stops before reading profiles for a pending or an
+	// ignored sender, and goes on for an added one.
+	b := NewScheduler(conn, creds, nil, time.Minute, 1)
+	for _, ip := range []string{"192.0.2.1", "192.0.2.3"} {
+		if c := b.autoBind(ctx, ip); c != nil || creds.calls != 0 {
+			t.Fatalf("autoBind(%s): client=%v, profile reads=%d; want nil and 0", ip, c, creds.calls)
+		}
+	}
+	if c := b.autoBind(ctx, "192.0.2.2"); c != nil || creds.calls != 1 {
+		t.Fatalf("autoBind(added .2): client=%v, profile reads=%d; want nil (no profiles) and 1", c, creds.calls)
+	}
+
+	// Adding the pending sender brings it into discovery.
+	decide("192.0.2.1", "added")
+	if got, want := discoverSorted(ctx, t, s), []string{"192.0.2.1", "192.0.2.2"}; !slices.Equal(got, want) {
+		t.Fatalf("after adding .1: discovered = %v, want %v", got, want)
+	}
+}
+
+// A device listed only for its SNMP walks when the site switches to
+// approval is added at the switch, so discovery still returns it once
+// it starts sending flows.
+func TestDiscoverExporters_KeepsSNMPListedDeviceAfterApprovalSwitch(t *testing.T) {
+	ctx := context.Background()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	conn := h.Conn
+	now := time.Now().UTC()
+
+	batch, err := conn.PrepareBatch(ctx, `INSERT INTO device_inventory
+        (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms,
+         sys_name, sys_location, sys_contact, iface_count, poll_duration_ms, poll_status)`)
+	if err != nil {
+		t.Fatalf("prepare device_inventory batch: %v", err)
+	}
+	if err := batch.Append(now.Add(-10*time.Minute), discoverIP(t, "192.0.2.1"), "", "", uint64(0),
+		"walked-only", "", "", uint32(0), uint32(0), "ok"); err != nil {
+		t.Fatalf("append device_inventory: %v", err)
+	}
+	if err := batch.Send(); err != nil {
+		t.Fatalf("send device_inventory batch: %v", err)
+	}
+	if n, err := store.SetNewDevicesMode(ctx, conn, store.NewDevicesApproval, "tester"); err != nil || n != 1 {
+		t.Fatalf("switch to approval added %d senders, %v; want the 1 walked device", n, err)
+	}
+	// .1 sends its first flows; .2 is new and waits for approval.
+	insertLastSeen(ctx, t, conn, "192.0.2.1", "flows", time.Now().UTC())
+	insertLastSeen(ctx, t, conn, "192.0.2.2", "flows", time.Now().UTC())
+
+	s := NewScheduler(conn, nil, nil, time.Minute, 1)
+	if got, want := discoverSorted(ctx, t, s), []string{"192.0.2.1"}; !slices.Equal(got, want) {
+		t.Fatalf("approval mode: discovered = %v, want %v", got, want)
 	}
 }

@@ -170,11 +170,19 @@ func (r ExporterSilent) EvaluateScoped(ctx context.Context, conn driver.Conn, sc
 	// data but leaves its alert, until a muted row for the agent address
 	// is added too.
 	//
-	// Forgotten devices (store.SQLForgottenExporters) are skipped too:
-	// the operator has said this one is gone, so its silence is not
-	// news. It is forgotten only until it is heard from again, and an
-	// exporter heard from again is not silent, so this never hides a
-	// live exporter's alert.
+	// Hidden senders (store.SQLHiddenExporters) are skipped too. A
+	// forgotten device: the operator has said this one is gone, so its
+	// silence is not news. It is forgotten only until it is heard from
+	// again, and an exporter heard from again is not silent, so this
+	// never hides a live exporter's alert. An ignored sender: ingest
+	// drops what it sends on purpose. A sender pending approval is not
+	// a device yet.
+	//
+	// So is a sender that stopped being ignored (a "cleared" decision)
+	// within the last silent_seconds plus
+	// settings.AllowlistRefreshInterval, for the reason a re-enabled
+	// allowlist row is: its last_seen is as old as the ignore, and
+	// ingest takes up to that interval to start accepting it again.
 	//
 	// Only explicit mutes are skipped. In deny-by-default mode an
 	// exporter with no row is dropped at ingest too, but skipping those
@@ -188,12 +196,16 @@ WHERE last_seen >= now64(3, 'UTC') - INTERVAL ? SECOND` + scopeFrag + `
   AND exporter NOT IN (
       SELECT exporter FROM exporter_allowlist FINAL
       WHERE enabled = 0 OR enabled_changed_at >= now64(3, 'UTC') - INTERVAL ? SECOND)
-  AND exporter NOT IN (` + store.SQLForgottenExporters + `)
+  AND exporter NOT IN (` + store.SQLHiddenExporters + `)
+  AND exporter NOT IN (
+      SELECT exporter FROM device_decisions
+      WHERE decision = 'cleared' AND decided_at >= now64(3, 'UTC') - INTERVAL ? SECOND)
 GROUP BY exporter
 HAVING max(last_seen) < now64(3, 'UTC') - INTERVAL ? SECOND`
+	grace := uint64(silent) + uint64(settings.AllowlistRefreshInterval/time.Second)
 	args := []any{uint64(active)}
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(silent)+uint64(settings.AllowlistRefreshInterval/time.Second))
+	args = append(args, grace, grace)
 	args = append(args, uint64(silent))
 	rows, err := conn.Query(ctx, q, args...)
 	if err != nil {

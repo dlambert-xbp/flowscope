@@ -10,12 +10,17 @@ export type EffectiveConfig = {
   default_theme: 'light' | 'dark' | 'system'
   default_time_range: string
   timezone: string
+  // Whether a new sender becomes a device by itself ('auto') or waits
+  // in Devices → Discovered ('approval'). The value at page load: the
+  // Discovered list itself carries the current one.
+  new_devices: 'auto' | 'approval'
 }
 
 const DEFAULTS: EffectiveConfig = {
   default_theme: 'system',
   default_time_range: '5m',
   timezone: 'UTC',
+  new_devices: 'auto',
 }
 
 let cached: EffectiveConfig = DEFAULTS

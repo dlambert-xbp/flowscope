@@ -306,6 +306,12 @@ type ExporterHealthRow struct {
 // QueryExporterHealth aggregates per-(exporter, source) datagram +
 // gap counts from the exporter_health table over the time range.
 // LEFT JOINs SNMP inventory for the human sys_name.
+//
+// Hidden senders are left out (SQLHiddenExporters), so the Overview
+// loss panel and its "gaps on N exporters" count cover the same
+// devices as the device counts beside them. The last-seen column is
+// named a_h_last_seen because the hidden-exporters subquery reads
+// exporter_last_seen.last_seen.
 func QueryExporterHealth(ctx context.Context, conn driver.Conn, tr TimeRange) ([]ExporterHealthRow, error) {
 	pred, args := tr.Predicate("ts")
 	q := `
@@ -316,10 +322,11 @@ SELECT
     e.source,
     sum(e.datagrams) AS datagrams,
     sum(e.seq_gaps)  AS seq_gaps,
-    max(e.ts)        AS last_seen
+    max(e.ts)        AS a_h_last_seen
 FROM exporter_health AS e
 LEFT JOIN inv ON e.exporter = inv.exporter
-WHERE ` + pred + `
+WHERE (` + pred + `)
+  AND e.exporter NOT IN (` + SQLHiddenExporters + `)
 GROUP BY e.exporter, sys_name, e.source
 ORDER BY seq_gaps DESC, datagrams DESC`
 	rows, err := conn.Query(ctx, q, args...)
@@ -512,13 +519,16 @@ const interfacesListLimit = 50
 // a quiet link can go minutes without a flow sample while sending
 // counter samples every few seconds, so counting flows alone undercounts
 // what is reporting. The table holds only each exporter's newest time,
-// so the window always ends now.
+// so the window always ends now. Hidden senders (SQLHiddenExporters:
+// ignored, or pending approval) are not counted, so the count stays
+// within the number of devices listed.
 func QueryExportersHeard(ctx context.Context, conn driver.Conn, within time.Duration) (uint64, error) {
 	var n uint64
 	err := conn.QueryRow(ctx, `
 SELECT uniqExact(exporter)
 FROM exporter_last_seen
-WHERE last_seen >= now64(3, 'UTC') - toIntervalMillisecond(?)`, uint64(within.Milliseconds())).Scan(&n)
+WHERE last_seen >= now64(3, 'UTC') - toIntervalMillisecond(?)
+  AND exporter NOT IN (`+SQLHiddenExporters+`)`, uint64(within.Milliseconds())).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: query exporters heard: %w", err)
 	}
@@ -652,8 +662,9 @@ func ServerNow(ctx context.Context, conn driver.Conn) (time.Time, error) {
 // last_walked is the latest polled_at from device_inventory; epoch
 // when SNMP has not walked this exporter yet.
 //
-// Devices an operator has forgotten, and that have not been heard from
-// or re-bound since, are left out (SQLForgottenExporters).
+// Hidden senders are left out (SQLHiddenExporters): devices an operator
+// has forgotten, and that have not been heard from or re-bound since;
+// ignored senders; and, in approval mode, senders still pending.
 func QueryDevices(ctx context.Context, conn driver.Conn, tr TimeRange) ([]Device, error) {
 	obsPred, obsArgs := tr.Predicate("observed")
 	tsPred, tsArgs := tr.Predicate("ts")
@@ -699,7 +710,7 @@ WITH
         UNION ALL
         SELECT exporter FROM heard
     )
-    WHERE exporter NOT IN (` + SQLForgottenExporters + `)
+    WHERE exporter NOT IN (` + SQLHiddenExporters + `)
     GROUP BY exporter
   )
 SELECT
@@ -763,13 +774,14 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 // in the range returns a row with zeroed flow stats — the api maps
 // this to 200 so the UI can render the device detail without a hard 404.
 func QueryDevice(ctx context.Context, conn driver.Conn, exporter netip.Addr, tr TimeRange) (*Device, error) {
-	// A forgotten device is not listed, so its detail is not found
-	// either, even while its old flows are still inside the window.
-	forgotten, err := IsDeviceForgotten(ctx, conn, exporter)
+	// A hidden sender (forgotten, ignored, or pending approval) is not
+	// listed, so its detail is not found either, even while its flows
+	// are inside the window.
+	hidden, err := IsDeviceHidden(ctx, conn, exporter)
 	if err != nil {
 		return nil, err
 	}
-	if forgotten {
+	if hidden {
 		return nil, ErrNotFound
 	}
 	obsPred, obsArgs := tr.Predicate("observed")

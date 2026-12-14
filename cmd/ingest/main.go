@@ -176,6 +176,9 @@ func run() error {
 	gate := newAllowlistGate()
 	if chConn != nil {
 		settingsStore := settings.New(chConn, nil)
+		gate.listIgnored = func(ctx context.Context) ([]netip.Addr, error) {
+			return store.IgnoredExporters(ctx, chConn)
+		}
 		go gate.runRefresher(ctx, settingsStore.Allowlist, allowlistRefreshInterval)
 	} else {
 		slog.Info("allowlist: ClickHouse disabled — gate stays permissive (accept-all)")
@@ -413,6 +416,18 @@ func serveSFlow(ctx context.Context, conn *net.UDPConn, flowEmitter *record.Emit
 		if err != nil {
 			obs.ParseErrorsTotal.WithLabelValues("sflow.v5", parseErrReason(err)).Inc()
 			slog.Debug("sflow parse error", "err", err, "src", src)
+			continue
+		}
+		// The records carry the sFlow agent address, which is what an
+		// operator ignores. When it differs from the UDP source the gate
+		// above did not see it, so ask again now that it is known.
+		agent := fallback
+		if len(flowScratch) > 0 {
+			agent = flowScratch[0].Exporter
+		} else if len(counterScratch) > 0 {
+			agent = counterScratch[0].Exporter
+		}
+		if agent != fallback && !gate.AllowAgent(agent) {
 			continue
 		}
 		if len(flowScratch) > 0 {

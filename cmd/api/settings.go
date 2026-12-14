@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,8 +18,10 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/audit"
 	"github.com/dlambert-xbp/flowscope/internal/authz"
 	"github.com/dlambert-xbp/flowscope/internal/notifier"
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/services"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // settingsDeps groups the collaborators every Settings/Services
@@ -323,12 +326,44 @@ func (h *handlers) putGeneralSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	before, _ := h.settings.store.AppSettings.Get(r.Context(), name)
 	v := settings.AppSettingValue{Name: name, Value: body.Value}
+	if name == store.NewDevicesSettingKey {
+		h.putNewDevicesMode(w, r, before, v)
+		return
+	}
 	if err := h.settings.store.AppSettings.Set(r.Context(), v, h.actor(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	h.recordAudit(r, audit.ActionUpdate, audit.ResourceAppSetting, name, before, v)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// putNewDevicesMode stores the "new devices" mode, "auto" or
+// "approval". Unlike the other general settings its value is checked,
+// because readers compare the stored value in SQL
+// (store.SQLHiddenExporters), and the write goes through
+// store.SetNewDevicesMode: switching to approval first records every
+// sender that is listed now as added, in this request, so turning the
+// setting on hides nothing.
+func (h *handlers) putNewDevicesMode(w http.ResponseWriter, r *http.Request, before *settings.AppSettingValue, v settings.AppSettingValue) {
+	mode, ok := v.Value.(string)
+	if !ok || (mode != store.NewDevicesAuto && mode != store.NewDevicesApproval) {
+		writeError(w, http.StatusBadRequest, `new_devices must be "auto" or "approval"`)
+		return
+	}
+	grandfathered, err := store.SetNewDevicesMode(r.Context(), h.conn, mode, h.actor(r))
+	if err != nil {
+		obs.DeviceDecisionWriteFailuresTotal.Inc()
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.recordAudit(r, audit.ActionUpdate, audit.ResourceAppSetting, v.Name, before, v)
+	if grandfathered > 0 {
+		h.recordAudit(r, audit.ActionUpdate, audit.ResourceDeviceDecision,
+			fmt.Sprintf("%s %d", store.DecisionAdded, grandfathered), nil,
+			map[string]any{"decision": store.DecisionAdded, "reason": "listed when new_devices became approval", "count": grandfathered})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": v.Name, "value": mode, "added": grandfathered})
 }
 
 // effectiveConfig returns the runtime-effective values for the
@@ -347,13 +382,16 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 		"default_theme":      "system",
 		"default_time_range": "5m",
 		"timezone":           "UTC",
+		// Not display-side, but the SPA needs it before its first
+		// Devices render to know whether to offer the Discovered inbox.
+		store.NewDevicesSettingKey: store.NewDevicesAuto,
 	}
 	if h.settings.store != nil {
 		rows, err := h.settings.store.AppSettings.List(r.Context())
 		if err == nil {
 			for _, row := range rows {
 				switch row.Name {
-				case "default_theme", "default_time_range", "timezone":
+				case "default_theme", "default_time_range", "timezone", store.NewDevicesSettingKey:
 					out[row.Name] = row.Value
 				}
 			}
@@ -371,7 +409,8 @@ func validGeneralKey(name string) bool {
 		"default_theme",
 		"timezone",
 		"flow_retention_days",
-		"counter_retention_days":
+		"counter_retention_days",
+		store.NewDevicesSettingKey:
 		return true
 	}
 	return false

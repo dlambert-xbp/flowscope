@@ -16,10 +16,10 @@ import (
 // binding. One pass over the three tables rather than joins, so the
 // result does not depend on how the server fills unmatched join rows.
 //
-// It is the single definition of "forgotten": the Devices list, the
-// SNMP scheduler and the exporter_silent rule all read it, so they
-// cannot disagree about whether a device is back. Use it as
-// `exporter NOT IN (` + SQLForgottenExporters + `)`.
+// It is the single definition of "forgotten". Readers that hide
+// devices use SQLHiddenExporters, which is this plus ignored and
+// pending senders, so they cannot disagree about whether a device is
+// back.
 const SQLForgottenExporters = `
 SELECT exporter
 FROM (

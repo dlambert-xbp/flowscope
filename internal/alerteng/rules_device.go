@@ -261,9 +261,10 @@ func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn,
 		lookbackHours = 24
 	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "", scope)
-	// A forgotten device (store.SQLForgottenExporters) is skipped:
-	// forgetting it is what stopped its walks, so its inventory going
-	// stale is the operator's doing, not an outage.
+	// A hidden sender (store.SQLHiddenExporters) is skipped: forgetting
+	// or ignoring it, or leaving it pending approval, is what stopped
+	// its walks, so its inventory going stale is the operator's doing,
+	// not an outage.
 	q := `
 SELECT IPv6NumToString(exporter)      AS exporter_ip,
        argMax(poll_status, polled_at) AS status,
@@ -271,7 +272,7 @@ SELECT IPv6NumToString(exporter)      AS exporter_ip,
        max(polled_at)                 AS latest
 FROM device_inventory
 WHERE polled_at >= now() - INTERVAL ? HOUR
-  AND exporter NOT IN (` + store.SQLForgottenExporters + `)` + scopeFrag + `
+  AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
 GROUP BY exporter
 HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
     OR latest < now() - INTERVAL ? SECOND`

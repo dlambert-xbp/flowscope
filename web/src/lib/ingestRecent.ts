@@ -21,6 +21,7 @@ export type IngestTotals = {
   kernelDrops: number | undefined
   rowsDropped: number | undefined
   unauthorized: number | undefined
+  ignored: number | undefined
 }
 
 const sum = (xs: number[]) => xs.reduce((a, v) => a + v, 0)
@@ -39,6 +40,7 @@ export function ingestTotals(h: IngestHealth): IngestTotals {
         ? undefined
         : sum(h.batch_rows_dropped_total.map((p) => p.value)),
     unauthorized: h.dropped_unauthorized_total,
+    ignored: h.dropped_ignored_total,
   }
 }
 
@@ -98,14 +100,18 @@ export function ingestRecent(samples: IngestSample[]): IngestRecent | null {
     kernelDrops: opt(a.kernelDrops, b.kernelDrops),
     rowsDropped: opt(a.rowsDropped, b.rowsDropped),
     unauthorized: opt(a.unauthorized, b.unauthorized),
+    ignored: opt(a.ignored, b.ignored),
   }
 }
 
 // recentParseErrorPct is failed datagrams as a % of the datagrams
 // ingest tried to parse in the window. Both counters count datagrams;
-// those the allowlist refused were never parsed.
+// those the allowlist refused, and those from ignored senders, were
+// never parsed. (An ignored sFlow agent behind another UDP source is
+// dropped after parsing; counting it as unparsed only makes the
+// percentage err on the high side.)
 export function recentParseErrorPct(r: IngestRecent): number {
   if (r.parseErrors === 0) return 0
-  const attempts = Math.max(r.parseErrors, r.datagrams - (r.unauthorized ?? 0))
+  const attempts = Math.max(r.parseErrors, r.datagrams - (r.unauthorized ?? 0) - (r.ignored ?? 0))
   return (r.parseErrors / attempts) * 100
 }

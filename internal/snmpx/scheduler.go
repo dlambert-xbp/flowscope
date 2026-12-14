@@ -66,6 +66,12 @@ type Scheduler struct {
 	// be read again. Guarded by mu.
 	flowExporters        []string
 	flowExportersExpires time.Time
+
+	// hiddenLast is the hidden senders as discovery last read them, and
+	// hiddenLastRead says whether it has read them at all. A tick whose
+	// read fails leaves these out instead of walking them. Guarded by mu.
+	hiddenLast     []string
+	hiddenLastRead bool
 }
 
 // flowExportersTTL is how long discovery keeps the exporter list read
@@ -552,20 +558,22 @@ func (s *Scheduler) autoBind(ctx context.Context, target string) Client {
 	if s.creds == nil {
 		return nil
 	}
-	// Never bind a forgotten device: the binding would be newer than
+	// Never bind a hidden sender (forgotten, ignored, or pending
+	// approval). For a forgotten device the binding would be newer than
 	// the forget and bring the device back. discoverExporters already
-	// leaves forgotten devices out, but a walk queued before the forget
-	// landed, or dispatched on a tick whose forgotten read failed, gets
-	// here with the binding just deleted. If this read fails, do not
+	// leaves hidden senders out, but a walk queued before the forget
+	// landed, or forgotten since the last good read on a tick whose
+	// hidden read failed, gets here with the binding just deleted. If
+	// this read fails, do not
 	// bind either: skipping one auto-bind costs a tick, a wrong bind
 	// undoes the operator's forget for good.
-	forgotten, err := s.forgottenExporters(ctx)
+	hidden, err := s.hiddenExporters(ctx)
 	if err != nil {
 		obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("forgotten").Inc()
-		slog.Warn("snmp: read forgotten devices; not auto-binding", "exporter", target, "err", err)
+		slog.Warn("snmp: read hidden senders; not auto-binding", "exporter", target, "err", err)
 		return nil
 	}
-	if slices.Contains(forgotten, target) {
+	if slices.Contains(hidden, target) {
 		return nil
 	}
 	s.mu.Lock()
@@ -712,18 +720,30 @@ func (s *Scheduler) discoverExporters(ctx context.Context, forced map[string]tim
 		seen[exp] = struct{}{}
 	}
 
-	// Devices an operator has forgotten are not walked, whatever found
-	// them. If the read fails, discovery carries on with the full list
-	// and counts the failure: walking nothing would be worse. A
-	// forgotten device has no binding, so the most that tick does is one
-	// walk with the fallback client; autoBind checks for itself and
-	// never binds one.
-	forgotten, err := s.forgottenExporters(ctx)
+	// Hidden senders are not walked, whatever found them: devices an
+	// operator has forgotten, ignored senders (their credential binding
+	// is kept, so this is what stops their walks), and senders pending
+	// approval. If the read fails, the failure is counted and the tick
+	// leaves out the senders that were hidden at the last good read: an
+	// ignored sender still has its binding, so walking the full list
+	// would walk it with its real credentials. A failed read before any
+	// good one fails the tick, which walks nothing and retries on the
+	// next. autoBind checks for itself and never binds a hidden sender.
+	hidden, err := s.hiddenExporters(ctx)
+	s.mu.Lock()
+	if err == nil {
+		s.hiddenLast, s.hiddenLastRead = hidden, true
+	}
+	hidden, known := s.hiddenLast, s.hiddenLastRead
+	s.mu.Unlock()
 	if err != nil {
 		obs.SNMPDiscoveryReadFailuresTotal.WithLabelValues("forgotten").Inc()
-		slog.Warn("snmp: read forgotten devices; walking the full list", "err", err)
+		if !known {
+			return nil, fmt.Errorf("read hidden senders: %w", err)
+		}
+		slog.Warn("snmp: read hidden senders; leaving out the ones hidden at the last read", "err", err)
 	}
-	for _, exp := range forgotten {
+	for _, exp := range hidden {
 		delete(seen, exp)
 	}
 
@@ -790,12 +810,12 @@ WHERE observed >= now() - INTERVAL 1 DAY`
 	return out, nil
 }
 
-// forgottenExporters returns the devices currently forgotten
-// (store.SQLForgottenExporters). Read on every tick: the three tables
-// behind it are a few rows per device, and a forget should stop walks
-// at once.
-func (s *Scheduler) forgottenExporters(ctx context.Context) ([]string, error) {
-	return s.queryExporterList(ctx, "SELECT IPv6NumToString(exporter) FROM ("+store.SQLForgottenExporters+")")
+// hiddenExporters returns the senders that are not devices right now
+// (store.SQLHiddenExporters): forgotten, ignored, or pending approval.
+// Read on every tick: the tables behind it are a few rows per device,
+// and a forget or an ignore should stop walks at once.
+func (s *Scheduler) hiddenExporters(ctx context.Context) ([]string, error) {
+	return s.queryExporterList(ctx, "SELECT IPv6NumToString(exporter) FROM ("+store.SQLHiddenExporters+")")
 }
 
 // queryExporterList runs q, which must return one IPv6NumToString
