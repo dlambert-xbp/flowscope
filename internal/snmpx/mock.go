@@ -19,6 +19,9 @@ type MockClient struct{}
 // NewMock returns a mock SNMP client ready to use.
 func NewMock() *MockClient { return &MockClient{} }
 
+// mockLagIfIndex is the ifIndex of the mock device's one port-channel.
+const mockLagIfIndex = 5001
+
 // Walk returns a synthetic inventory shaped so successive snapshots
 // of the same exporter look like a stable device.
 func (m *MockClient) Walk(_ context.Context, target string) (*Inventory, error) {
@@ -47,8 +50,14 @@ func (m *MockClient) Walk(_ context.Context, target string) (*Inventory, error) 
 	uptimeMs := uptimeDays * 24 * 3600 * 1000
 
 	// Generate 8 mock interfaces. Mix up/down to exercise UI states.
-	ifaces := make([]Interface, 0, 8)
+	// Te1/0/3 and Te1/0/4 are members of Port-channel1, so the screens
+	// that show port-channel membership have something to show.
+	ifaces := make([]Interface, 0, 9)
 	for i := uint32(1); i <= 8; i++ {
+		var lag uint32
+		if i == 3 || i == 4 {
+			lag = mockLagIfIndex
+		}
 		oper := "up"
 		admin := "up"
 		if i == 6 {
@@ -71,8 +80,19 @@ func (m *MockClient) Walk(_ context.Context, target string) (*Inventory, error) 
 			OutErrors:   seed%4 + uint64(i)*2,
 			InDiscards:  seed%6 + uint64(i),
 			OutDiscards: seed%3 + uint64(i)/2,
+			LagIfIndex:  lag,
 		})
 	}
+	ifaces = append(ifaces, Interface{
+		IfIndex:     mockLagIfIndex,
+		IfDescr:     "Port-channel1",
+		IfAlias:     "access · vlan 40 · bundle",
+		IfType:      ifTypeIEEE8023adLag,
+		IfSpeedBps:  20_000_000_000,
+		IfMtu:       9216,
+		AdminStatus: "up",
+		OperStatus:  "up",
+	})
 
 	return &Inventory{
 		PolledAt:       time.Now().UTC(),

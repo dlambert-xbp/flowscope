@@ -21,14 +21,14 @@ import (
 )
 
 // insertInventory writes one device_inventory row for exporter
-// 10.9.0.1, as the snmp scheduler's persist does.
+// 192.0.2.1, as the snmp scheduler's persist does.
 func insertInventory(ctx context.Context, t *testing.T, conn driver.Conn, at time.Time, status string, ifaces uint32) {
 	t.Helper()
 	if err := conn.Exec(ctx, `INSERT INTO device_inventory
         (polled_at, exporter, sys_descr, sys_object_id, sys_uptime_ms, sys_name, sys_location, sys_contact,
          iface_count, poll_duration_ms, poll_status, snmp_version)
         VALUES (?, ?, 'Arista Networks EOS', '.1.3.6.1.4.1.30065', 1000, ?, '', '', ?, 100, ?, 'v2c')`,
-		at, toIPv6BytesT("10.9.0.1"), "sw-"+status, ifaces, status); err != nil {
+		at, toIPv6BytesT("192.0.2.1"), "sw-"+status, ifaces, status); err != nil {
 		t.Fatalf("insert device_inventory: %v", err)
 	}
 }
@@ -39,7 +39,7 @@ func TestQueryDeviceInventory_InterfacesFromNewestCompleteWalk(t *testing.T) {
 	h := integration.StartClickHouse(t, ctx)
 	t.Cleanup(h.Cleanup)
 	h.Truncate(ctx, t)
-	exporter := netip.MustParseAddr("10.9.0.1")
+	exporter := netip.MustParseAddr("192.0.2.1")
 
 	// Walk times carry milliseconds, which device_inventory drops.
 	t0 := time.Now().UTC().Truncate(time.Second).Add(469 * time.Millisecond)
@@ -112,7 +112,7 @@ func TestQueryDeviceInventory_NoCompleteWalkYet(t *testing.T) {
 
 	at := time.Now().UTC().Truncate(time.Millisecond)
 	insertInventory(ctx, t, h.Conn, at, "partial", 0)
-	inv, err := store.QueryDeviceInventory(ctx, h.Conn, netip.MustParseAddr("10.9.0.1"))
+	inv, err := store.QueryDeviceInventory(ctx, h.Conn, netip.MustParseAddr("192.0.2.1"))
 	if err != nil {
 		t.Fatalf("QueryDeviceInventory: %v", err)
 	}

@@ -34,6 +34,7 @@ import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovere
 import { FleetTable } from './FleetTable'
 import { DEVICE_IFACE_PARAM } from '../lib/fleet'
 import { isSearchArrival } from '../lib/search'
+import { lagMemberNames, lagOf } from '../lib/lagMembers'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -2291,6 +2292,17 @@ function InterfacesTab({
       prevQuery?.queryKey[1] === exporter ? prev : undefined,
   })
   const ifaces = q.data?.interfaces ?? []
+  // Port-channel membership comes from the SNMP walk, which the counter
+  // list above does not carry. Same query as the device header, so it
+  // is already loaded; a device SNMP has not walked has none to show.
+  const inv = useQuery({
+    queryKey: ['device-inventory', exporter],
+    queryFn: () => api.deviceInventory(exporter),
+    staleTime: 30_000,
+    refetchInterval: false,
+  })
+  const snmpIfaces = inv.data?.interfaces
+  const snmpByIfindex = new Map((snmpIfaces ?? []).map((s) => [s.ifindex, s]))
   // Default: sort by interface name asc — gives natural ABC order
   // (Ethernet1 < Ethernet2 < … < Ethernet10 < Port-Channel1 < …)
   // because useTableSort uses localeCompare(numeric: true).
@@ -2403,6 +2415,27 @@ function InterfacesTab({
               const lbl = labelInterface(i)
               const isActive = activeIfindexes.has(i.ifindex)
               const ifaceChipLabel = i.if_descr || i.if_alias || `ifindex ${i.ifindex}`
+              const lag = lagOf(snmpByIfindex.get(i.ifindex))
+              const members = lagMemberNames(i.ifindex, snmpIfaces)
+              // Under the name: which port-channel carries this port's
+              // flows, or which ports a port-channel is made of.
+              const lagNote = lag ? (
+                <div
+                  className="font-mono text-[10.5px] text-dim truncate"
+                  data-testid={`device-iface-lag-${i.ifindex}`}
+                  title={`member of ${lag.name}: a device usually reports a member's flows under its port-channel`}
+                >
+                  → {lag.name}
+                </div>
+              ) : members.length > 0 ? (
+                <div
+                  className="font-mono text-[10.5px] text-dim truncate"
+                  data-testid={`device-iface-lag-members-${i.ifindex}`}
+                  title={`members: ${members.join(', ')}`}
+                >
+                  members · {members.join(', ')}
+                </div>
+              ) : null
               const investigate = onInvestigate
                 ? () =>
                     onInvestigate([
@@ -2447,6 +2480,7 @@ function InterfacesTab({
                       ) : (
                         <TwoLine primary={lbl.primary} secondary={lbl.secondary || undefined} />
                       )}
+                      {lagNote}
                     </td>
                     <td className="r n">{fmt.bps(i.in_bps_latest)}</td>
                     <td className="r n">{fmt.bps(i.out_bps_latest)}</td>

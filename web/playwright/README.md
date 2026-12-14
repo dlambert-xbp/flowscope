@@ -159,6 +159,18 @@ notice immediately if broken:
     follows the pointer while its column is narrowed, and a fit leaves
     the table scrolled. A src → dst header saved at 56px keeps its
     second sort button out of the next header.
+22. Port-channel membership (inventory, per-interface totals, the flow
+    list and the device stubbed): the Investigate interface picker
+    lists a member with no flows of its own under its port-channel,
+    labelled "member of …"; picking it filters on the port-channel,
+    says so in one line that survives a reload (`_via_<key>` in the
+    URL) and offers the member itself; a member with flows of its own
+    is picked as before; flipping in/out on a swapped filter decides
+    the swap again for that direction; the empty result for a member
+    names its port-channel and offers it, also when the totals are too
+    long to prove the member had no flows; a note the device does not confirm is
+    not shown; and the device's interface table shows which
+    port-channel a port is in and a port-channel's members.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

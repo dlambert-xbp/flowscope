@@ -42,7 +42,10 @@
 #
 # If a release adds schema migrations, deploy "init" first: it runs the
 # one-shot migration container and must exit 0 before the services that
-# depend on the new schema are rolled out.
+# depend on the new schema are rolled out. Roll those out straight
+# after it: a service still on the old image can fail its writes against
+# the new schema until it is replaced (migration 000029 does this to
+# snmp).
 #
 # Tests (stub docker, no daemon needed): bash flowscope-rollout_test.sh
 set -euo pipefail

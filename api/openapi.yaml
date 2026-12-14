@@ -5006,6 +5006,8 @@ components:
         - out_errors
         - in_discards
         - out_discards
+        - lag_ifindex
+        - lag_name
       properties:
         ifindex:
           type: integer
@@ -5036,6 +5038,25 @@ components:
         out_discards:
           type: integer
           format: int64
+        lag_ifindex:
+          type: integer
+          description: >-
+            ifIndex of the port-channel (LAG) this interface is a member
+            of, as the SNMP walk read it. 0 when it is a member of none
+            or the device did not say. A device usually reports a
+            member's flows under the port-channel.
+        lag_name:
+          type: string
+          description: >-
+            if_descr of that port-channel. Empty when lag_ifindex is 0 or
+            the port-channel is not among the walked interfaces.
+        lag_members:
+          type: array
+          description: >-
+            For a port-channel, the ifIndexes of its members in
+            ascending order. Absent for any other interface.
+          items:
+            type: integer
     SNMPProfile:
       type: object
       x-go-type: internal/snmpx.Profile

@@ -31,7 +31,7 @@ type ifaceSnap struct {
 }
 
 // insertIfaceSnaps writes one batch (one part) of walk snapshots for
-// exporter 10.9.0.1 into device_snmp_interfaces.
+// exporter 192.0.2.1 into device_snmp_interfaces.
 func insertIfaceSnaps(ctx context.Context, t *testing.T, conn driver.Conn, snaps ...ifaceSnap) {
 	t.Helper()
 	batch, err := conn.PrepareBatch(ctx, `INSERT INTO device_snmp_interfaces (
@@ -41,7 +41,7 @@ func insertIfaceSnaps(ctx context.Context, t *testing.T, conn driver.Conn, snaps
 		t.Fatalf("prepare device_snmp_interfaces batch: %v", err)
 	}
 	for _, s := range snaps {
-		if err := batch.Append(s.at, toIPv6BytesT("10.9.0.1"), s.ifindex, s.descr, "", uint32(6),
+		if err := batch.Append(s.at, toIPv6BytesT("192.0.2.1"), s.ifindex, s.descr, "", uint32(6),
 			s.speed, uint32(1500), "up", s.oper, uint64(0), uint64(0), uint64(0), uint64(0)); err != nil {
 			t.Fatalf("append snapshot: %v", err)
 		}

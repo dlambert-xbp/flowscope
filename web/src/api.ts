@@ -153,6 +153,16 @@ export type SNMPInterface = {
   out_errors: number
   in_discards: number
   out_discards: number
+  // lag_ifindex is the ifindex of the port-channel (LAG) this interface
+  // is a member of, as the SNMP walk read it; 0 when it is a member of
+  // none or the device did not say. lag_name is that port-channel's
+  // if_descr ('' when unknown). A device usually reports a member's
+  // flows under the port-channel.
+  lag_ifindex: number
+  lag_name: string
+  // lag_members: for a port-channel, its members' ifindexes in
+  // ascending order. Absent for any other interface.
+  lag_members?: number[]
 }
 
 export type DeviceInventory = {

@@ -39,6 +39,11 @@ export type Filter = {
   // dst_port in the Services panel produces "service · https", not
   // "dst port · https".
   keyLabel?: string
+  // For an interface filter that names a port-channel because the
+  // operator picked one of its members: the member's ifindex. The
+  // filter bar says so and offers the member itself. It belongs to this
+  // chip, so it goes when the chip is replaced or removed.
+  via?: string
 }
 
 // keyLabelFor is the default human form of a FilterKey for chip
@@ -70,6 +75,10 @@ const ALLOWED: ReadonlySet<string> = new Set<FilterKey>(FILTER_KEYS)
 // the matching _l_<key> isn't present.
 const LABEL_PARAM_PREFIX = '_l_'
 
+// VIA_PARAM_PREFIX round-trips Filter.via the same way:
+// ?output_ifindex=1000010&_via_output_ifindex=1.
+const VIA_PARAM_PREFIX = '_via_'
+
 // Read the current URL search params into an array of Filter values.
 // Unknown keys are dropped silently so a malformed URL never breaks
 // the dashboard. Optional ?_l_<key>=label round-trips the human form
@@ -81,7 +90,8 @@ function readFromURL(): Filter[] {
   for (const [k, v] of sp.entries()) {
     if (ALLOWED.has(k) && v !== '') {
       const label = sp.get(LABEL_PARAM_PREFIX + k) ?? undefined
-      out.push({ key: k as FilterKey, value: v, label })
+      const via = sp.get(VIA_PARAM_PREFIX + k)
+      out.push(via ? { key: k as FilterKey, value: v, label, via } : { key: k as FilterKey, value: v, label })
     }
   }
   return out
@@ -98,12 +108,14 @@ function writeToURL(filters: Filter[]) {
   for (const k of ALLOWED) {
     sp.delete(k)
     sp.delete(LABEL_PARAM_PREFIX + k)
+    sp.delete(VIA_PARAM_PREFIX + k)
   }
   for (const f of filters) {
     sp.set(f.key, f.value)
     if (f.label && f.label !== f.value) {
       sp.set(LABEL_PARAM_PREFIX + f.key, f.label)
     }
+    if (f.via) sp.set(VIA_PARAM_PREFIX + f.key, f.via)
   }
   const qs = sp.toString()
   const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
@@ -185,12 +197,14 @@ export function setURLFilters(
   for (const k of ALLOWED) {
     sp.delete(k)
     sp.delete(LABEL_PARAM_PREFIX + k)
+    sp.delete(VIA_PARAM_PREFIX + k)
   }
   for (const f of chips) {
     sp.set(f.key, f.value)
     if (f.label && f.label !== f.value) {
       sp.set(LABEL_PARAM_PREFIX + f.key, f.label)
     }
+    if (f.via) sp.set(VIA_PARAM_PREFIX + f.key, f.via)
   }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) sp.set(k, v)
