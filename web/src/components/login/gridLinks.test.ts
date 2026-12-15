@@ -218,6 +218,25 @@ describe('createGridScene', () => {
     expect(b.calls).toEqual(a.calls)
   })
 
+  it('still: a large canvas has all its links on the first frame too', () => {
+    const want = linkTarget(GRID_LINKS, 2560, 1440)
+    expect(want).toBeGreaterThan(60)
+    const a = recorder()
+    const scene = createGridScene({ random: lcg(1), still: true })
+    scene.frame(a.g, 2560, 1440, COLORS, 0)
+    expect(a.calls.filter((c) => c.startsWith('stroke')).length).toBe(want)
+    // A redraw (a theme change) adds nothing.
+    const b = recorder()
+    scene.frame(b.g, 2560, 1440, COLORS, 0)
+    expect(b.calls).toEqual(a.calls)
+  })
+
+  it('still: a grid too small to route a link on draws without looping forever', () => {
+    const { g, calls } = recorder()
+    createGridScene({ random: lcg(1), still: true }).frame(g, 10, 10, COLORS, 0)
+    expect(calls.filter((c) => c.startsWith('stroke')).length).toBe(0)
+  })
+
   it('still: ignores the pointer and clicks', () => {
     const a = recorder()
     const scene = createGridScene({ random: lcg(1), still: true })

@@ -6,7 +6,7 @@ import { bootAuth, getAuthScreen, resetAuthSessionForTest } from './authSession'
 // and how every other request reports a 401. fetch is replaced by a
 // function that writes down each call and answers from a script.
 
-type Call = { url: string; method: string; token: string | null }
+type Call = { url: string; method: string; token: string | null; cookie: boolean }
 
 function answer(status: number, headers: Record<string, string> = {}): Response {
   return new Response(status === 200 ? '{"templates":[]}' : 'no', { status, headers })
@@ -23,6 +23,7 @@ function script(...answers: Array<Response | Error>) {
       url,
       method: init?.method ?? 'GET',
       token: new Headers(init?.headers).get('X-Auth-Token'),
+      cookie: init?.credentials !== 'omit',
     })
     const a = answers[Math.min(i++, answers.length - 1)]
     if (a instanceof Error) throw a
@@ -50,11 +51,28 @@ afterEach(() => {
 })
 
 describe('api.verifyToken', () => {
-  it('asks once, with the token in the header and nowhere in the address, and stores nothing', async () => {
+  it('asks with the token in the header and nowhere in the address, and stores nothing', async () => {
     script(answer(200))
     expect(await api.verifyToken('fls_typed')).toEqual({ kind: 'ok' })
-    expect(calls).toEqual([{ url: '/api/alerts/templates', method: 'GET', token: 'fls_typed' }])
+    // On its own first, then the way the app will send it.
+    expect(calls).toEqual([
+      { url: '/api/alerts/templates', method: 'GET', token: 'fls_typed', cookie: false },
+      { url: '/api/alerts/templates', method: 'GET', token: 'fls_typed', cookie: true },
+    ])
     expect(localStorage.getItem('flowscope:auth-token')).toBeNull()
+  })
+
+  it('judges the token without the session cookie, so a live SSO session cannot vouch for a wrong one', async () => {
+    // What the api would say: no to the token alone, yes with the cookie.
+    script(answer(401), answer(200))
+    expect(await api.verifyToken('fls_wrong')).toEqual({ kind: 'unauthorized', expired: false })
+    expect(calls).toHaveLength(1)
+    expect(calls[0].cookie).toBe(false)
+  })
+
+  it('takes a token that got in on its own even if the second look gives no verdict', async () => {
+    script(answer(200), new TypeError('Failed to fetch'))
+    expect(await api.verifyToken('fls_typed')).toEqual({ kind: 'ok' })
   })
 
   it('checks the typed token, not the one already stored', async () => {
@@ -87,16 +105,21 @@ describe('api.verifyToken', () => {
     expect(calls).toEqual([])
   })
 
-  it('clears an expired SSO cookie and tries the token once more', async () => {
-    script(answer(401, EXPIRED), answer(200), answer(200))
+  it('clears an expired SSO cookie that would get the good token refused', async () => {
+    script(answer(200), answer(401, EXPIRED), answer(200))
     expect(await api.verifyToken('fls_typed')).toEqual({ kind: 'ok' })
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'GET /api/alerts/templates',
-      'POST /auth/logout',
       'GET /api/alerts/templates',
+      'POST /auth/logout',
     ])
     // The token goes to the api's check only, never to /auth/logout.
-    expect(calls[1].token).toBeNull()
+    expect(calls[2].token).toBeNull()
+  })
+
+  it('gives no verdict when the expired cookie could not be cleared', async () => {
+    script(answer(200), answer(401, EXPIRED), answer(500))
+    expect(await api.verifyToken('fls_typed')).toEqual({ kind: 'error' })
   })
 
   it('does not change the screen: the sign-in page decides what a verdict means', async () => {
@@ -107,12 +130,32 @@ describe('api.verifyToken', () => {
   })
 })
 
+describe('setSettingsAuthToken', () => {
+  it('says so, and leaves the screen alone, when the browser will not store the token', () => {
+    bootAuth({ authOpen: false, probe: 'unauthorized', expired: false })
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => {
+        throw new DOMException('full', 'QuotaExceededError')
+      },
+      removeItem: () => {},
+    })
+    expect(setSettingsAuthToken('fls_typed')).toBe(false)
+    expect(getAuthScreen()).toBe('sign-in')
+  })
+
+  it('answers true when the token was stored', () => {
+    expect(setSettingsAuthToken('fls_typed')).toBe(true)
+    expect(localStorage.getItem('flowscope:auth-token')).toBe('fls_typed')
+  })
+})
+
 describe('api.authProbe', () => {
   it('asks with the stored token', async () => {
     setSettingsAuthToken('fls_stored')
     script(answer(200))
     expect(await api.authProbe()).toEqual({ kind: 'ok' })
-    expect(calls).toEqual([{ url: '/api/alerts/templates', method: 'GET', token: 'fls_stored' }])
+    expect(calls).toEqual([{ url: '/api/alerts/templates', method: 'GET', token: 'fls_stored', cookie: true }])
   })
 
   it('asks with no token header when none is stored', async () => {

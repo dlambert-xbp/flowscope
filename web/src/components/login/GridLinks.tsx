@@ -22,8 +22,8 @@ function readGridColors(): GridColors {
 //
 // It runs only while it is mounted (the sign-in page is showing) and
 // the page is visible. With prefers-reduced-motion it draws one still
-// picture, with the links settled, and redraws it only when the window
-// is resized or the theme changes.
+// picture, with the links settled, and redraws it only when the canvas
+// changes size or the theme changes.
 export function GridLinks() {
   const ref = useRef<HTMLCanvasElement>(null)
   const { resolved } = useTheme()
@@ -60,9 +60,16 @@ export function GridLinks() {
       const once = () => draw(0)
       once()
       redraw.current = once
+      // The canvas can change size without the window doing so (the
+      // card grows and the page with it, a scrollbar appears), so it
+      // is the canvas that is watched. draw() leaves the backing store
+      // alone when the size has not changed.
+      const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(once)
+      ro?.observe(cv)
       window.addEventListener('resize', once)
       return () => {
         redraw.current = null
+        ro?.disconnect()
         window.removeEventListener('resize', once)
       }
     }

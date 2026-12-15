@@ -244,7 +244,11 @@ export function createGridScene(opts: { random: () => number; still: boolean }):
 
       const want = linkTarget(GRID_LINKS, w, h)
       if (list.length > want) list.length = want
-      for (let n = 0; list.length < want && n < 60; n++) {
+      // A moving picture fills over a few frames. A still one is drawn
+      // once, so it places every link now; the bound is only for a grid
+      // too small to route a link on.
+      const tries = still ? want * 20 : 60
+      for (let n = 0; list.length < want && n < tries; n++) {
         const q = spawnLink(w, h, s, random, still)
         if (q) list.push(q)
       }

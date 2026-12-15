@@ -178,7 +178,8 @@ notice immediately if broken:
     A 401 to the bootstrap check shows the sign-in page and no app
     shell, after one request, not an app's worth; a wrong token shows
     the inline error and stores nothing, and an api that cannot be
-    reached is reported as that, not as a wrong token; the right token
+    reached is reported as that, not as a wrong token, and neither is a
+    right token the browser refuses to store; the right token
     shows the app at the deep link asked for without a reload, stored
     in localStorage and never in the address; "Sign in with SSO" is
     there only with `oidc_enabled`, goes to `/auth/login` (stubbed)

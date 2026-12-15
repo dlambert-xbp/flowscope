@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/dlambert-xbp/flowscope/internal/authz"
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/sessionsign"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
@@ -303,6 +305,7 @@ func TestEffectiveConfigReportsOIDCEnabled(t *testing.T) {
 	}
 	for _, tc := range cases {
 		h := &handlers{auth: tc.auth}
+		failuresBefore := testutil.ToFloat64(obs.OIDCConfigReadFailuresTotal)
 		rec := httptest.NewRecorder()
 		h.effectiveConfig(rec, httptest.NewRequest("GET", "/api/config/effective", nil))
 		if rec.Code != http.StatusOK {
@@ -314,6 +317,15 @@ func TestEffectiveConfigReportsOIDCEnabled(t *testing.T) {
 		}
 		if body["oidc_enabled"] != tc.want {
 			t.Errorf("%s: oidc_enabled = %v, want %v", tc.name, body["oidc_enabled"], tc.want)
+		}
+		// Only a config that could not be read is a failure, and it is
+		// counted: it is why the sign-in page shows no SSO button.
+		wantFailures := 0.0
+		if tc.name == "signer, config unreadable" {
+			wantFailures = 1
+		}
+		if got := testutil.ToFloat64(obs.OIDCConfigReadFailuresTotal) - failuresBefore; got != wantFailures {
+			t.Errorf("%s: oidc config read failures counted = %v, want %v", tc.name, got, wantFailures)
 		}
 	}
 }

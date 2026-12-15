@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
+  holdApp,
   bootAuth,
   credentialChanged,
   credentialEpoch,
@@ -12,7 +13,14 @@ import {
   type AuthFacts,
 } from './authSession'
 
-const BASE: AuthFacts = { authOpen: false, probe: 'unknown', worked: false, lost: false, expired: false }
+const BASE: AuthFacts = {
+  authOpen: false,
+  probe: 'unknown',
+  worked: false,
+  lost: false,
+  expired: false,
+  held: false,
+}
 
 describe('decideScreen', () => {
   it('shows the app when the bootstrap request got in', () => {
@@ -44,7 +52,8 @@ describe('decideScreen', () => {
       for (const worked of [false, true]) {
         for (const lost of [false, true]) {
           for (const expired of [false, true]) {
-            expect(decideScreen({ authOpen: true, probe, worked, lost, expired })).toBe('app')
+            expect(decideScreen({ authOpen: true, probe, worked, lost, expired, held: false })).toBe('app')
+            expect(decideScreen({ authOpen: false, probe, worked, lost, expired, held: true })).toBe('app')
           }
         }
       }
@@ -56,6 +65,36 @@ describe('decideScreen', () => {
 // that loads no config holds its defaults: auth_open false.
 describe('the auth session', () => {
   beforeEach(() => resetAuthSessionForTest())
+
+  it('keeps the app up while something is held, through a credential change and a 401', () => {
+    bootAuth({ authOpen: false, probe: 'ok', expired: false })
+    const release = holdApp()
+    // The operator saves a mis-pasted token while a minted one is on
+    // screen: the next request answers 401.
+    credentialChanged()
+    reportUnauthorized(credentialEpoch(), false)
+    expect(getAuthScreen()).toBe('app')
+    release()
+    expect(getAuthScreen()).toBe('sign-in')
+  })
+
+  it('keeps the app up until every hold is released, and a release counts once', () => {
+    bootAuth({ authOpen: false, probe: 'ok', expired: false })
+    const a = holdApp()
+    const b = holdApp()
+    reportUnauthorized(credentialEpoch(), false)
+    a()
+    a()
+    expect(getAuthScreen()).toBe('app')
+    b()
+    expect(getAuthScreen()).toBe('session-ended')
+  })
+
+  it('a hold that sees no 401 changes nothing when released', () => {
+    bootAuth({ authOpen: false, probe: 'ok', expired: false })
+    holdApp()()
+    expect(getAuthScreen()).toBe('app')
+  })
 
   it('starts on the app', () => {
     expect(getAuthScreen()).toBe('app')

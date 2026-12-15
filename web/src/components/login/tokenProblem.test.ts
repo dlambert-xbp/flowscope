@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { EMPTY_TOKEN, tokenProblem } from './tokenProblem'
+import { EMPTY_TOKEN, UNSTORED_TOKEN, tokenProblem } from './tokenProblem'
 
 describe('tokenProblem', () => {
   it('has nothing to say about a token that gets in', () => {
@@ -20,6 +20,11 @@ describe('tokenProblem', () => {
     const p = tokenProblem({ kind: 'error', status: 503 })
     expect(p?.kind).toBe('failed')
     expect(p?.message.includes('503')).toBe(true)
+  })
+
+  it('tells a token the browser would not store apart from a wrong one', () => {
+    expect(UNSTORED_TOKEN.kind).toBe('unstored')
+    expect(UNSTORED_TOKEN.message).not.toBe(tokenProblem({ kind: 'unauthorized', expired: false })?.message)
   })
 
   it('has its own wording for a form submitted empty', () => {

@@ -194,6 +194,27 @@ test('the right token shows the app at the address asked for, without a reload',
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })
 
+test('a right token the browser will not store says so and signs nobody in', async ({ page }) => {
+  await gateApi(page)
+  // This browser refuses to keep the token (storage off, or full).
+  await page.addInitScript((key) => {
+    const setItem = Storage.prototype.setItem
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (k === key) throw new DOMException('refused', 'QuotaExceededError')
+      return setItem.call(this, k, v)
+    }
+  }, TOKEN_KEY)
+  await page.goto('/')
+  await expect(page.getByTestId('signin-page')).toBeVisible()
+  await signInWithToken(page, GOOD)
+
+  await expect(page.getByTestId('signin-token-error')).toHaveAttribute('data-kind', 'unstored')
+  await expect(page.getByTestId('signin-page')).toBeVisible()
+  await expect(page.getByTestId('signin-session-ended')).toHaveCount(0)
+  await expect(page.getByTestId('tab-panel-overview')).toHaveCount(0)
+  expect(await storedToken(page)).toBeNull()
+})
+
 test('SSO is offered only when the api says it is on', async ({ page }) => {
   await gateApi(page, { oidc: false })
   await page.goto('/')
@@ -229,6 +250,8 @@ test('with SSO on, the token form is behind "Use an API token", and SSO returns 
   await page.getByTestId('signin-token-back').click()
   await expect(page.getByTestId('signin-token-input')).toHaveCount(0)
   await expect(page.getByTestId('signin-use-token')).toBeVisible()
+  // Focus follows: it was on Back, which is gone.
+  await expect(page.getByTestId('signin-use-token')).toBeFocused()
 
   // SSO: only a click goes to the identity provider, never the page by itself.
   expect(loginVisits).toBe(0)

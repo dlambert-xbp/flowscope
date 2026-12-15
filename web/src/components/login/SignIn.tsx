@@ -1,12 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { useState, useSyncExternalStore, type FormEvent } from 'react'
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react'
 import { api, setSettingsAuthToken } from '../../api'
 import { signedIn } from '../../authSession'
 import { getConfig, onConfigChange } from '../../config'
 import { stashReturnPath } from '../../lib/loginReturn'
 import { Brand } from '../ui/Brand'
 import { GridLinks } from './GridLinks'
-import { EMPTY_TOKEN, tokenProblem, type TokenProblem } from './tokenProblem'
+import { EMPTY_TOKEN, UNSTORED_TOKEN, tokenProblem, type TokenProblem } from './tokenProblem'
 
 const LABEL = 'font-mono text-[11px] uppercase tracking-[0.1em]'
 const FOCUS = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent'
@@ -26,15 +26,32 @@ export function SignIn({ ended }: { ended: boolean }) {
   // A config that arrives late (the request at boot failed) may bring
   // the SSO button with it.
   const sso = useSyncExternalStore(onConfigChange, getConfig).oidc_enabled
-  const [wantToken, setWantToken] = useState(false)
+  // With no SSO to offer, the token form is the page. Decided when the
+  // page appears and after that only by the operator: SSO turning up
+  // late adds its button above a form that is already open, and never
+  // takes the form away from someone typing in it.
+  const [showToken, setShowToken] = useState(!sso)
+  const formOpen = showToken || !sso
+  // Back was pressed: the button that replaces the form takes the
+  // focus the Back button had.
+  const [cameBack, setCameBack] = useState(false)
   const [token, setToken] = useState('')
   const [checking, setChecking] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const [problem, setProblem] = useState<TokenProblem | null>(null)
-  // With no SSO to offer, the token form is the page.
-  const showToken = wantToken || !sso
   // Read once: whether the picture behind the card moves.
   const [moving] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+
+  // The browser can bring this same page back, state and all, when the
+  // operator presses Back at the identity provider: SSO must be
+  // offered again, not left saying it is on its way.
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) setLeaving(false)
+    }
+    window.addEventListener('pageshow', onShow)
+    return () => window.removeEventListener('pageshow', onShow)
+  }, [])
 
   const startSSO = () => {
     // Render on state change: the button says so before the browser
@@ -60,15 +77,24 @@ export function SignIn({ ended }: { ended: boolean }) {
       setProblem(p)
       return
     }
+    // Every request reads the token back from storage: one that was
+    // not stored signs nobody in.
+    if (!setSettingsAuthToken(t)) {
+      setChecking(false)
+      setProblem(UNSTORED_TOKEN)
+      return
+    }
     // Nothing fetched before now was fetched with this credential.
     qc.clear()
-    setSettingsAuthToken(t)
     signedIn()
   }
 
+  // The page is at least the window's height and grows with the card
+  // (a short window, the token form open); the document scrolls, and
+  // the background, which fills this element, grows with it.
   return (
     <div
-      className="relative flex h-screen min-h-screen flex-col overflow-auto bg-ink text-text font-sans"
+      className="relative flex min-h-screen flex-col overflow-hidden bg-ink text-text font-sans"
       data-testid="signin-page"
     >
       <GridLinks />
@@ -117,10 +143,11 @@ export function SignIn({ ended }: { ended: boolean }) {
             </>
           )}
 
-          {!showToken && (
+          {!formOpen && (
             <button
               type="button"
-              onClick={() => setWantToken(true)}
+              onClick={() => setShowToken(true)}
+              autoFocus={cameBack}
               className={GHOST}
               data-testid="signin-use-token"
             >
@@ -128,7 +155,7 @@ export function SignIn({ ended }: { ended: boolean }) {
             </button>
           )}
 
-          {showToken && (
+          {formOpen && (
             <form onSubmit={submit} noValidate className="flex flex-col gap-2.5" data-testid="signin-token-form">
               <label htmlFor="signin-token" className={`${LABEL} tracking-[0.08em] text-dim`}>
                 API token
@@ -166,7 +193,8 @@ export function SignIn({ ended }: { ended: boolean }) {
                   <button
                     type="button"
                     onClick={() => {
-                      setWantToken(false)
+                      setShowToken(false)
+                      setCameBack(true)
                       setProblem(null)
                     }}
                     disabled={checking}

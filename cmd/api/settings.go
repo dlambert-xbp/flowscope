@@ -415,14 +415,16 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 // signer is wired (FLOWSCOPE_SESSION_KEY_REF) and the stored OIDC
 // config is enabled, the same two conditions authLogin checks before
 // it redirects. A config that cannot be read counts as not enabled
-// (and is logged): the sign-in page then offers the token form only,
-// which is better than a button that leads to an error page.
+// (logged, and counted in flowscope_api_oidc_config_read_failures_total):
+// the sign-in page then offers the token form only, which is better
+// than a button that leads to an error page.
 func (h *handlers) oidcLoginEnabled(ctx context.Context) bool {
 	if h.auth.signer == nil || h.auth.store == nil {
 		return false
 	}
 	c, err := h.auth.store.Get(ctx)
 	if err != nil {
+		obs.OIDCConfigReadFailuresTotal.Inc()
 		slog.Warn("effective config: read oidc config", "err", err)
 		return false
 	}

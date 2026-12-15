@@ -29,6 +29,9 @@ export type AuthFacts = {
   // The api said the OIDC session cookie has expired
   // (401 + WWW-Authenticate: oidc).
   expired: boolean
+  // Something on screen exists nowhere else and would be lost if the
+  // app were unmounted (holdApp): a newly minted token's plaintext.
+  held: boolean
 }
 
 // decideScreen is the whole decision.
@@ -40,8 +43,15 @@ export type AuthFacts = {
 // moment would lose the only credential there is. Settings says what
 // to do instead (save the token under Session token), and a reload
 // then lands on the sign-in page.
+//
+// authOpen does not outlive a credential change (credentialChanged),
+// and the same loss can happen on an api that was never open: an admin
+// mints a replacement token and mis-pastes it under Session token. So
+// the plaintext also holds the app itself, for as long as it is on
+// screen (held). The 401s are still recorded, and the sign-in page
+// appears when the hold is released.
 export function decideScreen(f: AuthFacts): AuthScreen {
-  if (f.authOpen) return 'app'
+  if (f.authOpen || f.held) return 'app'
   if (f.lost) return f.worked || f.expired ? 'session-ended' : 'sign-in'
   if (f.probe === 'unauthorized') return f.expired ? 'session-ended' : 'sign-in'
   return 'app'
@@ -53,6 +63,7 @@ const INITIAL: AuthFacts = {
   worked: false,
   lost: false,
   expired: false,
+  held: false,
 }
 
 let facts: AuthFacts = INITIAL
@@ -62,6 +73,8 @@ let screen: AuthScreen = decideScreen(facts)
 // for the old credential cannot undo a sign-in that happened while it
 // was in flight.
 let epoch = 0
+// How many holdApp calls have not been released.
+let holds = 0
 const listeners = new Set<() => void>()
 
 function set(next: AuthFacts) {
@@ -99,6 +112,7 @@ export function bootAuth(boot: { authOpen: boolean; probe: ProbeResult; expired:
     worked: boot.probe === 'ok' && !boot.authOpen,
     lost: false,
     expired: boot.expired,
+    held: holds > 0,
   })
 }
 
@@ -124,7 +138,23 @@ export function reportUnauthorized(startEpoch: number, expired: boolean) {
 // signedIn: the sign-in page verified a credential and stored it.
 export function signedIn() {
   epoch++
-  set({ authOpen: false, probe: 'ok', worked: true, lost: false, expired: false })
+  set({ authOpen: false, probe: 'ok', worked: true, lost: false, expired: false, held: holds > 0 })
+}
+
+// holdApp keeps the app on screen, whatever the api answers, until the
+// function it returns is called. For a component showing something
+// that cannot be fetched again (a minted token's plaintext): call it
+// from an effect and return the release as the cleanup.
+export function holdApp(): () => void {
+  holds++
+  set({ ...facts, held: true })
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    holds--
+    set({ ...facts, held: holds > 0 })
+  }
 }
 
 // credentialChanged: the stored token was replaced or cleared (Settings
@@ -138,6 +168,7 @@ export function credentialChanged() {
 // For tests: back to the state of a page that has just loaded.
 export function resetAuthSessionForTest() {
   epoch = 0
+  holds = 0
   facts = INITIAL
   screen = decideScreen(facts)
   listeners.clear()

@@ -976,9 +976,10 @@ const AUTH_PROBE_TIMEOUT_MS = 2500
 const AUTH_VERIFY_TIMEOUT_MS = 15_000
 
 // authCheck makes one read with the given token (null: the stored
-// one), plus the session cookie as on every request. It stores
-// nothing and reports nothing to authSession.
-async function authCheck(token: string | null, timeoutMs: number): Promise<AuthCheck> {
+// one). cookie: whether the session cookie goes with it, as it does on
+// every other request; without it the answer is about the token alone.
+// It stores nothing and reports nothing to authSession.
+async function authCheck(token: string | null, timeoutMs: number, cookie = true): Promise<AuthCheck> {
   const tok = token ?? settingsAuthToken()
   let headers: Headers
   try {
@@ -991,7 +992,7 @@ async function authCheck(token: string | null, timeoutMs: number): Promise<AuthC
     const r = await fetch(AUTH_CHECK_URL, {
       cache: 'no-store',
       headers,
-      credentials: 'same-origin',
+      credentials: cookie ? 'same-origin' : 'omit',
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (r.ok) return { kind: 'ok' }
@@ -1742,19 +1743,27 @@ export const api = {
   // in. main.tsx hands the answer to authSession.
   authProbe: (): Promise<AuthCheck> => authCheck(null, AUTH_PROBE_TIMEOUT_MS),
   // verifyToken asks whether a token typed into the sign-in page gets
-  // in, without storing it. An expired SSO cookie is refused by the api
-  // before it looks at any token, so when that is the reason the dead
-  // cookie is cleared (POST /auth/logout) and the token is tried once
-  // more.
+  // in, without storing it.
+  //
+  // The token is judged on its own first, with no session cookie: the
+  // api accepts a valid cookie before it reads any token, so with one
+  // (an SSO sign-in finished in another tab) any text at all would
+  // pass. Then once more the way the app will send it, cookie
+  // included: an expired cookie is refused by the api before it looks
+  // at the token, so a dead one is cleared (POST /auth/logout) or the
+  // app's first request would be refused in spite of the good token.
   verifyToken: async (token: string): Promise<AuthCheck> => {
-    const first = await authCheck(token, AUTH_VERIFY_TIMEOUT_MS)
-    if (first.kind !== 'unauthorized' || !first.expired) return first
+    const alone = await authCheck(token, AUTH_VERIFY_TIMEOUT_MS, false)
+    if (alone.kind !== 'ok') return alone
+    const asSent = await authCheck(token, AUTH_VERIFY_TIMEOUT_MS)
+    if (asSent.kind !== 'unauthorized' || !asSent.expired) return alone
     try {
       await api.authLogout()
     } catch {
-      return first
+      // The token is good but the dead cookie is still in the way.
+      return { kind: 'error' }
     }
-    return authCheck(token, AUTH_VERIFY_TIMEOUT_MS)
+    return alone
   },
   authLogout: async (): Promise<{ ok: boolean }> => {
     const r = await fetch('/auth/logout', {
@@ -1785,16 +1794,21 @@ export function hasSettingsAuthToken(): boolean {
   return settingsAuthToken() !== ''
 }
 
-export function setSettingsAuthToken(t: string) {
+// setSettingsAuthToken stores t as this browser's token ('' removes
+// it) and answers whether it did. false: the browser refused the write
+// (storage turned off or full) and the stored token, if any, is what
+// it was, so nothing about the credential has changed.
+export function setSettingsAuthToken(t: string): boolean {
   try {
     if (t) localStorage.setItem('flowscope:auth-token', t)
     else localStorage.removeItem('flowscope:auth-token')
   } catch {
-    /* noop */
+    return false
   }
   // Answers to requests made with the old token say nothing about the
   // new one.
   credentialChanged()
+  return true
 }
 
 async function settingsWrite<T = unknown>(
