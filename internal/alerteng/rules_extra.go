@@ -464,11 +464,20 @@ func buildErrorsRateViolation(
 // trailing hour exceed Multiplier × the trailing 7-day baseline for the
 // same hour-of-day. MinBaselineBytes guards against the "everything
 // looks anomalous because the baseline is near zero" failure mode on
-// quiet exporters.
+// quiet exporters. MinBaselineDays is how many of the previous 7 days
+// must hold the pair at this hour before there is a baseline to judge
+// against: one earlier hour is a single observation, not a baseline,
+// and a pair seen once before would alert whenever it moved more the
+// next time. Zero means the default of 3.
 type TopTalkerBaselineAnomaly struct {
-	Multiplier        float64
-	MinBaselineBytes  uint64
+	Multiplier       float64
+	MinBaselineBytes uint64
+	MinBaselineDays  int
 }
+
+// defaultMinBaselineDays is used when MinBaselineDays is unset, which
+// includes every rule instance saved before the parameter existed.
+const defaultMinBaselineDays = 3
 
 func (TopTalkerBaselineAnomaly) ID() string              { return "top_talker_baseline_anomaly" }
 func (TopTalkerBaselineAnomaly) Severity() string        { return SeverityWarning }
@@ -483,11 +492,32 @@ func (TopTalkerBaselineAnomaly) Runbook() string {
 	return "Fires when a (src,dst) pair's bytes in the last hour are more than the configured " +
 		"multiplier of the same hour-of-day baseline averaged over the last 7 days. Investigate " +
 		"the destination — could be a backup window shifting, replication topology change, or " +
-		"data exfiltration. Tune min_baseline_bytes upward if quiet exporters dominate the alert " +
-		"stream."
+		"data exfiltration. A pair is judged only once it was seen at this hour on at least " +
+		"min_baseline_days of those 7 days. Tune min_baseline_bytes upward if quiet exporters " +
+		"dominate the alert stream."
 }
 func (r TopTalkerBaselineAnomaly) DefaultParams() map[string]any {
-	return map[string]any{"multiplier": r.Multiplier, "min_baseline_bytes": r.MinBaselineBytes}
+	return map[string]any{
+		"multiplier":         r.Multiplier,
+		"min_baseline_bytes": r.MinBaselineBytes,
+		"min_baseline_days":  r.minBaselineDays(),
+	}
+}
+
+// minBaselineDays is MinBaselineDays held to 1..7, with the default
+// for an unset value.
+func (r TopTalkerBaselineAnomaly) minBaselineDays() int {
+	return clampBaselineDays(r.MinBaselineDays)
+}
+
+func clampBaselineDays(n int) int {
+	switch {
+	case n <= 0:
+		return defaultMinBaselineDays
+	case n > 7:
+		return 7
+	}
+	return n
 }
 
 func (r TopTalkerBaselineAnomaly) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
@@ -503,6 +533,7 @@ func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn drive
 	if minBaseline == 0 {
 		minBaseline = 1_000_000_000 // 1 GB
 	}
+	minDays := clampBaselineDays(paramInt(params, "min_baseline_days", r.MinBaselineDays))
 	// Compare last hour's per-pair bytes against the average bytes per
 	// (src,dst) per hour-of-day across the trailing 7 days excluding
 	// the current hour. Restricting to the same hour-of-day captures
@@ -563,11 +594,12 @@ FROM (
 )
 GROUP BY src_addr, dst_addr
 HAVING bytes_now > 0
+   AND countIf(hour_bucket < this_hour AND toHour(hour_bucket) = hod) >= ?
    AND baseline_avg >= ?
    AND toFloat64(bytes_now) >= toFloat64(baseline_avg) * ?
 ORDER BY bytes_now DESC
 LIMIT 25`
-	rows, err := conn.Query(ctx, q, minBaseline, mult)
+	rows, err := conn.Query(ctx, q, uint64(minDays), minBaseline, mult)
 	if err != nil {
 		return nil, fmt.Errorf("top_talker_baseline_anomaly: %w", err)
 	}

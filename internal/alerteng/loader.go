@@ -101,6 +101,7 @@ func applyOverride(base Rule, o settings.AlertRuleSetting, hasOverride bool) Rul
 	case TopTalkerBaselineAnomaly:
 		r.Multiplier = paramFloat64(params, "multiplier", r.Multiplier)
 		r.MinBaselineBytes = paramUint64(params, "min_baseline_bytes", r.MinBaselineBytes)
+		r.MinBaselineDays = paramInt(params, "min_baseline_days", r.MinBaselineDays)
 		if o.Severity != "" {
 			return severityWrap{Rule: r, severity: o.Severity}
 		}
@@ -221,7 +222,7 @@ func describe(r Rule) map[string]any {
 	case InterfaceErrorsRate:
 		return map[string]any{"window_seconds": x.WindowSeconds, "errors_per_min": x.ErrorsPerMin}
 	case TopTalkerBaselineAnomaly:
-		return map[string]any{"multiplier": x.Multiplier, "min_baseline_bytes": x.MinBaselineBytes}
+		return x.DefaultParams()
 	case DeviceCPUHigh:
 		return map[string]any{
 			"threshold_pct":     x.ThresholdPct,

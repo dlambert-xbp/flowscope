@@ -132,3 +132,16 @@ func TestDefaultRules_IncludesNewRules(t *testing.T) {
 		}
 	}
 }
+
+// An unset or out-of-range min_baseline_days falls back to something
+// usable: rule instances saved before the parameter existed carry none.
+func TestClampBaselineDays(t *testing.T) {
+	for in, want := range map[int]int{-1: 3, 0: 3, 1: 1, 3: 3, 7: 7, 8: 7} {
+		if got := clampBaselineDays(in); got != want {
+			t.Errorf("clampBaselineDays(%d) = %d, want %d", in, got, want)
+		}
+	}
+	if got := (TopTalkerBaselineAnomaly{}).DefaultParams()["min_baseline_days"]; got != 3 {
+		t.Errorf("default min_baseline_days = %v, want 3", got)
+	}
+}
