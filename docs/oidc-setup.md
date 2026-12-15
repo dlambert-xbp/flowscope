@@ -93,7 +93,11 @@ ciphertext — you only need to re-paste on rotation.
 1. Set **enabled** to `enabled` and save.
 2. Click **sign in with SSO**. You'll be redirected to your IdP, sign
    in there, and land back on the FlowScope dashboard with your email
-   shown in the top-right brand bar.
+   shown in the top-right brand bar. From then on the sign-in page
+   (shown whenever the api requires a credential and the browser has
+   none) offers **Sign in with SSO** as well: `/api/config/effective`
+   reports `oidc_enabled: true` once the session key is set and the
+   config is enabled.
 3. To verify: open `GET /auth/me`. A 200 with `{ "subject": "...", "email": "..." }`
    confirms the session cookie is valid.
 
@@ -108,7 +112,7 @@ migration required.
 To invalidate every outstanding session immediately, rotate
 `FLOWSCOPE_SESSION_KEY_REF` (assign a new value and restart the api).
 Every signed cookie minted under the old key fails verification and
-users hit the login redirect.
+users are returned to the sign-in page.
 
 ## 6. What this PR does NOT do (deferred)
 

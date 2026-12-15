@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -404,7 +405,30 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 	// the SPA shows its "API open" marker on that.
 	out["auth_mode"] = string(h.authz.EffectiveMode())
 	out["auth_open"] = h.authz.Open(r.Context())
+	// oidc_enabled is whether GET /auth/login would start a sign-in
+	// right now. The SPA's sign-in page offers "Sign in with SSO" on it.
+	out["oidc_enabled"] = h.oidcLoginEnabled(r.Context())
 	writeJSON(w, http.StatusOK, out)
+}
+
+// oidcLoginEnabled reports whether OIDC sign-in is usable: the session
+// signer is wired (FLOWSCOPE_SESSION_KEY_REF) and the stored OIDC
+// config is enabled, the same two conditions authLogin checks before
+// it redirects. A config that cannot be read counts as not enabled
+// (logged, and counted in flowscope_api_oidc_config_read_failures_total):
+// the sign-in page then offers the token form only, which is better
+// than a button that leads to an error page.
+func (h *handlers) oidcLoginEnabled(ctx context.Context) bool {
+	if h.auth.signer == nil || h.auth.store == nil {
+		return false
+	}
+	c, err := h.auth.store.Get(ctx)
+	if err != nil {
+		obs.OIDCConfigReadFailuresTotal.Inc()
+		slog.Warn("effective config: read oidc config", "err", err)
+		return false
+	}
+	return c != nil && c.Enabled
 }
 
 // validGeneralKey closes the set of allowed keys. New keys land here

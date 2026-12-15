@@ -3,6 +3,7 @@
 // types should be regenerated from it instead of hand-maintained.
 
 import { clock, dateTime } from './lib/time'
+import { credentialChanged, credentialEpoch, reportAuthorized, reportUnauthorized } from './authSession'
 
 export type Summary = {
   window: number // nanoseconds (Go time.Duration JSON shape)
@@ -930,32 +931,76 @@ export type AuthMe = {
   expires_at: string
 }
 
-// maybeRedirectToLogin checks the response for the Phase 2 OIDC
-// auto-redirect signal: a 401 with WWW-Authenticate: oidc. Backend
-// sets this when a session cookie was present but expired or
-// otherwise rejected by the session source. We use it as the cue to
-// send the user through /auth/login rather than leaving them on a
-// dashboard full of failed fetches.
+// sessionExpired holds for the api's "your OIDC session cookie has
+// expired" answer: a 401 with WWW-Authenticate: oidc (internal/authz).
+function sessionExpired(r: Response): boolean {
+  return r.status === 401 && (r.headers?.get('WWW-Authenticate') ?? '').toLowerCase().includes('oidc')
+}
+
+// apiFetch is fetch for every endpoint behind the api's auth gate. It
+// tells authSession how the credential fared: a 401 brings up the
+// sign-in page (there is no automatic redirect to the identity
+// provider), a success records that the credential works. The answer
+// is handed back untouched, so each caller still reads its own errors.
 //
-// Returns true if a redirect was triggered (caller should treat this
-// as a terminal state — no further parsing).
-function maybeRedirectToLogin(r: Response): boolean {
-  if (r.status !== 401) return false
-  const wa = r.headers.get('WWW-Authenticate') ?? ''
-  if (!wa.toLowerCase().includes('oidc')) return false
-  // Don't bounce if we're already on the /auth/ path or if the
-  // operator explicitly opted out (used during e2e / scripted tests).
-  if (window.location.pathname.startsWith('/auth/')) return false
-  // Stash the current URL so /auth/callback can return to it. The
-  // backend redirect lands at /, but a richer UI could read this on
-  // boot and restore the route.
+// Not for /auth/me (401 there means "no SSO session", which is normal
+// for an operator signed in with a token), /auth/logout, or the
+// sign-in checks below, which decide for themselves.
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  const epoch = credentialEpoch()
+  const r = await fetch(url, init)
+  if (r.status === 401) reportUnauthorized(epoch, sessionExpired(r))
+  else if (r.ok) reportAuthorized(epoch)
+  return r
+}
+
+// AuthCheck is the answer to "does this credential get in?".
+export type AuthCheck =
+  | { kind: 'ok' }
+  // The api refused the credential. expired: it named an expired SSO
+  // session as the reason.
+  | { kind: 'unauthorized'; expired: boolean }
+  // No verdict: the api could not be reached (no status), or answered
+  // something that is neither a yes nor a no.
+  | { kind: 'error'; status?: number }
+
+// The read the sign-in checks make. Any valid credential may read it
+// (read tier), and the api answers it from memory, so it says whether
+// the credential works even while ClickHouse is slow or down.
+const AUTH_CHECK_URL = '/api/alerts/templates'
+
+// How long the page waits, before its first paint, to learn whether it
+// may show the app; and how long a token typed into the sign-in page
+// may take to verify.
+const AUTH_PROBE_TIMEOUT_MS = 2500
+const AUTH_VERIFY_TIMEOUT_MS = 15_000
+
+// authCheck makes one read with the given token (null: the stored
+// one). cookie: whether the session cookie goes with it, as it does on
+// every other request; without it the answer is about the token alone.
+// It stores nothing and reports nothing to authSession.
+async function authCheck(token: string | null, timeoutMs: number, cookie = true): Promise<AuthCheck> {
+  const tok = token ?? settingsAuthToken()
+  let headers: Headers
   try {
-    sessionStorage.setItem('flowscope:post-login-return', window.location.pathname + window.location.search)
+    headers = new Headers(tok ? { 'X-Auth-Token': tok } : undefined)
   } catch {
-    /* noop */
+    // Text no HTTP header can carry is not a token the api issued.
+    return { kind: 'unauthorized', expired: false }
   }
-  window.location.assign('/auth/login')
-  return true
+  try {
+    const r = await fetch(AUTH_CHECK_URL, {
+      cache: 'no-store',
+      headers,
+      credentials: cookie ? 'same-origin' : 'omit',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (r.ok) return { kind: 'ok' }
+    if (r.status === 401) return { kind: 'unauthorized', expired: sessionExpired(r) }
+    return { kind: 'error', status: r.status }
+  } catch {
+    return { kind: 'error' }
+  }
 }
 
 // HttpError is what getJSON / settingsWrite reject with on a non-2xx
@@ -980,19 +1025,15 @@ async function getJSON<T>(url: string): Promise<T> {
   // unauth-bypass when no auth is configured server-side, and returns
   // 401 when it is. The caller's existing error path surfaces that.
   //
-  // Phase 2: if the backend returns 401 with WWW-Authenticate: oidc,
-  // the browser auto-redirects to /auth/login. credentials: 'same-
-  // origin' carries the session cookie when one is present.
+  // Phase 2: credentials: 'same-origin' carries the OIDC session
+  // cookie when one is present. A 401 (no credential, a wrong one, an
+  // expired session) is reported by apiFetch and brings up the sign-in
+  // page.
   const headers: Record<string, string> = {}
   const tok = settingsAuthToken()
   if (tok) headers['X-Auth-Token'] = tok
-  const r = await fetch(url, { cache: 'no-store', headers, credentials: 'same-origin' })
+  const r = await apiFetch(url, { cache: 'no-store', headers, credentials: 'same-origin' })
   if (!r.ok) {
-    if (maybeRedirectToLogin(r)) {
-      // Reject with an Error so React Query treats this as a failed
-      // request; the location.assign above will navigate away.
-      throw new HttpError(`${url} → 401 (redirecting to /auth/login)`, 401)
-    }
     throw new HttpError(`${url} → ${r.status} ${r.statusText}`, r.status)
   }
   return (await r.json()) as T
@@ -1001,7 +1042,7 @@ async function getJSON<T>(url: string): Promise<T> {
 // alertAction POSTs an alert ack or close. A failure rejects with an
 // HttpError whose message carries the server's reason.
 async function alertAction(id: string, action: 'ack' | 'close'): Promise<unknown> {
-  const r = await fetch(`/api/alerts/${encodeURIComponent(id)}/${action}`, {
+  const r = await apiFetch(`/api/alerts/${encodeURIComponent(id)}/${action}`, {
     method: 'POST',
     headers: authHeaders(false),
   })
@@ -1153,16 +1194,13 @@ export const api = {
     signal?: AbortSignal,
   ): Promise<number> => {
     const url = withFilters(`/api/flows/export/count?${timeQuery(range)}`, filters)
-    const r = await fetch(url, {
+    const r = await apiFetch(url, {
       cache: 'no-store',
       headers: authHeaders(false),
       credentials: 'same-origin',
       signal,
     })
     if (!r.ok) {
-      if (maybeRedirectToLogin(r)) {
-        throw new HttpError(`${url} → 401 (redirecting to /auth/login)`, 401)
-      }
       throw new HttpError(await errorMessage(r), r.status)
     }
     const body = (await r.json()) as { rows?: unknown }
@@ -1297,7 +1335,7 @@ export const api = {
   // and it stays hidden until someone stops ignoring it, so a device
   // that is still reporting is not refused.
   forgetDevice: async (exporter: string, opts?: { ignore?: boolean }) => {
-    const r = await fetch(`/api/devices/${encodeURIComponent(exporter)}${opts?.ignore ? '?ignore=1' : ''}`, {
+    const r = await apiFetch(`/api/devices/${encodeURIComponent(exporter)}${opts?.ignore ? '?ignore=1' : ''}`, {
       method: 'DELETE',
       headers: authHeaders(false),
     })
@@ -1326,16 +1364,13 @@ export const api = {
   // address can fail while the rest go through. A failed request
   // rejects with the server's reason.
   decideDiscovered: async (action: 'add' | 'ignore' | 'clear', exporters: string[]) => {
-    const r = await fetch(`/api/devices/discovered/${action}`, {
+    const r = await apiFetch(`/api/devices/discovered/${action}`, {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ exporters }),
       credentials: 'same-origin',
     })
     if (!r.ok) {
-      if (maybeRedirectToLogin(r)) {
-        throw new HttpError(`${action} → 401 (redirecting to /auth/login)`, 401)
-      }
       throw new HttpError(await errorMessage(r), r.status)
     }
     return (await r.json()) as DiscoveredDecision
@@ -1391,7 +1426,7 @@ export const api = {
       `/api/snmp/credentials/${encodeURIComponent(exporter)}`,
     ),
   putCredential: async (c: SNMPCredential) => {
-    const r = await fetch(
+    const r = await apiFetch(
       `/api/snmp/credentials/${encodeURIComponent(c.exporter)}`,
       {
         method: 'PUT',
@@ -1406,7 +1441,7 @@ export const api = {
     return r.json()
   },
   deleteCredential: async (exporter: string) => {
-    const r = await fetch(`/api/snmp/credentials/${encodeURIComponent(exporter)}`, {
+    const r = await apiFetch(`/api/snmp/credentials/${encodeURIComponent(exporter)}`, {
       method: 'DELETE',
       headers: authHeaders(false),
     })
@@ -1417,7 +1452,7 @@ export const api = {
     return r.json()
   },
   testCredential: async (exporter: string): Promise<SNMPTestResult> => {
-    const r = await fetch(
+    const r = await apiFetch(
       `/api/snmp/credentials/${encodeURIComponent(exporter)}/test`,
       { method: 'POST', headers: authHeaders(false) },
     )
@@ -1432,7 +1467,7 @@ export const api = {
   getProfile: (id: string) =>
     getJSON<SNMPProfile>(`/api/snmp/profiles/${encodeURIComponent(id)}`),
   createProfile: async (p: Omit<SNMPProfile, 'id'> & { id?: string }) => {
-    const r = await fetch(`/api/snmp/profiles`, {
+    const r = await apiFetch(`/api/snmp/profiles`, {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify(p),
@@ -1441,7 +1476,7 @@ export const api = {
     return r.json() as Promise<{ ok: true; id: string }>
   },
   updateProfile: async (p: SNMPProfile) => {
-    const r = await fetch(`/api/snmp/profiles/${encodeURIComponent(p.id)}`, {
+    const r = await apiFetch(`/api/snmp/profiles/${encodeURIComponent(p.id)}`, {
       method: 'PUT',
       headers: authHeaders(true),
       body: JSON.stringify(p),
@@ -1450,7 +1485,7 @@ export const api = {
     return r.json() as Promise<{ ok: true; id: string }>
   },
   deleteProfile: async (id: string) => {
-    const r = await fetch(`/api/snmp/profiles/${encodeURIComponent(id)}`, {
+    const r = await apiFetch(`/api/snmp/profiles/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: authHeaders(false),
     })
@@ -1460,7 +1495,7 @@ export const api = {
     return r.json()
   },
   createScan: async (profile_id: string, range: string) => {
-    const r = await fetch(`/api/snmp/scan`, {
+    const r = await apiFetch(`/api/snmp/scan`, {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ profile_id, range }),
@@ -1471,7 +1506,7 @@ export const api = {
   getScan: (id: string) =>
     getJSON<SNMPScan>(`/api/snmp/scan/${encodeURIComponent(id)}`),
   commitScan: async (id: string, ips: string[]) => {
-    const r = await fetch(`/api/snmp/scan/${encodeURIComponent(id)}/commit`, {
+    const r = await apiFetch(`/api/snmp/scan/${encodeURIComponent(id)}/commit`, {
       method: 'POST',
       headers: authHeaders(true),
       body: JSON.stringify({ ips }),
@@ -1480,7 +1515,7 @@ export const api = {
     return r.json() as Promise<{ ok: true; bound: string[]; skipped: string[] }>
   },
   cancelScan: async (id: string) => {
-    const r = await fetch(`/api/snmp/scan/${encodeURIComponent(id)}`, {
+    const r = await apiFetch(`/api/snmp/scan/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: authHeaders(false),
     })
@@ -1488,7 +1523,7 @@ export const api = {
     return r.json()
   },
   requestSnmpWalk: async (exporter: string) => {
-    const r = await fetch(
+    const r = await apiFetch(
       `/api/devices/${encodeURIComponent(exporter)}/snmp/walk`,
       { method: 'POST', headers: authHeaders(false) },
     )
@@ -1703,6 +1738,33 @@ export const api = {
       return null
     }
   },
+  // authProbe asks, before the first paint, whether the credential
+  // this browser holds (a stored token, a session cookie, or none) gets
+  // in. main.tsx hands the answer to authSession.
+  authProbe: (): Promise<AuthCheck> => authCheck(null, AUTH_PROBE_TIMEOUT_MS),
+  // verifyToken asks whether a token typed into the sign-in page gets
+  // in, without storing it.
+  //
+  // The token is judged on its own first, with no session cookie: the
+  // api accepts a valid cookie before it reads any token, so with one
+  // (an SSO sign-in finished in another tab) any text at all would
+  // pass. Then once more the way the app will send it, cookie
+  // included: an expired cookie is refused by the api before it looks
+  // at the token, so a dead one is cleared (POST /auth/logout) or the
+  // app's first request would be refused in spite of the good token.
+  verifyToken: async (token: string): Promise<AuthCheck> => {
+    const alone = await authCheck(token, AUTH_VERIFY_TIMEOUT_MS, false)
+    if (alone.kind !== 'ok') return alone
+    const asSent = await authCheck(token, AUTH_VERIFY_TIMEOUT_MS)
+    if (asSent.kind !== 'unauthorized' || !asSent.expired) return alone
+    try {
+      await api.authLogout()
+    } catch {
+      // The token is good but the dead cookie is still in the way.
+      return { kind: 'error' }
+    }
+    return alone
+  },
   authLogout: async (): Promise<{ ok: boolean }> => {
     const r = await fetch('/auth/logout', {
       method: 'POST',
@@ -1726,13 +1788,27 @@ function settingsAuthToken(): string {
   }
 }
 
-export function setSettingsAuthToken(t: string) {
+// hasSettingsAuthToken: whether this browser holds a token. The token
+// itself never leaves this file except in a request.
+export function hasSettingsAuthToken(): boolean {
+  return settingsAuthToken() !== ''
+}
+
+// setSettingsAuthToken stores t as this browser's token ('' removes
+// it) and answers whether it did. false: the browser refused the write
+// (storage turned off or full) and the stored token, if any, is what
+// it was, so nothing about the credential has changed.
+export function setSettingsAuthToken(t: string): boolean {
   try {
     if (t) localStorage.setItem('flowscope:auth-token', t)
     else localStorage.removeItem('flowscope:auth-token')
   } catch {
-    /* noop */
+    return false
   }
+  // Answers to requests made with the old token say nothing about the
+  // new one.
+  credentialChanged()
+  return true
 }
 
 async function settingsWrite<T = unknown>(
@@ -1744,16 +1820,13 @@ async function settingsWrite<T = unknown>(
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const tok = settingsAuthToken()
   if (tok) headers['X-Auth-Token'] = tok
-  const r = await fetch(url, {
+  const r = await apiFetch(url, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
   })
   if (!r.ok) {
-    if (maybeRedirectToLogin(r)) {
-      throw new HttpError(`${method} ${url} → 401 (redirecting to /auth/login)`, 401)
-    }
     const text = await r.text()
     throw new HttpError(`${method} ${url} → ${r.status}: ${text}`, r.status)
   }

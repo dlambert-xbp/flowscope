@@ -404,6 +404,18 @@ var (
 		},
 	)
 
+	// OIDCConfigReadFailuresTotal counts reads of the stored OIDC
+	// config, made to answer oidc_enabled in /api/config/effective,
+	// that failed. Each one is a sign-in page told that SSO is off
+	// when it may not be: the "Sign in with SSO" button is missing
+	// and this is what says why.
+	OIDCConfigReadFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_oidc_config_read_failures_total",
+			Help: "Reads of the stored OIDC config for /api/config/effective that failed; oidc_enabled was reported false, so the sign-in page did not offer SSO.",
+		},
+	)
+
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",

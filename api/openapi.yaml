@@ -439,7 +439,7 @@ paths:
     get:
       operationId: getEffectiveConfig
       tags: [settings]
-      summary: "UI bootstrap defaults (theme, time range, timezone, new-device mode) and the auth mode; no flow data."
+      summary: "UI bootstrap defaults (theme, time range, timezone, new-device mode), the auth mode and whether OIDC sign-in is on; no flow data."
       x-flowscope-scope: public
       security: []
       responses:
@@ -449,7 +449,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [default_theme, default_time_range, timezone, new_devices, auth_mode, auth_open]
+                required: [default_theme, default_time_range, timezone, new_devices, auth_mode, auth_open, oidc_enabled]
                 properties:
                   default_theme:
                     description: "Stored app setting value; \"system\" when unset."
@@ -466,6 +466,9 @@ paths:
                   auth_open:
                     type: boolean
                     description: Whether a request without a credential is let through right now (open mode and no credential configured).
+                  oidc_enabled:
+                    type: boolean
+                    description: Whether GET /auth/login would start an OIDC sign-in right now (session key configured and the stored OIDC config enabled). The sign-in page offers SSO on it.
   /api/devices:
     get:
       operationId: listDevices

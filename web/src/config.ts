@@ -23,6 +23,9 @@ export type EffectiveConfig = {
   // configured. It changes when the first API token is minted or the
   // last one is revoked or expires; the strip re-reads it (App.tsx).
   auth_open: boolean
+  // Whether GET /auth/login would start an OIDC sign-in right now. The
+  // sign-in page offers "Sign in with SSO" on it.
+  oidc_enabled: boolean
 }
 
 const DEFAULTS: EffectiveConfig = {
@@ -34,6 +37,7 @@ const DEFAULTS: EffectiveConfig = {
   // warning that may be false.
   auth_mode: 'required',
   auth_open: false,
+  oidc_enabled: false,
 }
 
 let cached: EffectiveConfig = DEFAULTS
@@ -125,10 +129,18 @@ function retry(attempt: number) {
 export async function hydrateConfig(): Promise<void> {
   if (await load(BOOT_TIMEOUT_MS)) return
   // The stored copy seeds display settings only. Whether the api is
-  // open is never taken from an old answer: the strip would warn, or
-  // stay silent, about a state that may have changed.
+  // open, and whether it offers SSO, are never taken from an old
+  // answer: the strip would warn, or stay silent, about a state that
+  // may have changed, and the sign-in page would offer a button that
+  // may lead nowhere.
   if (cached === DEFAULTS) {
-    cached = { ...DEFAULTS, ...readStored(), auth_mode: DEFAULTS.auth_mode, auth_open: DEFAULTS.auth_open }
+    cached = {
+      ...DEFAULTS,
+      ...readStored(),
+      auth_mode: DEFAULTS.auth_mode,
+      auth_open: DEFAULTS.auth_open,
+      oidc_enabled: DEFAULTS.oidc_enabled,
+    }
   }
   retry(0)
 }

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useEffect, useState } from 'react'
 import { api, fmt, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
+import { holdApp } from '../../../authSession'
 import { EFFECTIVE_CONFIG_KEY } from '../../../config'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
@@ -340,6 +341,11 @@ function CreateForm({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
 }
 
 function MintedReveal({ t, onClose }: { t: APIToken; onClose: () => void }) {
+  // The plaintext exists only here. While it is on screen the sign-in
+  // page must not replace the app, even if the api starts answering
+  // 401 (the first token on an open api, or a mis-pasted session
+  // token): it would take the only copy with it.
+  useEffect(() => holdApp(), [])
   return (
     <div className="border border-warn/40 bg-warn-wash px-4 py-4 mb-4">
       <div className="flex items-baseline gap-3 mb-3">

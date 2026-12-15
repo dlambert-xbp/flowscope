@@ -171,6 +171,25 @@ notice immediately if broken:
     long to prove the member had no flows; a note the device does not confirm is
     not shown; and the device's interface table shows which
     port-channel a port is in and a port-channel's members.
+23. The sign-in page. The stack is open, so the spec puts a gate in
+    front of it: `/api/config/effective` is stubbed to say auth is
+    required, and every other `/api/` request gets 401 unless it
+    carries the spec's token (then it goes through to the real stack).
+    A 401 to the bootstrap check shows the sign-in page and no app
+    shell, after one request, not an app's worth; a wrong token shows
+    the inline error and stores nothing, and an api that cannot be
+    reached is reported as that, not as a wrong token, and neither is a
+    right token the browser refuses to store; the right token
+    shows the app at the deep link asked for without a reload, stored
+    in localStorage and never in the address; "Sign in with SSO" is
+    there only with `oidc_enabled`, goes to `/auth/login` (stubbed)
+    only on a click, and the deep link is restored on the "/" the
+    callback returns to; an open api, stubbed and as the stack really
+    is, shows the app directly; a 401 mid-session shows the
+    session-ended line and signing in again carries on at the same
+    address; "sign out" in the header lands on the sign-in page; with
+    reduced motion the background is a still picture that ignores the
+    pointer.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
