@@ -110,6 +110,10 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		"iface_counter_samples",
 		"events",
 		"alert_events",
+		// Every alert's current state (000031), fed from alert_events by
+		// a materialized view; cleared with it so an alert can't outlive
+		// its ledger rows.
+		"alert_state_agg",
 		// SNMP inventory snapshots — the interface_* rules read from
 		// device_snmp_interfaces, so the fixture tables for those rules
 		// need a clean slate too. Added with the P2 rule integration

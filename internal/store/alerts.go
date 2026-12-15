@@ -19,7 +19,14 @@ import (
 var ErrAlertNotOpen = errors.New("store: alert is not open")
 
 // AlertStateCTE defines alert_state, the current state of every alert
-// in the alert_events ledger: one row per alert. It is the one
+// in the alert_events ledger: one row per alert. It does not read the
+// ledger itself: it merges alert_state_agg (migration 000031), which a
+// materialized view keeps from every row inserted into alert_events
+// and which holds, per alert, the aggregates the description below is
+// written in terms of. So a read costs by the number of alerts, not by
+// the number of heartbeats. A row that reaches alert_events any other
+// way than an INSERT, or leaves it other than by its TTL, is not
+// reflected here. It is the one
 // definition of alert state: the alert list, summary, detail, the
 // ack/close lookup and the alert engine's bootstrap (internal/alerteng)
 // all read it, so they cannot disagree. Use it as
@@ -76,17 +83,22 @@ var ErrAlertNotOpen = errors.New("store: alert is not open")
 // otherwise form a phantom alert made of operator rows only.
 //
 // There is no time window: an alert stays visible, acknowledged or not,
-// for as long as the ledger keeps its rows (the alert_events TTL, 90
-// days). The limit that follows: an alert that stays open longer than
-// the TTL loses its opened row and then its ack or manual close, which
-// age out while the engine's newer heartbeats remain. It then reads as
-// opened again (an expired manual close: until the engine's suppression,
-// held in memory, ends or a new leadership term reloads it as open).
+// until 90 days after its newest ledger row (the TTL of
+// alert_state_agg, the same length as the ledger's). An alert that
+// stays active longer than that usually keeps its opened row and its
+// ack or manual close, because the merged state row carries them
+// forward after the ledger has dropped the rows themselves. Usually,
+// not always: a part of alert_state_agg that has not merged for 90 days
+// expires by itself, and an ack or close held only there is lost. The
+// alert then reads as opened again (an expired manual close: until the
+// engine's suppression, held in memory, ends or a new leadership term
+// reloads it as open).
 //
 // Aliases in a ClickHouse SELECT are global to it, so an aggregate must
 // never be aliased with a column name the same SELECT reads (rule_id,
-// state, …): the inner query names its aggregates a_* and the outer
-// one renames them.
+// state, …): alert_state_agg names its stored states s_*, the inner
+// query names what it merges from them a_*, and the outer one renames
+// them.
 const AlertStateCTE = `alert_state AS (
     SELECT
         cityHash64(concat(owner, '|', scope, '|', group_key))       AS id,
@@ -113,37 +125,37 @@ const AlertStateCTE = `alert_state AS (
             arraySort(arrayFilter(x -> x > a_close_ts, a_open_tss))[1] AS a_run_opened_at
         FROM (
             SELECT
-                ` + AlertOwnerExpr + `    AS owner,
+                owner,
                 scope,
                 group_key,
-                argMaxIf(rule_id, ts, rule_id != '')                            AS a_rule_id,
-                countIf(state IN ('opened', 'closed'))                         AS a_base_rows,
-                argMaxIf(state, ts, state IN ('opened', 'closed'))             AS a_base_state,
-                argMaxIf(actor, ts, state IN ('opened', 'closed'))             AS a_base_actor,
-                maxIf(ts, state IN ('opened', 'closed'))                       AS a_base_ts,
-                countIf(state = 'acknowledged')                                AS a_acks,
-                argMaxIf(actor, ts, state = 'acknowledged')                    AS a_ack_actor,
-                maxIf(ts, state = 'acknowledged')                              AS a_ack_ts,
-                countIf(state = 'opened')                                      AS a_opens,
-                maxIf(ts, state = 'opened')                                    AS a_opened_at,
-                groupArrayIf(ts, state = 'opened')                             AS a_open_tss,
-                maxIf(ts, state = 'closed')                                    AS a_close_ts,
-                countIf(actor = 'engine' AND state != 'closed')                AS a_engine_rows,
-                argMaxIf(severity, ts, actor = 'engine' AND state != 'closed') AS a_engine_severity,
-                argMaxIf(title, ts, actor = 'engine' AND state != 'closed')    AS a_engine_title,
-                argMaxIf(body, ts, actor = 'engine' AND state != 'closed')     AS a_engine_body,
-                argMaxIf(runbook, ts, actor = 'engine' AND state != 'closed')  AS a_engine_runbook,
-                argMaxIf(labels, ts, actor = 'engine' AND state != 'closed')   AS a_engine_labels,
-                argMax(severity, ts)                                           AS a_latest_severity,
-                argMax(title, ts)                                              AS a_latest_title,
-                argMax(body, ts)                                               AS a_latest_body,
-                argMax(runbook, ts)                                            AS a_latest_runbook,
-                argMax(labels, ts)                                             AS a_latest_labels,
-                min(ts)                                                        AS a_first_ts,
-                max(ts)                                                        AS a_last_ts
-            FROM alert_events
+                argMaxIfMerge(s_rule_id)            AS a_rule_id,
+                countIfMerge(s_base_rows)           AS a_base_rows,
+                argMaxIfMerge(s_base_state)         AS a_base_state,
+                argMaxIfMerge(s_base_actor)         AS a_base_actor,
+                maxIfMerge(s_base_ts)               AS a_base_ts,
+                countIfMerge(s_acks)                AS a_acks,
+                argMaxIfMerge(s_ack_actor)          AS a_ack_actor,
+                maxIfMerge(s_ack_ts)                AS a_ack_ts,
+                countIfMerge(s_opens)               AS a_opens,
+                maxIfMerge(s_opened_at)             AS a_opened_at,
+                groupArrayIfMerge(s_open_tss)       AS a_open_tss,
+                maxIfMerge(s_close_ts)              AS a_close_ts,
+                countIfMerge(s_engine_rows)         AS a_engine_rows,
+                argMaxIfMerge(s_engine_severity)    AS a_engine_severity,
+                argMaxIfMerge(s_engine_title)       AS a_engine_title,
+                argMaxIfMerge(s_engine_body)        AS a_engine_body,
+                argMaxIfMerge(s_engine_runbook)     AS a_engine_runbook,
+                argMaxIfMerge(s_engine_labels)      AS a_engine_labels,
+                argMaxMerge(s_latest_severity)      AS a_latest_severity,
+                argMaxMerge(s_latest_title)         AS a_latest_title,
+                argMaxMerge(s_latest_body)          AS a_latest_body,
+                argMaxMerge(s_latest_runbook)       AS a_latest_runbook,
+                argMaxMerge(s_latest_labels)        AS a_latest_labels,
+                min(s_first_ts)                     AS a_first_ts,
+                max(s_last_ts)                      AS a_last_ts
+            FROM alert_state_agg
             GROUP BY owner, scope, group_key
-            HAVING countIf(actor = 'engine') > 0
+            HAVING countIfMerge(s_engine_any) > 0
         )
     )
 )`
