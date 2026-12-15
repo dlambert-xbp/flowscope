@@ -50,6 +50,13 @@ type Template interface {
 	// instance row leaves it blank.
 	DefaultSeverity() string
 
+	// DefaultClass returns what the template's findings are when the
+	// instance row leaves class blank: alertclass.Alert or
+	// alertclass.Anomaly. The table of defaults lives in
+	// internal/alertclass so the store can read it too; a template
+	// returns alertclass.Default(its ID).
+	DefaultClass() string
+
 	// Runbook returns the human-readable description shown on the
 	// alert card and in /api/alerts/templates.
 	Runbook() string

@@ -9,6 +9,7 @@ import {
 } from 'react'
 import { api, fmt } from '../api'
 import type {
+  Anomaly,
   FlowsListDir,
   FlowsListResponse,
   FlowsListSort,
@@ -25,7 +26,8 @@ import type {
 } from '../api'
 import { labelExporter, labelInterface } from '../api'
 import { useFilters, toQuery, keyLabelFor, FILTER_KEYS, type Filter, type FilterKey } from '../filters'
-import { rangeLabel, toApi, useLiveInterval, type TimeRange } from '../timeRange'
+import { rangeLabel, toApi, useLiveInterval, useTimeRange, type TimeRange } from '../timeRange'
+import { investigateRange, type AnomalyPair } from '../lib/anomalies'
 import {
   flipRedirect,
   groupLagMembers,
@@ -37,6 +39,7 @@ import {
 } from '../lib/lagMembers'
 import { ServiceLabel, useServiceName } from './ServiceLabel'
 import { LiveTail } from './LiveTail'
+import { Anomalies } from './Anomalies'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
@@ -76,17 +79,20 @@ const SORT_OPTIONS: { id: TopNSort; label: string }[] = [
   { id: 'flows', label: 'flows' },
 ]
 
-// FlowSubTab is the three views nested inside the Flows tab. Each is
-// a separate sub-page that shares the URL-synced filter chips via
-// useFilters — switching between them doesn't drop the operator's
-// narrowing.
-type FlowSubTab = 'top' | 'live' | 'investigate'
+// FlowSubTab is the views nested inside the Flows tab. Each is a
+// separate sub-page. Top-N, Live tail and Investigate share the
+// URL-synced filter chips via useFilters — switching between them
+// doesn't drop the operator's narrowing. Anomalies lists findings, not
+// flows, so it has no chips of its own; a row there hands its pair to
+// Investigate as chips.
+type FlowSubTab = 'top' | 'live' | 'investigate' | 'anomalies'
 
 const FLOW_SUBTAB_PARAM = 'fs'
 const VALID_SUBTABS: ReadonlySet<FlowSubTab> = new Set<FlowSubTab>([
   'top',
   'live',
   'investigate',
+  'anomalies',
 ])
 
 function readSubTabFromURL(): FlowSubTab {
@@ -119,12 +125,12 @@ export type FilterAPI = {
 }
 
 // Flows is the parent surface — a sub-tab bar (Top-N / Live tail /
-// Investigate) plus the active sub-view. Filter chips live at the
-// parent level so they carry across switches without remounting.
-// All three sub-views narrow by the chips. Top-N and Investigate
+// Investigate / Anomalies) plus the active sub-view. Filter chips live
+// at the parent level so they carry across switches without remounting.
+// The three flow sub-views narrow by the chips. Top-N and Investigate
 // also follow the page time range; Live tail does not — it is always
 // the newest matching flows — so its filter bar says so in place of
-// the range.
+// the range. Anomalies follows neither: it has a window of its own.
 export function Flows({
   range,
   rangeKey,
@@ -143,6 +149,23 @@ export function Flows({
     writeSubTabToURL(next)
   }, [])
   const filterApi = useFilters()
+  const { set: setPageRange } = useTimeRange()
+  // An anomaly's "investigate →": its pair becomes the only chips, the
+  // page range moves to the time of the anomaly, and Investigate opens.
+  // All of it is state set in this handler, so Investigate mounts with
+  // the chips and the range already in place.
+  const { clear: clearChips, add: addChip } = filterApi
+  const investigateAnomaly = useCallback(
+    (pair: AnomalyPair, anomaly: Anomaly, nowMs: number) => {
+      clearChips()
+      addChip({ key: 'src_addr', value: pair.src })
+      addChip({ key: 'dst_addr', value: pair.dst })
+      const at = investigateRange(anomaly, nowMs)
+      if (at) setPageRange(at)
+      setSub('investigate')
+    },
+    [clearChips, addChip, setPageRange, setSub],
+  )
   return (
     <div>
       <FlowSubTabs active={sub} onChange={setSub} />
@@ -172,6 +195,7 @@ export function Flows({
       {sub === 'investigate' && (
         <FlowsInvestigate range={range} rangeKey={rangeKey} filterApi={filterApi} />
       )}
+      {sub === 'anomalies' && <Anomalies onInvestigate={investigateAnomaly} />}
     </div>
   )
 }
@@ -188,6 +212,7 @@ function FlowSubTabs({
       <FlowSubTabBtn id="top" active={active} onChange={onChange}>Top-N</FlowSubTabBtn>
       <FlowSubTabBtn id="live" active={active} onChange={onChange}>Live tail</FlowSubTabBtn>
       <FlowSubTabBtn id="investigate" active={active} onChange={onChange}>Investigate</FlowSubTabBtn>
+      <FlowSubTabBtn id="anomalies" active={active} onChange={onChange}>Anomalies</FlowSubTabBtn>
     </div>
   )
 }

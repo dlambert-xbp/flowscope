@@ -9,6 +9,7 @@ import {
   type AlertScopeSelector,
   type AlertTemplate,
 } from '../../../api'
+import { ALERT_CLASS_LABEL, effectiveClass, type AlertClassChoice } from '../../../lib/anomalies'
 import { SectionHeader } from '../Shell'
 import {
   Banner,
@@ -177,8 +178,13 @@ function InstanceCard({
   }
 
   const sev = (instance.severity || template.default_severity) as 'critical' | 'warning' | 'info'
+  const cls = effectiveClass(instance.class, template.default_class)
   return (
-    <div className="border border-line bg-raise px-4 py-3 mb-3 flex items-start gap-4">
+    <div
+      className="border border-line bg-raise px-4 py-3 mb-3 flex items-start gap-4"
+      data-testid="alert-instance"
+      data-instance-id={instance.instance_id}
+    >
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-[13.5px] font-semibold text-text">{instance.name}</span>
@@ -186,6 +192,13 @@ function InstanceCard({
           <Tag tone={sev === 'critical' ? 'crit' : sev === 'warning' ? 'warn' : 'accent'}>
             {sev}
           </Tag>
+          {/* Only anomalies are marked: an alert is what a rule is
+              unless it says otherwise. */}
+          {cls === 'anomaly' && (
+            <span data-testid="alert-instance-class">
+              <Tag>anomaly</Tag>
+            </span>
+          )}
           {!instance.enabled && <Tag tone="warn">disabled</Tag>}
         </div>
         <div className="text-[11.5px] font-mono text-faint mt-1">
@@ -280,6 +293,8 @@ function InstanceForm({
   })
 
   const seedLocked = draft.is_seed
+  // What the template's findings are when the instance does not choose.
+  const templateClass = effectiveClass('', template.default_class)
   return (
     <EditForm
       title={mode === 'create' ? `new instance · ${template.label}` : `edit · ${initial.name}`}
@@ -324,6 +339,30 @@ function InstanceForm({
             <option value="info">info</option>
           </select>
         </Field>
+      </div>
+
+      <div className="mb-3 max-w-[80ch]">
+        <Field label="class" hint="what this rule's findings are">
+          <select
+            value={draft.class ?? ''}
+            onChange={(e) => setDraft({ ...draft, class: e.target.value as AlertClassChoice })}
+            data-testid="alert-instance-class-select"
+            className="s-input"
+          >
+            <option value="">use default ({ALERT_CLASS_LABEL[templateClass]})</option>
+            <option value="alert">
+              {ALERT_CLASS_LABEL.alert}
+              {templateClass === 'alert' ? ' (the template default)' : ''}
+            </option>
+            <option value="anomaly">
+              {ALERT_CLASS_LABEL.anomaly}
+              {templateClass === 'anomaly' ? ' (the template default)' : ''}
+            </option>
+          </select>
+        </Field>
+        <div className="mt-1 text-[12px] text-dim" data-testid="alert-instance-class-help">
+          Anomalies are listed under Flows → Anomalies, do not appear in Alerts and do not notify.
+        </div>
       </div>
 
       {!seedLocked && (supportsExporter || supportsInterface || supportsBGPPeer) && (
@@ -484,6 +523,7 @@ function blankInstance(template: AlertTemplate): AlertRuleInstance {
     name: '',
     enabled: true,
     severity: '',
+    class: '',
     scope: {},
     params: { ...template.default_params },
     runbook: '',

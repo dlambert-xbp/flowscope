@@ -32,6 +32,7 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 │   ├── settings/                 # Typed accessors for the settings tables
 │   ├── snmpx/                    # gosnmp wrapper, scheduler, encrypted credential store
 │   ├── alerteng/                 # Rule evaluation, templates and instances
+│   ├── alertclass/               # Alert or anomaly: each template's default class
 │   ├── notifier/                 # Webhook dispatcher and formatters
 │   ├── leaderlease/              # ClickHouse-backed leader lease used by alert
 │   ├── authz/                    # X-Auth-Token / session middleware
@@ -184,6 +185,17 @@ A device usually reports a port-channel member's flows under the port-channel's 
 
 The device inventory endpoint returns `lag_ifindex`, `lag_name` and, for a port-channel, `lag_members`. Investigate's interface picker never hides or disables a member: one proven to have no flows of its own in the chosen direction is swapped for its port-channel, with a one-line note and a way back to the member (`_via_<key>` in the URL). The decision is a pure function in `web/src/lib/lagMembers.ts`. Interface rates are unaffected: a member's chart still comes from its own counters.
 
+### Which alerts are anomalies
+
+A rule's findings are alerts or anomalies. An alert needs someone to act: it is in the Alerts tab, in its counts, on the header badge and the Overview rail, and it is sent to the notification channels. An anomaly is worth a look while troubleshooting and nothing more: it is listed under Flows → Anomalies and nowhere else, and it notifies nobody. Both are evaluated the same way by the one engine and kept in the same ledger (`alert_events`) for the same 90 days.
+
+The class belongs to the rule instance. Each template has a default (`internal/alertclass`, the one table: only `top_talker_baseline_anomaly` is an anomaly), and an instance may choose the other in `alert_rule_instances.class` (`''` = the template's default; migration 000032). `store.SQLAnomalyOwner` is the **single definition** of an alert that is an anomaly right now: it reads the class from the newest version of the owner's instance row (a deleted instance's tombstone included), else the template's default, and for an owner with no instance row the default of the alert's `rule_id`. `/api/alerts` and `/api/alerts/summary` leave out what it matches, `/api/anomalies` is what it matches, and the notifier does not send what it matches; anything new that lists, counts or sends alerts must use it too.
+
+- **Resolved when read, not stored on the alert.** Changing an instance's class moves everything it has fired, open or closed. A rule moved to anomaly while one of its alerts is open sends no close for it.
+- **The notifier still reads past anomalies.** Their transitions take part in choosing how far a batch reads, so the cursor moves over them; they are just not handed to a channel. That is intended, so nothing counts it.
+- **Every writer of `alert_rule_instances` names `class`.** The table is a ReplacingMergeTree written whole, so a column left out goes back to its default. The api keeps the stored class when an update leaves it out.
+- **API.** `GET /api/anomalies?hours=&limit=&offset=` (hours 1..2160, default 24; newest opened first, open or closed, with `active`, `ended_at`, the total and the server time). `GET /api/alerts/{id}` and its ack and close take an anomaly's id. Instances carry `class` (the choice), `class_default` and `class_effective`; templates carry `default_class`.
+
 ### NetFlow v9 / IPFIX templates
 
 Templates are stored per ingest replica in `internal/netflow.TemplateCache`, keyed by `(exporter, source_id, template_id)`. Data flowsets that arrive before their template is seen are dropped and the `flowscope_template_cache_misses_total` counter increments. The 5-tuple-hashed UDP load balancer ensures a given exporter consistently lands on the same replica, so template state is reliably colocated with data records from that exporter. Field IDs FlowScope cares about are listed in `internal/netflow/v9.go`; unknown fields are skipped by declared length.
@@ -216,6 +228,7 @@ Key endpoints (full list in `cmd/api/main.go`):
 - `GET /api/flows/export.csv` — the Investigate rows as CSV, streamed from ClickHouse with no row limit (`limit=N` optional). The headers go out with the first row or after 20 s, whichever is first, so a client is not left with no response while a large sort runs; a failure after that drops the connection and counts in `flowscope_flow_export_aborted_total{reason}`. The query's sort may spill up to 8 GiB to ClickHouse's disk (`store.FlowsExportMaxSpillBytes`) and fails past that. `GET /api/flows/export/count` says how many rows it would hold. The SPA starts it as a form `POST` so the browser saves the file itself
 - `GET /api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` — bucketed ingress/egress; response carries `"source"`, always `"counters"` today (`"gnmi"` and the `"flows"` fallback are not implemented)
 - `GET /api/alerts`, `POST /api/alerts/{id}/ack`, `POST /api/alerts/{id}/close`
+- `GET /api/anomalies?hours=N` — the anomaly-class alerts, which `/api/alerts` leaves out
 - `WS  /api/stream` — Overview metrics + live flow tail. Planned, not registered: the SPA polls (issue #84)
 
 Most accept `?exporter=<ip>` for filtering; flows + timeseries also accept `?ifindex=<n>`.

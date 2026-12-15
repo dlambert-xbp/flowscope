@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 	"github.com/dlambert-xbp/flowscope/internal/alerteng"
 	"github.com/dlambert-xbp/flowscope/internal/audit"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
@@ -45,6 +48,7 @@ func (h *handlers) listAlertTemplates(w http.ResponseWriter, r *http.Request) {
 			"params":           spec,
 			"default_params":   t.DefaultParams(),
 			"default_severity": t.DefaultSeverity(),
+			"default_class":    t.DefaultClass(),
 			"scope_kinds":      kindStrs,
 		})
 	}
@@ -83,7 +87,54 @@ func (h *handlers) listAlertInstances(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "count": len(rows)})
+	views := make([]alertInstanceView, 0, len(rows))
+	for i := range rows {
+		views = append(views, viewAlertInstance(&rows[i]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": views, "count": len(views)})
+}
+
+// alertInstanceView is a rule instance as the api returns it: the
+// stored row, plus the class of its template and the class in force.
+// The stored class is the operator's choice and is empty when they
+// made none, so a client that sends back what it read does not turn
+// "the template's default" into a choice.
+type alertInstanceView struct {
+	settings.AlertRuleInstance
+	ClassDefault   string `json:"class_default"`
+	ClassEffective string `json:"class_effective"`
+}
+
+func viewAlertInstance(in *settings.AlertRuleInstance) alertInstanceView {
+	return alertInstanceView{
+		AlertRuleInstance: *in,
+		ClassDefault:      alertclass.Default(in.TemplateID),
+		ClassEffective:    alertclass.Effective(in.Class, in.TemplateID),
+	}
+}
+
+// alertInstanceBody is the request body of a create or update. Class
+// is a pointer, and hides the embedded field of the same JSON name, so
+// a body without "class" can be told from one that sets it to "".
+type alertInstanceBody struct {
+	settings.AlertRuleInstance
+	Class *string `json:"class"`
+}
+
+// instanceClass returns the class to store for a request body: the one
+// it names, or stored when it names none. An update from a client that
+// does not know about classes must not put an anomaly rule back among
+// the alerts (the row is written whole, so a class left out would be
+// stored as empty). For a create, stored is "".
+func instanceClass(body *string, stored string) (string, error) {
+	if body == nil {
+		return stored, nil
+	}
+	class := strings.TrimSpace(*body)
+	if !alertclass.ValidOverride(class) {
+		return "", fmt.Errorf("class must be %q, %q or empty (the template's default)", alertclass.Alert, alertclass.Anomaly)
+	}
+	return class, nil
 }
 
 // getAlertInstance returns a single instance by id. 404 when absent.
@@ -104,7 +155,7 @@ func (h *handlers) getAlertInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, row)
+	writeJSON(w, http.StatusOK, viewAlertInstance(row))
 }
 
 // createAlertInstance binds a template to a scope + params + severity.
@@ -117,11 +168,18 @@ func (h *handlers) createAlertInstance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "settings store unavailable")
 		return
 	}
-	var in settings.AlertRuleInstance
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	var body alertInstanceBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
+	in := body.AlertRuleInstance
+	class, err := instanceClass(body.Class, "")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	in.Class = class
 	if !knownTemplate(in.TemplateID) {
 		writeError(w, http.StatusBadRequest, "unknown template_id")
 		return
@@ -137,7 +195,7 @@ func (h *handlers) createAlertInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, audit.ActionCreate, audit.ResourceAlertRuleSetting, saved.InstanceID, nil, saved)
-	writeJSON(w, http.StatusCreated, saved)
+	writeJSON(w, http.StatusCreated, viewAlertInstance(saved))
 }
 
 // updateAlertInstance edits an existing instance. The update preserves
@@ -152,11 +210,12 @@ func (h *handlers) updateAlertInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "id")
-	var in settings.AlertRuleInstance
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	var body alertInstanceBody
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
+	in := body.AlertRuleInstance
 	in.InstanceID = id
 	before, err := h.settings.store.AlertInstances.Get(r.Context(), id)
 	if err != nil {
@@ -165,6 +224,10 @@ func (h *handlers) updateAlertInstance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if in.Class, err = instanceClass(body.Class, before.Class); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if before.IsSeed {
@@ -180,7 +243,7 @@ func (h *handlers) updateAlertInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, audit.ActionUpdate, audit.ResourceAlertRuleSetting, saved.InstanceID, before, saved)
-	writeJSON(w, http.StatusOK, saved)
+	writeJSON(w, http.StatusOK, viewAlertInstance(saved))
 }
 
 // deleteAlertInstance soft-deletes via tombstone in the store. The

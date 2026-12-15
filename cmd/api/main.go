@@ -323,6 +323,7 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 		r.Get("/api/alerts/instances", h.listAlertInstances)
 		r.Get("/api/alerts/instances/{id}", h.getAlertInstance)
 		r.Get("/api/alerts/{id}", h.alertDetail)
+		r.Get("/api/anomalies", h.anomalies)
 		// Alert ack/close are POSTs but treated as read-tier
 		// mutations — they flip alert state for the operator
 		// viewing the dashboard, they don't change auth or

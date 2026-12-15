@@ -10,6 +10,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/google/uuid"
+
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 )
 
 // AlertInstancesStore is the per-resource interface for the
@@ -60,7 +62,7 @@ func (s *chAlertInstancesStore) List(ctx context.Context) ([]AlertRuleInstance, 
 	const q = `
 SELECT instance_id, template_id, name, enabled, severity,
        scope_json, params_json, runbook, channels,
-       is_seed, created_at, updated_at, updated_by
+       is_seed, created_at, updated_at, updated_by, class
 FROM alert_rule_instances FINAL
 WHERE updated_by != '__deleted__'
 ORDER BY template_id, is_seed DESC, name`
@@ -75,7 +77,7 @@ func (s *chAlertInstancesStore) ListByTemplate(ctx context.Context, templateID s
 	const q = `
 SELECT instance_id, template_id, name, enabled, severity,
        scope_json, params_json, runbook, channels,
-       is_seed, created_at, updated_at, updated_by
+       is_seed, created_at, updated_at, updated_by, class
 FROM alert_rule_instances FINAL
 WHERE template_id = ? AND updated_by != '__deleted__'
 ORDER BY is_seed DESC, name`
@@ -95,7 +97,7 @@ func (s *chAlertInstancesStore) Get(ctx context.Context, instanceID string) (*Al
 	const q = `
 SELECT instance_id, template_id, name, enabled, severity,
        scope_json, params_json, runbook, channels,
-       is_seed, created_at, updated_at, updated_by
+       is_seed, created_at, updated_at, updated_by, class
 FROM alert_rule_instances FINAL
 WHERE instance_id = ? AND updated_by != '__deleted__'`
 	row := s.conn.QueryRow(ctx, q, instanceID)
@@ -119,6 +121,9 @@ func (s *chAlertInstancesStore) Create(ctx context.Context, in AlertRuleInstance
 	if IsSeedID(in.InstanceID) && !in.IsSeed {
 		return nil, fmt.Errorf("alert_rule_instances: 'seed_' id prefix is reserved for is_seed=true rows")
 	}
+	if !alertclass.ValidOverride(in.Class) {
+		return nil, errInvalidClass(in.Class)
+	}
 	now := time.Now().UTC()
 	in.CreatedAt = now
 	in.UpdatedAt = now
@@ -132,6 +137,9 @@ func (s *chAlertInstancesStore) Create(ctx context.Context, in AlertRuleInstance
 func (s *chAlertInstancesStore) Update(ctx context.Context, in AlertRuleInstance, actor string) (*AlertRuleInstance, error) {
 	if in.InstanceID == "" {
 		return nil, fmt.Errorf("alert_rule_instances: instance_id required")
+	}
+	if !alertclass.ValidOverride(in.Class) {
+		return nil, errInvalidClass(in.Class)
 	}
 	cur, err := s.Get(ctx, in.InstanceID)
 	if err != nil {
@@ -200,6 +208,18 @@ func (s *chAlertInstancesStore) EnsureSeed(ctx context.Context, templateID, name
 	return &in, nil
 }
 
+// errInvalidClass is returned for a class that is not "", alert or
+// anomaly. Such a value must never be stored: the queries that split
+// anomalies from alerts would read it as the template's default while
+// the editor showed something else.
+func errInvalidClass(class string) error {
+	return fmt.Errorf("alert_rule_instances: class %q is not %q, %q or empty (the template's default)",
+		class, alertclass.Alert, alertclass.Anomaly)
+}
+
+// upsert writes the whole row. The table is a ReplacingMergeTree, so
+// every column the row has must be named here: one left out would go
+// back to its default on every edit.
 func (s *chAlertInstancesStore) upsert(ctx context.Context, in AlertRuleInstance) error {
 	enabled := uint8(0)
 	if in.Enabled {
@@ -231,12 +251,12 @@ func (s *chAlertInstancesStore) upsert(ctx context.Context, in AlertRuleInstance
 INSERT INTO alert_rule_instances
    (instance_id, template_id, name, enabled, severity,
     scope_json, params_json, runbook, channels,
-    is_seed, created_at, updated_at, updated_by)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    is_seed, created_at, updated_at, updated_by, class)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if err := s.conn.Exec(ctx, ins,
 		in.InstanceID, in.TemplateID, in.Name, enabled, in.Severity,
 		string(scopeJSON), string(paramsJSON), in.Runbook, string(channelsJSON),
-		isSeed, in.CreatedAt, in.UpdatedAt, in.UpdatedBy,
+		isSeed, in.CreatedAt, in.UpdatedAt, in.UpdatedBy, in.Class,
 	); err != nil {
 		return fmt.Errorf("alert_rule_instances: insert: %w", err)
 	}
@@ -276,7 +296,7 @@ func scanInstance(r rowScanner) (*AlertRuleInstance, error) {
 	if err := r.Scan(
 		&out.InstanceID, &out.TemplateID, &out.Name, &enabled, &out.Severity,
 		&scopeJSON, &paramsJSON, &out.Runbook, &channelsJSON,
-		&isSeed, &out.CreatedAt, &out.UpdatedAt, &out.UpdatedBy,
+		&isSeed, &out.CreatedAt, &out.UpdatedAt, &out.UpdatedBy, &out.Class,
 	); err != nil {
 		if err.Error() == "sql: no rows in result set" {
 			return nil, ErrNotFound

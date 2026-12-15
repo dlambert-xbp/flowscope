@@ -68,7 +68,7 @@ FlowScope collects **NetFlow v5/v9, IPFIX and sFlow v5** from your switches and 
 |---|---|---|
 | `exporter_silent` | critical | An exporter stops sending flows |
 | `heavy_talker` | warning | A host exceeds a byte threshold in a window |
-| `top_talker_baseline_anomaly` | warning | A top talker deviates from its trailing baseline |
+| `top_talker_baseline_anomaly` | warning | A top talker deviates from its trailing baseline. An anomaly by default: listed under Flows → Anomalies, not in Alerts, and not notified (any rule can be switched either way in Settings) |
 | `bgp_neighbor_down` | critical | A BGP session leaves Established |
 | `device_unreachable` | critical | A device stops answering SNMP |
 | `device_cpu_high` | warning | CPU above threshold |
@@ -292,7 +292,7 @@ Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and fl
 | Devices | `GET /api/devices` · `/api/devices/{exporter}` · `…/{inventory,bgp,neighbors,resources}` · `POST …/snmp/walk` · `GET /api/topology` |
 | Interfaces | `GET /api/interfaces` · `/api/interfaces/{exporter}/{ifindex}/timeseries?seconds=N` |
 | Search | `GET /api/search?q=<text>&limit=N` (devices by name or address, interfaces by name or description; per-group limit, default 8, max 25) |
-| Alerts | `GET /api/alerts` · `/api/alerts/summary` · `POST /api/alerts/{id}/{ack,close}` · CRUD + preview on `/api/alerts/instances` · `/api/alerts/templates` |
+| Alerts | `GET /api/alerts` · `/api/alerts/summary` (both without anomalies) · `GET /api/anomalies?hours=N` (the alerts whose rule has the class anomaly: listed under Flows → Anomalies, never notified) · `POST /api/alerts/{id}/{ack,close}` · CRUD + preview on `/api/alerts/instances` · `/api/alerts/templates` |
 | SNMP | Credentials (`/api/snmp/credentials/{exporter}`, `…/test`), profiles (`/api/snmp/profiles`), discovery (`/api/snmp/scan`, `…/{id}/commit`) |
 | Services | `/api/services/{library,lookup,custom}` |
 | Settings | `/api/settings/{general,advanced,alert-rules,tokens,oidc,audit}` · `/api/settings/exporters/allowlist` · `/api/settings/integrations/webhooks` · `GET /api/config/effective` |

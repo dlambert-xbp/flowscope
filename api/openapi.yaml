@@ -61,6 +61,7 @@ paths:
       operationId: listAlerts
       tags: [alerts]
       summary: "Current alerts, optionally in one state."
+      description: "Anomalies (alerts whose rule instance has the class anomaly) are left out; /api/anomalies lists them."
       x-flowscope-scope: read
       parameters:
         - name: state
@@ -301,6 +302,7 @@ paths:
       operationId: getAlertSummary
       tags: [alerts]
       summary: Alert counts per bucket for the Alerts tab.
+      description: "Counted the way /api/alerts lists: anomalies are left out."
       x-flowscope-scope: read
       responses:
         "200":
@@ -433,6 +435,69 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/anomalies:
+    get:
+      operationId: listAnomalies
+      tags: [alerts]
+      summary: "Anomalies that opened or were active in the trailing hours, newest opened first, open or closed."
+      description: "An anomaly is an alert whose rule instance has the class anomaly, by its own choice or by its template's default. Anomalies are left out of /api/alerts and /api/alerts/summary and are not sent to notification channels; /api/alerts/{id} and its ack and close still take an anomaly's id."
+      x-flowscope-scope: read
+      parameters:
+        - name: hours
+          in: query
+          description: "How far back to look; outside 1..2160 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 2160
+            default: 24
+        - name: limit
+          in: query
+          description: "Page size; outside 1..500 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: offset
+          in: query
+          description: Rows to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [anomalies, total, hours, server_time]
+                properties:
+                  anomalies:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Anomaly"
+                  total:
+                    type: integer
+                    format: int64
+                    description: Anomalies in the window, whatever the page.
+                  hours:
+                    type: integer
+                    description: The window that was read.
+                  server_time:
+                    type: string
+                    format: date-time
+                    description: "ClickHouse's clock, to age opened_at and ended_at against."
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
   /api/config/effective:
@@ -3893,6 +3958,22 @@ components:
         first_opened_at:
           type: string
           format: date-time
+    Anomaly:
+      description: "An anomaly-class alert as /api/anomalies lists it: the alert, whether its condition still holds, and when it stopped."
+      x-go-type: internal/store.Anomaly
+      allOf:
+        - $ref: "#/components/schemas/Alert"
+        - type: object
+          required: [active, ended_at]
+          properties:
+            active:
+              type: boolean
+              description: True while state is opened or acknowledged.
+            ended_at:
+              type: string
+              format: date-time
+              nullable: true
+              description: "When a closed anomaly was closed; null while it is active."
     AlertDetail:
       type: object
       x-go-type: internal/store.AlertDetail
@@ -3935,7 +4016,7 @@ components:
     AlertRuleInstance:
       type: object
       x-go-type: internal/settings.AlertRuleInstance
-      required: [instance_id, template_id, name, enabled, scope, is_seed, created_at, updated_at]
+      required: [instance_id, template_id, name, enabled, class, class_default, class_effective, scope, is_seed, created_at, updated_at]
       properties:
         instance_id:
           type: string
@@ -3947,6 +4028,18 @@ components:
           type: boolean
         severity:
           type: string
+        class:
+          type: string
+          enum: ["", alert, anomaly]
+          description: "The class chosen for this instance; empty leaves it to the template (class_default)."
+        class_default:
+          type: string
+          enum: [alert, anomaly]
+          description: "The template's class."
+        class_effective:
+          type: string
+          enum: [alert, anomaly]
+          description: "The class in force: class, or class_default when class is empty. Anomalies are listed by /api/anomalies, left out of /api/alerts and not notified."
         scope:
           $ref: "#/components/schemas/ScopeSelector"
         params:
@@ -3970,7 +4063,7 @@ components:
           type: string
     AlertRuleInstanceInput:
       type: object
-      description: "Request body form of AlertRuleInstance: the same properties, none required by the decoder. instance_id is taken from the path on update; is_seed is never set by a create."
+      description: "Request body form of AlertRuleInstance: the same properties, none required by the decoder. instance_id is taken from the path on update; is_seed is never set by a create. class is alert, anomaly or empty (the template's default), anything else is a 400; an update that leaves class out keeps the stored one. class_default and class_effective are ignored."
       properties:
         instance_id:
           type: string
@@ -3982,6 +4075,9 @@ components:
           type: boolean
         severity:
           type: string
+        class:
+          type: string
+          enum: ["", alert, anomaly]
         scope:
           $ref: "#/components/schemas/ScopeSelector"
         params:
@@ -4090,7 +4186,7 @@ components:
           format: int64
     AlertTemplate:
       type: object
-      required: [template_id, label, description, runbook, params, default_params, default_severity, scope_kinds]
+      required: [template_id, label, description, runbook, params, default_params, default_severity, default_class, scope_kinds]
       properties:
         template_id:
           type: string
@@ -4109,6 +4205,10 @@ components:
           additionalProperties: true
         default_severity:
           type: string
+        default_class:
+          type: string
+          enum: [alert, anomaly]
+          description: "What an instance of the template fires when it does not choose a class."
         scope_kinds:
           type: array
           items:
