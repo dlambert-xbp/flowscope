@@ -188,7 +188,7 @@ FROM api_tokens FINAL WHERE token_prefix = ? AND revoked_at = toDateTime64(0, 3,
 			&t.CreatedAt, &t.CreatedBy, &t.LastUsedAt, &t.ExpiresAt, &t.RevokedAt); err != nil {
 			return nil, fmt.Errorf("api_tokens: verify scan: %w", err)
 		}
-		if !t.ExpiresAt.IsZero() && time.Now().After(t.ExpiresAt) {
+		if tokenExpired(t.ExpiresAt, time.Now()) {
 			continue
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(plaintext)); err == nil {
@@ -196,6 +196,19 @@ FROM api_tokens FINAL WHERE token_prefix = ? AND revoked_at = toDateTime64(0, 3,
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// tokenExpired reports whether a token with this expires_at has
+// expired at now. "No expiry" is stored as the column's default, the
+// Unix epoch, which ClickHouse hands back as 1970-01-01 and not as
+// Go's zero time: a check for IsZero alone took every token without
+// an expiry for one that expired in 1970, so no minted token was ever
+// accepted. CountActive below reads the same sentinel in SQL.
+func tokenExpired(expiresAt, now time.Time) bool {
+	if expiresAt.IsZero() || expiresAt.Unix() <= 0 {
+		return false
+	}
+	return now.After(expiresAt)
 }
 
 // CountActive returns the count of api_tokens rows whose revoked_at is
