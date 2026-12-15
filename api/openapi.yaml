@@ -439,7 +439,7 @@ paths:
     get:
       operationId: getEffectiveConfig
       tags: [settings]
-      summary: "UI bootstrap defaults (theme, time range, timezone, new-device mode); no flow data."
+      summary: "UI bootstrap defaults (theme, time range, timezone, new-device mode) and the auth mode; no flow data."
       x-flowscope-scope: public
       security: []
       responses:
@@ -449,7 +449,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [default_theme, default_time_range, timezone, new_devices]
+                required: [default_theme, default_time_range, timezone, new_devices, auth_mode, auth_open]
                 properties:
                   default_theme:
                     description: "Stored app setting value; \"system\" when unset."
@@ -459,6 +459,13 @@ paths:
                     description: "Stored app setting value; \"UTC\" when unset."
                   new_devices:
                     description: "\"auto\" or \"approval\"; \"auto\" when unset."
+                  auth_mode:
+                    type: string
+                    enum: [required, open]
+                    description: FLOWSCOPE_AUTH_MODE as the api runs it.
+                  auth_open:
+                    type: boolean
+                    description: Whether a request without a credential is let through right now (open mode and no credential configured).
   /api/devices:
     get:
       operationId: listDevices
