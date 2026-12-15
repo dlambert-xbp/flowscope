@@ -18,7 +18,7 @@ example the VM from [`deploy/infra/`](../../infra)).
 | `api` | Deployment, HorizontalPodAutoscaler (2 to 6 replicas on CPU), PodDisruptionBudget | `-api` (ClusterIP 8080, also serves `/metrics`) | |
 | `alert` | Deployment, 1 replica | `-alert-metrics` (ClusterIP 9101) | Leader-elected through a ClickHouse lease; no HPA |
 | `snmp` | Deployment, 1 replica | `-snmp-metrics` (ClusterIP 9102) | Must stay at 1 replica, see below |
-| `web` | Deployment, 2 replicas, ConfigMap with the nginx site config | `-web` (ClusterIP 80) | Proxies `/api`, `/auth`, `/healthz`, `/metrics` to `-api` |
+| `web` | Deployment, 2 replicas, ConfigMap with the nginx site config | `-web` (ClusterIP 80) | Proxies `/api`, `/auth`, `/healthz`, `/healthcheck`, `/metrics` to `-api`. Point an ingress or load balancer health probe at `/healthcheck` |
 
 Service names are prefixed with the release's full name: a release called
 `flowscope` gets `flowscope-api`, `flowscope-web` and so on.
@@ -205,6 +205,7 @@ helm install flowscope deploy/helm/flowscope \
 kubectl get pods,svc,pdb,hpa
 kubectl port-forward svc/flowscope-web 8081:80 &
 curl -fsS http://127.0.0.1:8081/healthz        # answered by api, through web
+curl -fsS http://127.0.0.1:8081/healthcheck    # the same, at the path for an ingress probe
 curl -fsS http://127.0.0.1:8081/ | head -n 5   # the SPA's index.html
 
 kind delete cluster --name flowscope

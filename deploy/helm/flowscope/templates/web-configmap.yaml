@@ -49,5 +49,8 @@ data:
         }
         location /auth/    { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         location /healthz  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
+        # The health check for a load balancer or ingress in front of
+        # the site: 200 means nginx and the api both answered.
+        location = /healthcheck { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         location /metrics  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
     }

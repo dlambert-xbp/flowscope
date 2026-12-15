@@ -254,6 +254,11 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 	// /healthz is the k8s liveness probe — never gated. Same for the
 	// static dashboard mount and the /metrics scrape endpoint below.
 	r.Get("/healthz", h.health)
+	// /healthcheck is the same answer under the path a load balancer or
+	// ingress is pointed at. Through web it says that both web and api
+	// are answering; it does not query ClickHouse, so a slow or down
+	// database does not take the sign-in page out of rotation.
+	r.Get("/healthcheck", h.health)
 
 	// /api/config/effective is the unauthenticated bootstrap call the
 	// SPA makes before it has a chance to attach the X-Auth-Token

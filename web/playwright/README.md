@@ -203,7 +203,8 @@ notice immediately if broken:
     and a nested path are each answered 404 and show "No such page"
     with the path, not the dashboard, and ask the api for nothing; the
     link goes to `/`; `/?tab=devices` is still answered 200 with the
-    app.
+    app; `/healthcheck` is answered 200 with `status: ok` as JSON, and
+    `/healthcheck/x` 404.
 25. The page fits the window (`25-page-fits-window.spec.ts`): at 1280
     and at 1100 pixels wide the tab panel is as wide as the window, not
     wider, and the account group at the right end of the header is

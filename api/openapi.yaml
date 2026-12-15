@@ -3437,6 +3437,31 @@ paths:
                   time:
                     type: string
                     format: date-time
+  /healthcheck:
+    get:
+      operationId: getHealthcheck
+      tags: [health]
+      summary: "Health check for a load balancer or ingress; the same answer as /healthz. Does not query ClickHouse."
+      x-flowscope-scope: public
+      security: []
+      responses:
+        "200":
+          description: The api process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, time]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  service:
+                    type: string
+                    enum: [flowscope-api]
+                  time:
+                    type: string
+                    format: date-time
   /metrics:
     get:
       operationId: getMetrics

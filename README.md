@@ -286,7 +286,7 @@ Every endpoint returns JSON. Most read endpoints accept `?exporter=<ip>`, and fl
 
 | Group | Endpoints |
 |---|---|
-| Summary & health | `GET /api/summary` · `/api/health/{ingest,storage,exporters,streams}` · `/healthz` |
+| Summary & health | `GET /api/summary` · `/api/health/{ingest,storage,exporters,streams}` · `/healthz` · `/healthcheck` (for a load balancer or ingress probe: 200 with `{"status":"ok"}` when web and api are both answering; needs no sign-in and does not query ClickHouse) |
 | Flows | `GET /api/flows/{recent,list,timeseries,flags-timeseries}` · `GET /api/flows/export.csv` (every matching row as CSV, streamed; no row limit unless `limit=N` is given) · `GET /api/flows/export/count` (how many rows that is) |
 | Top-N | `GET /api/top/{talkers,services,protocols,conversations,interfaces,asn}` |
 | Devices | `GET /api/devices` · `/api/devices/{exporter}` · `…/{inventory,bgp,neighbors,resources}` · `POST …/snmp/walk` · `GET /api/topology` |

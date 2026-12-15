@@ -43,6 +43,7 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 
 	// Allowlist (no auth).
 	r.Get("/healthz", mark("healthz"))
+	r.Get("/healthcheck", mark("healthcheck"))
 	r.Get("/api/config/effective", mark("config-effective"))
 
 	// Read group — same routes as main.go's RequireRead block. If
@@ -185,9 +186,9 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 		})
 	}
 
-	// Allowlist: /healthz and /api/config/effective must succeed
-	// without a token even when one is configured.
-	allow := []string{"/healthz", "/api/config/effective"}
+	// Allowlist: /healthz, /healthcheck and /api/config/effective must
+	// succeed without a token even when one is configured.
+	allow := []string{"/healthz", "/healthcheck", "/api/config/effective"}
 	for _, path := range allow {
 		t.Run("allowlist "+path, func(t *testing.T) {
 			req := httptest.NewRequest("GET", path, nil)
