@@ -35,6 +35,7 @@ import { FleetTable } from './FleetTable'
 import { DEVICE_IFACE_PARAM } from '../lib/fleet'
 import { isSearchArrival } from '../lib/search'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
+import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
   UNCATEGORIZED_LABEL,
   groupDevices,
@@ -1778,8 +1779,11 @@ function RollupTile({
   active: boolean
   onClick: () => void
 }) {
-  const rollup = rollupOf(kind, comps)
-  const sparkline = aggregateSparkline(kind, comps)
+  // Memory is judged on the rows that mean "short of memory"; the
+  // expanded chart still draws every row.
+  const head = kind === 'memory' ? memoryPressureComponents(comps) : comps
+  const rollup = rollupOf(kind, head, kind === 'memory' && memoryExcludesCache(comps))
+  const sparkline = aggregateSparkline(kind, head)
   const fixedRange = isUtilizationKind(kind)
   const ageS = comps.reduce(
     (lo, c) => Math.min(lo, secondsSince(c.latest_ts)),
@@ -1790,6 +1794,7 @@ function RollupTile({
       type="button"
       onClick={onClick}
       aria-pressed={active}
+      data-testid={`resource-tile-${kind}`}
       title={active ? 'Collapse' : `Expand ${kind} chart`}
       className={`text-left border bg-ink px-3 py-2.5 min-w-0 hover:border-accent ${
         active ? 'border-accent' : 'border-line'
@@ -1798,7 +1803,7 @@ function RollupTile({
       <div className="font-mono text-[11px] text-dim flex items-center gap-1.5">
         <span className="uppercase tracking-[0.08em]">{kind}</span>
         <span className="text-faint">·</span>
-        <span className="text-faint truncate">{rollup.context}</span>
+        <span className="text-faint truncate" data-testid="resource-tile-context">{rollup.context}</span>
         <span className="ml-auto text-faint" aria-hidden>
           {active ? '▾' : '▸'}
         </span>
@@ -1980,6 +1985,7 @@ const MULTI_SERIES_FALLBACKS = ['#ff5b1f', '#4a98fe', '#0fb4ab', '#a966dd', '#87
 function rollupOf(
   kind: DeviceResourceKind,
   comps: DeviceResource[],
+  cacheExcluded = false,
 ): {
   headline: string
   unit: string
@@ -2012,8 +2018,9 @@ function rollupOf(
     return {
       headline: agg.toFixed(0),
       unit: '%',
-      context:
-        comps.length === 1
+      context: cacheExcluded
+        ? 'in use, cache excluded'
+        : comps.length === 1
           ? truncate(comps[0].component, 28)
           : `max of ${comps.length}`,
       tone: utilizationToneAt(agg),

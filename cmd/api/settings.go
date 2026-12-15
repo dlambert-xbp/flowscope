@@ -770,7 +770,7 @@ func availableRules() any {
 		{
 			"rule_id":     "device_memory_high",
 			"label":       "Device memory high",
-			"description": "Fires when an SNMP-polled memory pool exceeds the configured percentage of its capacity.",
+			"description": "Fires when an SNMP-polled memory pool exceeds the configured percentage of its capacity. Cache and buffers are not counted on devices that report them separately (Arista EOS).",
 			"params": []map[string]any{
 				{"name": "threshold_pct", "kind": "int", "default": 85, "min": 1, "max": 100},
 				{"name": "critical_bump_pct", "kind": "int", "default": 10, "min": 0, "max": 50},
