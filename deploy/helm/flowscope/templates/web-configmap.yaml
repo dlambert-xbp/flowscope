@@ -24,11 +24,13 @@ data:
         root /usr/share/nginx/html;
         index index.html;
 
-        # SPA: all unmatched routes return index.html so client-side
-        # routing works on hard refresh.
+        # The app lives at "/" only. A path that is not a file is
+        # answered 404 with the app's page as the body, which then
+        # says "no such page" (same as web/nginx.conf).
         location / {
-            try_files $uri $uri/ /index.html;
+            try_files $uri $uri/ =404;
         }
+        error_page 404 /index.html;
 
         # Same-origin proxy to the api Service. No path after the port,
         # so the client's URI and query string pass through unchanged.
