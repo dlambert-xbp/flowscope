@@ -733,7 +733,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 		pair(thisHour.Add(-48*time.Hour).Add(time.Hour-time.Millisecond), 3_000_000_000),
 	})
 
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
+	// Two baseline days are all this test seeds.
+	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000, MinBaselineDays: 2}
 	violations, err := rule.Evaluate(ctx, h.Conn)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
@@ -746,6 +747,65 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 	}
 	if got := violations[0].Labels["bytes_now"]; got != "10000000000" {
 		t.Errorf("bytes_now = %s; want 10000000000", got)
+	}
+}
+
+// TestEvaluator_TopTalkerBaselineAnomaly_NeedsBaselineDays: a pair seen
+// at this hour on fewer days than min_baseline_days has no baseline and
+// must not fire, however large the jump. The default is 3 days; an
+// instance may ask for fewer.
+func TestEvaluator_TopTalkerBaselineAnomaly_NeedsBaselineDays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now, thisHour := baselineAnchorPair()
+	var rows []fixtureFlow
+	seed := func(src string, days int) {
+		rows = append(rows, fixtureFlow{Observed: now, Exporter: "192.0.2.1", SrcAddr: src, DstAddr: "203.0.113.9", Bytes: 5_000_000_000, Packets: 1000})
+		for d := 1; d <= days; d++ {
+			rows = append(rows, fixtureFlow{
+				Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(time.Minute),
+				Exporter: "192.0.2.1", SrcAddr: src, DstAddr: "203.0.113.9",
+				Bytes: 1_000_000_000, Packets: 100,
+			})
+		}
+	}
+	seed("198.51.100.1", 1)
+	seed("198.51.100.2", 2)
+	seed("198.51.100.3", 3)
+	insertFlows(ctx, t, h.Conn, rows)
+
+	srcs := func(vs []Violation) map[string]bool {
+		m := map[string]bool{}
+		for _, v := range vs {
+			m[v.Labels["src_addr"]] = true
+		}
+		return m
+	}
+
+	// Default: only the pair with three baseline days.
+	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if got := srcs(violations); len(got) != 1 || !got["198.51.100.3"] {
+		t.Fatalf("default min_baseline_days: fired for %v; want only 198.51.100.3", got)
+	}
+
+	// An instance that sets it to 1 gets the old behaviour.
+	violations, err = rule.EvaluateScoped(ctx, h.Conn, ScopeSelector{}, map[string]any{
+		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_days": float64(1),
+	})
+	if err != nil {
+		t.Fatalf("EvaluateScoped: %v", err)
+	}
+	if got := srcs(violations); len(got) != 3 {
+		t.Fatalf("min_baseline_days=1: fired for %v; want all three pairs", got)
 	}
 }
 

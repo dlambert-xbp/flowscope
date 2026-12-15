@@ -749,10 +749,11 @@ func availableRules() any {
 		{
 			"rule_id":     "top_talker_baseline_anomaly",
 			"label":       "Top-talker baseline anomaly",
-			"description": "Fires when a (src, dst) pair's last-hour bytes exceed the multiplier of its same-hour-of-day 7-day baseline.",
+			"description": "Fires when a (src, dst) pair's last-hour bytes exceed the multiplier of its same-hour-of-day 7-day baseline. A pair is judged only once it was seen at this hour on min_baseline_days of those days.",
 			"params": []map[string]any{
 				{"name": "multiplier", "kind": "float", "default": 3.0, "min": 1.5, "max": 100.0},
 				{"name": "min_baseline_bytes", "kind": "int", "default": 1000000000, "min": 1048576, "max": 1099511627776},
+				{"name": "min_baseline_days", "kind": "int", "default": 3, "min": 1, "max": 7},
 			},
 			"default_severity": "warning",
 		},
