@@ -1,5 +1,6 @@
 import { dateTime } from './lib/time'
 import { ALERTS_TAB_PARAMS } from './lib/alertFilter'
+import { ANOMALIES_TAB_PARAMS } from './lib/anomalies'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt, hasSettingsAuthToken, setSettingsAuthToken } from './api'
@@ -59,10 +60,12 @@ function readTabFromURL(): Tab {
 // URL once the operator navigates elsewhere. ?device= is meaningful
 // only on Devices, as are ?discovered= and the fleet table's view;
 // ?s= (Settings sub-section) only on Settings; ?alerts= and ?sev=
-// (the Alerts tab's state and severity) only on Alerts.
+// (the Alerts tab's state and severity) only on Alerts; ?anomalies=
+// (the window of Flows → Anomalies) only on Flows.
 const TAB_SCOPED_PARAMS: Partial<Record<Tab, readonly string[]>> = {
   alerts: ALERTS_TAB_PARAMS,
   devices: DEVICES_TAB_PARAMS,
+  flows: ANOMALIES_TAB_PARAMS,
   settings: ['s', 'item'],
 }
 

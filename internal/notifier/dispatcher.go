@@ -21,6 +21,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/audit"
 	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/snmpx"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // Constants for delivery status values written to webhook_deliveries.
@@ -216,6 +217,12 @@ func (d *Dispatcher) dispatchOnce(ctx context.Context) {
 	}
 	events := b.events
 	if len(events) == 0 {
+		// Nothing to send, but the batch may still have read past the
+		// cursor: transitions of anomalies are read over and left out
+		// (fetchBatch). Move the cursor past them, or the same ones
+		// would be read on every tick and, once limit of them stood in
+		// a row, no alert after them would ever be reached.
+		d.advanceCursor(ctx, cur, b)
 		return
 	}
 
@@ -478,8 +485,10 @@ func (d *Dispatcher) advanceCursor(ctx context.Context, from cursor, b batch) {
 	}
 }
 
-// batch is one tick's work: every opened/closed event from the start of
-// the cursor's second to the end of the second through, oldest first.
+// batch is one tick's work: every opened/closed event of an alert from
+// the start of the cursor's second to the end of the second through,
+// oldest first. through counts anomalies' events too, which events
+// leaves out, so events can be empty with through past the cursor.
 type batch struct {
 	events  []Event
 	through time.Time
@@ -505,6 +514,15 @@ type batch struct {
 // by at most the batch's round-trip, but they can still land after a
 // newer api row; one that trails by more than the re-read second is not
 // sent.
+//
+// Anomalies do not notify: a transition whose owner is an anomaly
+// right now (store.SQLAnomalyOwner, the same definition that keeps it
+// out of the alert list) is left out of the batch. That is how the
+// product is meant to work, not a failure, so nothing counts it. Such
+// rows still take part in choosing through, so the cursor moves past
+// them like any other row. The class is the one in force when the row
+// is read: a rule moved to anomaly while one of its alerts is open
+// sends no close for it.
 func (d *Dispatcher) fetchBatch(ctx context.Context, cur time.Time, limit int) (batch, error) {
 	from := cur.UTC().Truncate(time.Second)
 	after := from.Add(time.Second)
@@ -529,10 +547,11 @@ FROM (
 		through = last.UTC().Truncate(time.Second)
 	}
 
-	const q = `
+	q := `
 SELECT ts, rule_id, severity, state, scope, group_key, title, body, runbook, labels
 FROM alert_events
 WHERE ts >= ? AND ts < ? AND state IN ('opened', 'closed')
+  AND NOT ` + store.SQLAnomalyOwner(store.AlertOwnerExpr, "rule_id") + `
 ORDER BY ts ASC`
 	rows, err := d.conn.Query(ctx, q, from, through.Add(time.Second))
 	if err != nil {

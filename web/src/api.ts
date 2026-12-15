@@ -277,6 +277,26 @@ export type Alert = {
   exporter?: string
 }
 
+// Anomaly is an alert whose rule has the class "anomaly", as
+// /api/anomalies lists it. Such alerts are left out of /api/alerts and
+// its summary. active is true while it is opened or acknowledged;
+// ended_at is when a closed one was closed, null while it is active.
+export type Anomaly = Alert & {
+  active: boolean
+  ended_at: string | null
+}
+
+// AnomaliesResponse is one page of /api/anomalies: the anomalies that
+// opened or were active in the trailing hours, newest opened first.
+// total counts the whole window; server_time is the clock opened_at
+// and ended_at were stamped against.
+export type AnomaliesResponse = {
+  anomalies: Anomaly[]
+  total: number
+  hours: number
+  server_time: string
+}
+
 export type AlertSummary = {
   open_critical: number
   open_warning: number
@@ -786,6 +806,9 @@ export type AlertTemplate = {
   params: AlertRuleParamSpec[]
   default_params: Record<string, unknown>
   default_severity: 'critical' | 'warning' | 'info'
+  // What an instance fires when it does not choose a class. Absent
+  // from an api older than classes, where everything is an alert.
+  default_class?: 'alert' | 'anomaly'
   scope_kinds: AlertScopeKind[]
 }
 
@@ -839,6 +862,14 @@ export type AlertRuleInstance = {
   name: string
   enabled: boolean
   severity?: string
+  // class is the choice made for this instance: 'alert', 'anomaly', or
+  // '' to follow the template (class_default). class_effective is the
+  // one in force. The api works the last two out; it ignores them in a
+  // request body, and an update that leaves class out keeps the stored
+  // choice.
+  class?: '' | 'alert' | 'anomaly'
+  class_default?: 'alert' | 'anomaly'
+  class_effective?: 'alert' | 'anomaly'
   scope: AlertScopeSelector
   params?: Record<string, unknown>
   runbook?: string
@@ -1433,6 +1464,14 @@ export const api = {
       state ? `/api/alerts?state=${state}` : `/api/alerts`,
     ),
   alertSummary: () => getJSON<AlertSummary>(`/api/alerts/summary`),
+  // The anomaly-class alerts of the trailing hours (1..2160), newest
+  // opened first; the api's first page of 100 unless limit says more.
+  anomalies: (hours: number, limit?: number, offset?: number) => {
+    const q = new URLSearchParams({ hours: String(hours) })
+    if (limit !== undefined) q.set('limit', String(limit))
+    if (offset) q.set('offset', String(offset))
+    return getJSON<AnomaliesResponse>(`/api/anomalies?${q.toString()}`)
+  },
   alertDetail: (id: string) =>
     getJSON<AlertDetail>(`/api/alerts/${encodeURIComponent(id)}`),
   // ackAlert / closeAlert reject with an HttpError carrying the status:

@@ -221,6 +221,15 @@ notice immediately if broken:
     walking every tab makes no request outside the app's own origin,
     and IBM Plex Sans and IBM Plex Mono load from the bundle. The fonts
     used to come from a font service.
+28. Flows → Anomalies (`28-anomalies.spec.ts`), with `/api/anomalies`
+    stubbed: the sub-view lists each anomaly with when it opened and
+    whether it is ongoing or how long it lasted, its pair, and its
+    ratio and bytes against the baseline; the 1h / 24h / 7d window is
+    in the address, survives a reload and leaves the address with the
+    tab; an empty window says so; a failed request is shown as a
+    failure and never as "no anomalies"; a row's "investigate" opens
+    Investigate with the pair as its only chips and the page range
+    set to the time of the anomaly.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

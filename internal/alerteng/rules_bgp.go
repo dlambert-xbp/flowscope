@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 )
 
 // BGPNeighborDown fires when the latest argMax(state, polled_at) for
@@ -29,6 +31,10 @@ type BGPNeighborDown struct {
 func (BGPNeighborDown) ID() string              { return "bgp_neighbor_down" }
 func (BGPNeighborDown) Severity() string        { return SeverityCritical }
 func (BGPNeighborDown) DefaultSeverity() string { return SeverityCritical }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r BGPNeighborDown) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (BGPNeighborDown) Runbook() string {
 	return "Fires when an SNMP-polled BGP peer's most recent state is anything other than " +
 		"'established'. Common causes: control-plane restart on the remote, BGP TCP keepalive " +

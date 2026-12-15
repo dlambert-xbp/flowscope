@@ -8,6 +8,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
@@ -38,6 +39,7 @@ type stubTemplate struct {
 func (t *stubTemplate) ID() string                    { return t.id }
 func (t *stubTemplate) DefaultParams() map[string]any { return map[string]any{} }
 func (t *stubTemplate) DefaultSeverity() string       { return SeverityWarning }
+func (t *stubTemplate) DefaultClass() string          { return alertclass.Default(t.id) }
 func (t *stubTemplate) Runbook() string               { return "" }
 func (t *stubTemplate) EvaluateScoped(context.Context, driver.Conn, ScopeSelector, map[string]any) ([]Violation, error) {
 	return t.viol, nil

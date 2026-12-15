@@ -7,6 +7,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 	"github.com/dlambert-xbp/flowscope/internal/store"
 )
@@ -110,6 +111,10 @@ type ExporterSilent struct {
 func (ExporterSilent) ID() string              { return "exporter_silent" }
 func (ExporterSilent) Severity() string        { return SeverityCritical }
 func (ExporterSilent) DefaultSeverity() string { return SeverityCritical }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r ExporterSilent) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (ExporterSilent) Runbook() string {
 	return "Fires when an exporter heard from in the last active_seconds (default 7 days) " +
 		"has sent nothing for silent_seconds: no flow records, sFlow counter samples or " +
@@ -264,6 +269,9 @@ func (HeavyTalker) Runbook() string         { return "heavy-talker.md" }
 func (r HeavyTalker) DefaultParams() map[string]any {
 	return map[string]any{"window_seconds": r.WindowSeconds, "bytes_threshold": r.BytesThreshold}
 }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r HeavyTalker) DefaultClass() string { return alertclass.Default(r.ID()) }
 
 func (r HeavyTalker) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
 	return r.EvaluateScoped(ctx, conn, ScopeSelector{}, r.DefaultParams())

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 )
 
 // ErrAlertNotOpen is returned by AckAlert and CloseAlert when the alert
@@ -206,35 +208,132 @@ type AlertSummary struct {
 	ClosedLast24h uint64 `json:"closed_last_24h"`
 }
 
+// SQLAnomalyOwner is a SQL condition that holds when the alert owned by
+// ownerExpr, fired by the template ruleExpr, is an anomaly right now
+// rather than an alert (internal/alertclass). It is the single
+// definition of that: the alert list and its summary leave out what it
+// matches, the anomaly list is what it matches, and the notifier does
+// not send what it matches, so none of them can disagree about which
+// findings are anomalies. Anything new that lists, counts or sends
+// alerts must use it too.
+//
+// The class is read from the newest version of the owner's rule
+// instance: the class the operator chose there, or, when they chose
+// none (an empty class), the default of the instance's template. A deleted
+// instance still has its last version (a delete writes a tombstone
+// that carries class along), so what it fired stays where it was
+// listed. An owner with no instance row at all (a legacy
+// seed_<rule_id> whose seed was never written, or rows older than the
+// instance table) takes the default of the template in ruleExpr.
+//
+// "Right now" is meant: the class is resolved when the query runs, not
+// stored on the alert, so moving a rule between the two classes moves
+// everything it has fired, open or closed.
+//
+// The defaults come from alertclass, compiled into the fragment, so it
+// takes no arguments and can be placed anywhere in a query. ownerExpr
+// and ruleExpr are SQL expressions (column names, or AlertOwnerExpr
+// over alert_events), never values.
+func SQLAnomalyOwner(ownerExpr, ruleExpr string) string {
+	return `(
+    ` + ownerExpr + ` IN (
+        SELECT instance_id
+        FROM (` + sqlInstanceClass + `)
+        WHERE i_class = '` + alertclass.Anomaly + `'
+           OR (i_class NOT IN ('` + alertclass.Alert + `', '` + alertclass.Anomaly + `') AND ` + sqlAnomalyByDefault("i_template") + `)
+    )
+    OR (
+        ` + sqlAnomalyByDefault(ruleExpr) + `
+        AND ` + ownerExpr + ` NOT IN (SELECT instance_id FROM alert_rule_instances)
+    )
+)`
+}
+
+// sqlInstanceClass reads, per rule instance, the class and template of
+// its newest version, tombstones included (see SQLAnomalyOwner). The
+// aliases must not be column names of alert_rule_instances: an alias in
+// a ClickHouse SELECT hides the column of the same name.
+const sqlInstanceClass = `
+            SELECT
+                instance_id,
+                argMax(class, updated_at)       AS i_class,
+                argMax(template_id, updated_at) AS i_template
+            FROM alert_rule_instances
+            GROUP BY instance_id`
+
+// sqlAnomalyByDefault is a SQL condition that holds when templateExpr
+// names a template that is an anomaly by default (alertclass). A
+// template id is an identifier chosen in code; one that is not made of
+// [a-z0-9_] is left out rather than quoted. With no such template the
+// condition is a plain false, since ClickHouse takes no empty IN list.
+func sqlAnomalyByDefault(templateExpr string) string {
+	var quoted []string
+	for _, id := range alertclass.AnomalyTemplates() {
+		if id == "" || strings.Trim(id, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+			continue
+		}
+		quoted = append(quoted, "'"+id+"'")
+	}
+	if len(quoted) == 0 {
+		return "0"
+	}
+	return templateExpr + " IN (" + strings.Join(quoted, ", ") + ")"
+}
+
+// sqlAlertIsAnomaly is SQLAnomalyOwner over the columns of alert_state.
+func sqlAlertIsAnomaly() string { return SQLAnomalyOwner("owner", "rule_id") }
+
+// alertColumns is what scanAlerts reads from alert_state.
+const alertColumns = `
+    id, owner, rule_id, severity, state, scope, group_key,
+    title, body, runbook, actor, opened_at, first_opened_at, last_active_at, labels,
+    last_transition_at`
+
 // QueryAlerts returns the current alert set, optionally filtered by
 // state: 'open' returns opened alerts, 'acknowledged' acknowledged
 // ones, 'closed' those closed in the last 24 hours. Empty state returns
-// opened and acknowledged alerts.
+// opened and acknowledged alerts. Anomalies (SQLAnomalyOwner) are left
+// out in every state: QueryAnomalies lists those.
 func QueryAlerts(ctx context.Context, conn driver.Conn, state string) ([]Alert, error) {
 	q := "WITH " + AlertStateCTE + `
-SELECT
-    id, owner, rule_id, severity, state, scope, group_key,
-    title, body, runbook, actor, opened_at, first_opened_at, last_active_at, labels
+SELECT` + alertColumns + `
 FROM alert_state
 WHERE ` + alertStatePredicate(state) + `
+  AND NOT ` + sqlAlertIsAnomaly() + `
 ORDER BY opened_at DESC`
-	rows, err := conn.Query(ctx, q)
+	recs, err := scanAlerts(ctx, conn, q)
 	if err != nil {
 		return nil, fmt.Errorf("store: query alerts: %w", err)
 	}
+	out := make([]Alert, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, r.Alert)
+	}
+	return out, nil
+}
+
+// scanAlerts runs q, which must select alertColumns from alert_state,
+// and returns its rows with the id rendered, the exporter derived and
+// scope_display filled in.
+func scanAlerts(ctx context.Context, conn driver.Conn, q string, args ...any) ([]alertRecord, error) {
+	rows, err := conn.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = rows.Close() }()
-	out := make([]Alert, 0, 32)
+	out := make([]alertRecord, 0, 32)
 	for rows.Next() {
 		var (
-			a  Alert
+			a  alertRecord
 			id uint64
 		)
 		if err := rows.Scan(
 			&id, &a.InstanceID, &a.RuleID, &a.Severity, &a.State, &a.Scope, &a.GroupKey,
 			&a.Title, &a.Body, &a.Runbook, &a.Actor,
 			&a.OpenedAt, &a.FirstOpenedAt, &a.LastActiveAt, &a.Labels,
+			&a.lastTransitionAt,
 		); err != nil {
-			return nil, fmt.Errorf("store: scan alert: %w", err)
+			return nil, fmt.Errorf("scan alert: %w", err)
 		}
 		// Render the id as 16-char hex for stable URLs and JSON.
 		a.ID = fmt.Sprintf("%016x", id)
@@ -269,6 +368,86 @@ ORDER BY opened_at DESC`
 		}
 	}
 	return out, nil
+}
+
+// Anomaly is one anomaly-class alert as the Flows → Anomalies list
+// shows it: the alert, whether its condition still holds, and when it
+// stopped holding.
+type Anomaly struct {
+	Alert
+	// Active is true while the alert is opened or acknowledged.
+	Active bool `json:"active"`
+	// EndedAt is when a closed alert was closed; nil while it is active.
+	EndedAt *time.Time `json:"ended_at"`
+}
+
+// Bounds of QueryAnomalies' arguments. 2160 hours is the 90 days the
+// ledger keeps.
+const (
+	AnomaliesDefaultHours = 24
+	AnomaliesMaxHours     = 2160
+	AnomaliesDefaultLimit = 100
+	AnomaliesMaxLimit     = 500
+)
+
+// QueryAnomalies returns the anomalies (SQLAnomalyOwner) that opened
+// or were last active in the trailing hours, newest opened first, open
+// or closed alike, and how many there are in all for paging. An
+// anomaly that is still open has a recent heartbeat, so it is listed
+// however long ago it opened. hours, limit and offset outside their
+// bounds are brought inside them.
+func QueryAnomalies(ctx context.Context, conn driver.Conn, hours, limit, offset int) ([]Anomaly, uint64, error) {
+	hours = clampInt(hours, 1, AnomaliesMaxHours)
+	limit = clampInt(limit, 1, AnomaliesMaxLimit)
+	if offset < 0 {
+		offset = 0
+	}
+	// hours is a bounded integer, written into the text: an INTERVAL
+	// takes no bound parameter.
+	where := fmt.Sprintf(`
+WHERE %s
+  AND (opened_at >= now() - INTERVAL %d HOUR OR last_active_at >= now() - INTERVAL %d HOUR)`,
+		sqlAlertIsAnomaly(), hours, hours)
+
+	var total uint64
+	if err := conn.QueryRow(ctx, "WITH "+AlertStateCTE+`
+SELECT count() FROM alert_state`+where).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count anomalies: %w", err)
+	}
+	// id breaks ties so two pages never share or skip a row.
+	recs, err := scanAlerts(ctx, conn, "WITH "+AlertStateCTE+`
+SELECT`+alertColumns+`
+FROM alert_state`+where+fmt.Sprintf(`
+ORDER BY opened_at DESC, id DESC
+LIMIT %d OFFSET %d`, limit, offset))
+	if err != nil {
+		return nil, 0, fmt.Errorf("store: query anomalies: %w", err)
+	}
+	out := make([]Anomaly, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, newAnomaly(r))
+	}
+	return out, total, nil
+}
+
+// newAnomaly derives the list's two extra fields from an alert's state.
+func newAnomaly(r alertRecord) Anomaly {
+	an := Anomaly{Alert: r.Alert, Active: r.State == "opened" || r.State == "acknowledged"}
+	if !an.Active {
+		ended := r.lastTransitionAt
+		an.EndedAt = &ended
+	}
+	return an
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // exporterSysName returns the newest SNMP sys_name for an exporter IP,
@@ -316,17 +495,18 @@ func alertStatePredicate(state string) string {
 }
 
 // QueryAlertSummary returns the bucket counts used by the Alerts tab
-// summary stats, counted the same way QueryAlerts filters. Single
-// round-trip over AlertStateCTE.
+// summary stats, counted the same way QueryAlerts filters, anomalies
+// left out included. Single round-trip over AlertStateCTE.
 func QueryAlertSummary(ctx context.Context, conn driver.Conn) (*AlertSummary, error) {
-	const q = "WITH " + AlertStateCTE + `
+	q := "WITH " + AlertStateCTE + `
 SELECT
     countIf(state = 'opened' AND severity = 'critical'),
     countIf(state = 'opened' AND severity = 'warning'),
     countIf(state = 'opened' AND severity = 'info'),
     countIf(state = 'acknowledged'),
     countIf(state = 'closed' AND last_transition_at >= now() - INTERVAL 24 HOUR)
-FROM alert_state`
+FROM alert_state
+WHERE NOT ` + sqlAlertIsAnomaly()
 	row := conn.QueryRow(ctx, q)
 	var s AlertSummary
 	if err := row.Scan(

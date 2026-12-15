@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 )
 
 /* ----------------------- InterfaceOperStatusChange ----------------------- */
@@ -45,6 +47,10 @@ type InterfaceOperStatusChange struct {
 func (InterfaceOperStatusChange) ID() string              { return "interface_oper_status_change" }
 func (InterfaceOperStatusChange) Severity() string        { return SeverityWarning }
 func (InterfaceOperStatusChange) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r InterfaceOperStatusChange) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (InterfaceOperStatusChange) Runbook() string {
 	return "Fires when an interface's SNMP if_oper_status changes between successive polls. " +
 		"Investigate the device's interface for a hardware fault, an admin shutdown, or upstream " +
@@ -178,6 +184,10 @@ type InterfaceUtilizationHigh struct {
 func (InterfaceUtilizationHigh) ID() string              { return "interface_utilization_high" }
 func (InterfaceUtilizationHigh) Severity() string        { return SeverityWarning }
 func (InterfaceUtilizationHigh) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r InterfaceUtilizationHigh) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (InterfaceUtilizationHigh) Runbook() string {
 	return "Fires when an interface's recent throughput exceeds the configured percentage of its " +
 		"link speed. Check for a heavy talker, a backup window, or a saturated uplink. Verify " +
@@ -336,6 +346,10 @@ type InterfaceErrorsRate struct {
 func (InterfaceErrorsRate) ID() string              { return "interface_errors_rate" }
 func (InterfaceErrorsRate) Severity() string        { return SeverityWarning }
 func (InterfaceErrorsRate) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r InterfaceErrorsRate) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (InterfaceErrorsRate) Runbook() string {
 	return "Fires when an interface's combined error+discard rate exceeds the threshold. " +
 		"Common causes: duplex mismatch, faulty optic, oversubscribed buffer, or a misconfigured " +
@@ -482,6 +496,10 @@ const defaultMinBaselineDays = 3
 func (TopTalkerBaselineAnomaly) ID() string              { return "top_talker_baseline_anomaly" }
 func (TopTalkerBaselineAnomaly) Severity() string        { return SeverityWarning }
 func (TopTalkerBaselineAnomaly) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r TopTalkerBaselineAnomaly) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 
 // MinInterval: the query reads raw flows from 8 hours spread over the
 // last 7 days and its baseline has hour granularity, so evaluating it

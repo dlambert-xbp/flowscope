@@ -833,7 +833,61 @@ func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter, "forgotten_at": at, "ignored": andIgnore})
 }
 
-// alerts lists alerts in the supplied state bucket.
+// anomalies lists the anomaly-class alerts that opened or were active
+// in the trailing hours, newest opened first, open or closed.
+//
+//	GET /api/anomalies?hours=24&limit=100&offset=0
+//
+// They are the alerts /api/alerts leaves out (store.SQLAnomalyOwner).
+// server_time is ClickHouse's clock, the one opened_at and ended_at
+// were stamped against, so the page can age them without trusting the
+// browser's.
+func (h *handlers) anomalies(w http.ResponseWriter, r *http.Request) {
+	hours, limit, offset, err := parseAnomaliesQuery(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rows, total, err := store.QueryAnomalies(r.Context(), h.conn, hours, limit, offset)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	now, err := store.ServerNow(r.Context(), h.conn)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"anomalies":   rows,
+		"total":       total,
+		"hours":       hours,
+		"server_time": now,
+	})
+}
+
+// parseAnomaliesQuery reads hours, limit and offset of /api/anomalies.
+// A parameter left out, or not a number, takes its default; one outside
+// its bounds is an error rather than being quietly changed, so a caller
+// never reads a shorter window than it asked for.
+func parseAnomaliesQuery(q url.Values) (hours, limit, offset int, err error) {
+	hours = parseInt(q.Get("hours"), store.AnomaliesDefaultHours)
+	if hours < 1 || hours > store.AnomaliesMaxHours {
+		return 0, 0, 0, fmt.Errorf("hours must be between 1 and %d", store.AnomaliesMaxHours)
+	}
+	limit = parseInt(q.Get("limit"), store.AnomaliesDefaultLimit)
+	if limit < 1 || limit > store.AnomaliesMaxLimit {
+		return 0, 0, 0, fmt.Errorf("limit must be between 1 and %d", store.AnomaliesMaxLimit)
+	}
+	offset = parseInt(q.Get("offset"), 0)
+	if offset < 0 {
+		return 0, 0, 0, fmt.Errorf("offset must not be negative")
+	}
+	return hours, limit, offset, nil
+}
+
+// alerts lists alerts in the supplied state bucket. Anomalies are not
+// among them in any state; /api/anomalies lists those.
 //
 //	GET /api/alerts?state=open|acknowledged|closed
 //

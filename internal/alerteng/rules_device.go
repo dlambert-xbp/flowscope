@@ -31,6 +31,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
@@ -52,6 +53,10 @@ type DeviceCPUHigh struct {
 func (DeviceCPUHigh) ID() string              { return "device_cpu_high" }
 func (DeviceCPUHigh) Severity() string        { return SeverityWarning }
 func (DeviceCPUHigh) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r DeviceCPUHigh) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (DeviceCPUHigh) Runbook() string {
 	return "Fires when an SNMP-polled CPU is at or above the configured percentage of its " +
 		"capacity. Common causes: runaway management process, hot path through the data " +
@@ -114,6 +119,10 @@ type DeviceMemoryHigh struct {
 func (DeviceMemoryHigh) ID() string              { return "device_memory_high" }
 func (DeviceMemoryHigh) Severity() string        { return SeverityWarning }
 func (DeviceMemoryHigh) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r DeviceMemoryHigh) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (DeviceMemoryHigh) Runbook() string {
 	return "Fires when an SNMP-polled memory pool is at or above the configured percentage " +
 		"of its capacity. Percent is computed from value_bytes / max_bytes when both are " +
@@ -220,6 +229,10 @@ type DeviceStorageHigh struct {
 func (DeviceStorageHigh) ID() string              { return "device_storage_high" }
 func (DeviceStorageHigh) Severity() string        { return SeverityWarning }
 func (DeviceStorageHigh) DefaultSeverity() string { return SeverityWarning }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r DeviceStorageHigh) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (DeviceStorageHigh) Runbook() string {
 	return "Fires when a filesystem on a polled device crosses the configured percentage " +
 		"of its capacity. On network gear this is typically bootflash, flash, or harddisk; " +
@@ -283,6 +296,10 @@ type DeviceUnreachable struct {
 func (DeviceUnreachable) ID() string              { return "device_unreachable" }
 func (DeviceUnreachable) Severity() string        { return SeverityCritical }
 func (DeviceUnreachable) DefaultSeverity() string { return SeverityCritical }
+
+// DefaultClass: see alertclass for which templates are anomalies.
+func (r DeviceUnreachable) DefaultClass() string { return alertclass.Default(r.ID()) }
+
 func (DeviceUnreachable) Runbook() string {
 	return "Fires when SNMP polling for a previously-seen device is failing or has gone " +
 		"silent. Common causes: device powered off, ACL or firewall change blocking " +

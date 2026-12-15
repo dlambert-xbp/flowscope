@@ -120,12 +120,18 @@ type AlertRuleSetting struct {
 // templates with no prior alert_rule_settings override). Operators
 // can edit a seed row's params to change the global default; they
 // cannot delete it.
+//
+// Class says whether the instance's findings are alerts or anomalies:
+// alertclass.Alert, alertclass.Anomaly, or "" for the template's
+// default. It is the operator's choice as stored, not the class in
+// effect (alertclass.Effective).
 type AlertRuleInstance struct {
 	InstanceID string         `json:"instance_id"`
 	TemplateID string         `json:"template_id"`
 	Name       string         `json:"name"`
 	Enabled    bool           `json:"enabled"`
 	Severity   string         `json:"severity,omitempty"`
+	Class      string         `json:"class"`
 	Scope      ScopeSelector  `json:"scope"`
 	Params     map[string]any `json:"params,omitempty"`
 	Runbook    string         `json:"runbook,omitempty"`
