@@ -16,6 +16,7 @@ export default defineConfig({
     proxy: {
       '/api':     { target: 'http://api:8080', changeOrigin: true },
       '/healthz': { target: 'http://api:8080', changeOrigin: true },
+      '/healthcheck': { target: 'http://api:8080', changeOrigin: true },
       '/metrics': { target: 'http://api:8080', changeOrigin: true },
     },
   },
