@@ -255,3 +255,38 @@ func TestEffective_DeviceRulesPresent(t *testing.T) {
 		}
 	}
 }
+
+// An Arista switch reports four RAM rows; only "RAM (Unavailable)" says
+// how short of memory it is. A device without that row keeps its rows.
+func TestMemoryPressureRows(t *testing.T) {
+	rows := []resourceRow{
+		{exporter: "192.0.2.1", component: "RAM", pct: 97},
+		{exporter: "192.0.2.1", component: "RAM (Buffers)", pct: 4},
+		{exporter: "192.0.2.1", component: "RAM (Cache)", pct: 77},
+		{exporter: "192.0.2.1", component: "RAM (Unavailable)", pct: 28},
+		{exporter: "192.0.2.2", component: "RAM", pct: 91},
+		{exporter: "192.0.2.2", component: "RAM (Cache)", pct: 90},
+		{exporter: "192.0.2.3", component: "Processor", pct: 88},
+		{exporter: "192.0.2.3", component: "I/O", pct: 40},
+		{exporter: "192.0.2.4", component: "Physical memory", pct: 95},
+	}
+	got := memoryPressureRows(rows)
+	want := []string{
+		"192.0.2.1/RAM (Unavailable)",
+		"192.0.2.2/RAM",
+		"192.0.2.3/Processor",
+		"192.0.2.3/I/O",
+		"192.0.2.4/Physical memory",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows %+v, want %d", len(got), got, len(want))
+	}
+	for i, r := range got {
+		if k := r.exporter + "/" + r.component; k != want[i] {
+			t.Errorf("row %d = %s, want %s", i, k, want[i])
+		}
+	}
+	if out := memoryPressureRows(nil); len(out) != 0 {
+		t.Errorf("nil input gave %+v", out)
+	}
+}

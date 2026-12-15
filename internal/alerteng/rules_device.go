@@ -117,8 +117,10 @@ func (DeviceMemoryHigh) DefaultSeverity() string { return SeverityWarning }
 func (DeviceMemoryHigh) Runbook() string {
 	return "Fires when an SNMP-polled memory pool is at or above the configured percentage " +
 		"of its capacity. Percent is computed from value_bytes / max_bytes when both are " +
-		"present; otherwise the device's reported value_percent is used. Common causes: " +
-		"memory leak in a daemon, stuck buffer queue, under-provisioned device."
+		"present; otherwise the device's reported value_percent is used. A device that " +
+		"reports \"RAM (Unavailable)\" (Arista EOS) is judged on that row alone: its plain " +
+		"\"RAM\" row counts the page cache as used and is ignored, as are buffers and cache. " +
+		"Common causes: memory leak in a daemon, stuck buffer queue, under-provisioned device."
 }
 func (r DeviceMemoryHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -145,17 +147,62 @@ func (r DeviceMemoryHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, 
 	if lookback <= 0 {
 		lookback = 1800
 	}
-	rows, err := queryResourcePct(ctx, conn, "memory", lookback, threshold, scope)
+	// Every memory row is read (threshold 0) because which rows count
+	// depends on their siblings: see memoryPressureRows.
+	rows, err := queryResourcePct(ctx, conn, "memory", lookback, 0, scope)
 	if err != nil {
 		return nil, fmt.Errorf("device_memory_high: %w", err)
 	}
+	rows = memoryPressureRows(rows)
 	out := make([]Violation, 0, len(rows))
 	for _, row := range rows {
+		if row.pct < threshold {
+			continue
+		}
 		out = append(out, buildResourceHighViolation(
 			"Memory", "mem_", row, threshold, threshold+bump,
 		))
 	}
 	return out, nil
+}
+
+// Memory rows a Linux-based device (Arista EOS) reports beside its
+// plain "RAM" row. "RAM" there counts the page cache and buffers as
+// used, so it sits near 100% on a healthy switch; "RAM (Unavailable)"
+// is the kernel's own figure for memory that cannot be handed out.
+const (
+	memComponentRAM         = "RAM"
+	memComponentBuffers     = "RAM (Buffers)"
+	memComponentCache       = "RAM (Cache)"
+	memComponentUnavailable = "RAM (Unavailable)"
+)
+
+// memoryPressureRows keeps the memory rows that say how short of
+// memory a device is. Buffers and cache are reclaimable and never
+// count. "RAM" is dropped for a device that also reports
+// "RAM (Unavailable)", which is then the row the rule judges. Devices
+// that report neither (Cisco pools, a single "Physical memory" row)
+// pass through unchanged.
+func memoryPressureRows(rows []resourceRow) []resourceRow {
+	hasUnavailable := map[string]bool{}
+	for _, r := range rows {
+		if r.component == memComponentUnavailable {
+			hasUnavailable[r.exporter] = true
+		}
+	}
+	out := make([]resourceRow, 0, len(rows))
+	for _, r := range rows {
+		switch r.component {
+		case memComponentBuffers, memComponentCache:
+			continue
+		case memComponentRAM:
+			if hasUnavailable[r.exporter] {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 /* ----------------------------- DeviceStorageHigh ----------------------------- */

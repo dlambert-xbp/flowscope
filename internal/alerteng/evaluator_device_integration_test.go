@@ -339,6 +339,59 @@ func TestEvaluator_DeviceMemoryHigh_PercentFallback(t *testing.T) {
 	}
 }
 
+// TestEvaluator_DeviceMemoryHigh_AristaJudgedOnUnavailable seeds the four
+// RAM rows an Arista switch reports. "RAM" is at 97% because it counts
+// the page cache; "RAM (Unavailable)" is at 28%. The first switch must
+// not alert. The second is short of memory for real (Unavailable 92%)
+// and alerts once, on that row.
+func TestEvaluator_DeviceMemoryHigh_AristaJudgedOnUnavailable(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	const gib = 1024 * 1024 * 1024
+	now := time.Now().UTC()
+	row := func(exporter, component string, pct float32) fixtureResource {
+		return fixtureResource{
+			PolledAt: now.Add(-5 * time.Second), Exporter: exporter,
+			Kind: "memory", Component: component,
+			ValuePercent: pct,
+			ValueBytes:   uint64(float64(pct) / 100 * 8 * gib),
+			MaxBytes:     8 * gib,
+			Source:       "hrmib",
+		}
+	}
+	insertResources(ctx, t, h.Conn, []fixtureResource{
+		row("10.0.0.1", "RAM", 97),
+		row("10.0.0.1", "RAM (Buffers)", 4),
+		row("10.0.0.1", "RAM (Cache)", 90),
+		row("10.0.0.1", "RAM (Unavailable)", 28),
+		row("10.0.0.2", "RAM", 99),
+		row("10.0.0.2", "RAM (Buffers)", 1),
+		row("10.0.0.2", "RAM (Cache)", 6),
+		row("10.0.0.2", "RAM (Unavailable)", 92),
+	})
+
+	rule := DeviceMemoryHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 1800}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation, got %d: %+v", len(violations), violations)
+	}
+	v := violations[0]
+	if v.Labels["exporter"] != "10.0.0.2" || v.Labels["component"] != "RAM (Unavailable)" {
+		t.Errorf("violation on %s / %q; want 10.0.0.2 / RAM (Unavailable)", v.Labels["exporter"], v.Labels["component"])
+	}
+	if v.Severity != SeverityWarning {
+		t.Errorf("severity = %q; want warning", v.Severity)
+	}
+}
+
 /* ----------------------- DeviceStorageHigh ----------------------- */
 
 // TestEvaluator_DeviceStorageHigh_PerComponent confirms storage rules fire
