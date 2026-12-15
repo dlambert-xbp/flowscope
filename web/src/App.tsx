@@ -1,4 +1,5 @@
 import { dateTime } from './lib/time'
+import { ALERTS_TAB_PARAMS } from './lib/alertFilter'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt, hasSettingsAuthToken, setSettingsAuthToken } from './api'
@@ -57,8 +58,10 @@ function readTabFromURL(): Tab {
 // Params that are scoped to a single tab and should not linger in the
 // URL once the operator navigates elsewhere. ?device= is meaningful
 // only on Devices, as are ?discovered= and the fleet table's view;
-// ?s= (Settings sub-section) only on Settings.
+// ?s= (Settings sub-section) only on Settings; ?alerts= and ?sev=
+// (the Alerts tab's state and severity) only on Alerts.
 const TAB_SCOPED_PARAMS: Partial<Record<Tab, readonly string[]>> = {
+  alerts: ALERTS_TAB_PARAMS,
   devices: DEVICES_TAB_PARAMS,
   settings: ['s', 'item'],
 }
