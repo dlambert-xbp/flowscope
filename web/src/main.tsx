@@ -7,7 +7,9 @@ import { bootAuth, type ProbeResult } from './authSession'
 import { AuthGate } from './components/login/AuthGate'
 import { AppConfirmProvider } from './components/ui/appConfirm'
 import { AppCrashed, ErrorBoundary } from './components/ui/ErrorBoundary'
+import { NotFound } from './components/ui/NotFound'
 import { getConfig, hydrateConfig, onConfigChange } from './config'
+import { isAppPath } from './lib/appPath'
 import { restoreReturnPath } from './lib/loginReturn'
 import { TimeRangeProvider } from './timeRange'
 import './index.css'
@@ -69,7 +71,7 @@ async function boot() {
   restoreReturnPath()
 }
 
-boot().finally(() => {
+function mount() {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       {/* Last resort: each tab has its own boundary (App.tsx); this one
@@ -87,4 +89,16 @@ boot().finally(() => {
       </ErrorBoundary>
     </StrictMode>,
   )
-})
+}
+
+// Any path but "/" is not a page of this app: say so, and ask the api
+// nothing.
+if (isAppPath(window.location.pathname)) {
+  void boot().finally(mount)
+} else {
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <NotFound pathname={window.location.pathname} />
+    </StrictMode>,
+  )
+}

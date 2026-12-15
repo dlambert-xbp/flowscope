@@ -190,6 +190,11 @@ notice immediately if broken:
     address; "sign out" in the header lands on the sign-in page; with
     reduced motion the background is a still picture that ignores the
     pointer.
+24. Unknown paths (`24-unknown-path.spec.ts`): `/fruitbasket`, `/login`
+    and a nested path are each answered 404 and show "No such page"
+    with the path, not the dashboard, and ask the api for nothing; the
+    link goes to `/`; `/?tab=devices` is still answered 200 with the
+    app.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
