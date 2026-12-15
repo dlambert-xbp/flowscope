@@ -217,6 +217,10 @@ notice immediately if broken:
     changes; state and severity are in the address, survive a reload,
     and leave the address with the tab; a summary tile goes to its
     list.
+27. Nothing is asked of another host (`27-no-external-requests.spec.ts`):
+    walking every tab makes no request outside the app's own origin,
+    and IBM Plex Sans and IBM Plex Mono load from the bundle. The fonts
+    used to come from a font service.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

@@ -12,6 +12,7 @@ import { getConfig, hydrateConfig, onConfigChange } from './config'
 import { isAppPath } from './lib/appPath'
 import { restoreReturnPath } from './lib/loginReturn'
 import { TimeRangeProvider } from './timeRange'
+import './fonts'
 import './index.css'
 
 const queryClient = new QueryClient({
