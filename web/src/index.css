@@ -50,7 +50,7 @@
    hovers step darker from it. Hairlines are 2:1 against the page so
    rules and bar tracks stay visible. Every text tier clears 4.5:1 on
    every background. The state colours clear it on ink, surface and
-   raise; on hover, accent drops to 4.3:1.
+   raise (ok is 4.4:1 on raise); on hover, accent drops to 4.3:1.
    Activated by [data-theme="light"] on <html>; the bootstrap script in
    index.html sets the attribute synchronously to avoid a flash. */
 :root[data-theme="light"] {
@@ -69,14 +69,14 @@
   --color-accent-dim: #6b1f02;
   --color-accent-wash: rgba(255, 91, 31, 0.10);
 
-  --color-crit: #7a0414;
-  --color-crit-wash: rgba(224, 70, 70, 0.12);
+  --color-crit: #8c0a1b;
+  --color-crit-wash: rgba(196, 22, 42, 0.20);
 
-  --color-warn: #584004;
-  --color-warn-wash: rgba(212, 160, 23, 0.16);
+  --color-warn: #6b4000;
+  --color-warn-wash: rgba(214, 150, 0, 0.32);
 
-  --color-ok: #064f2d;
-  --color-ok-wash: rgba(90, 156, 95, 0.11);
+  --color-ok: #08502d;
+  --color-ok-wash: rgba(28, 138, 74, 0.18);
 
   --color-grid-line: #a8a398;
   --color-selection: rgba(200, 64, 13, 0.22);
@@ -84,7 +84,26 @@
   --color-series-2: #04467c;
   --color-series-3: #065f53;
   --color-series-4: #57329a;
+
+  /* Marks: dots, bars, borders and chart strokes. The state colours
+     above are dark enough to read as text on this ground, which makes
+     amber look brown and red look maroon; a mark does not have to be
+     read, so it carries the plain hue. */
+  --color-crit-mark: #c4162a;
+  --color-warn-mark: #c28000;
+  --color-ok-mark: #1c8a4a;
 }
+
+/* In the light theme a filled or outlined state mark uses the mark
+   colour; text keeps the darker tone. Hover fills (hover:bg-warn …)
+   carry text and are left on the text tone. */
+:root[data-theme="light"] .bg-crit { background-color: var(--color-crit-mark); }
+:root[data-theme="light"] .bg-warn { background-color: var(--color-warn-mark); }
+:root[data-theme="light"] .bg-ok { background-color: var(--color-ok-mark); }
+:root[data-theme="light"] .border-crit { border-color: var(--color-crit-mark); }
+:root[data-theme="light"] .border-warn { border-color: var(--color-warn-mark); }
+:root[data-theme="light"] .border-ok { border-color: var(--color-ok-mark); }
+
 
 html, body, #root { height: 100%; }
 body {

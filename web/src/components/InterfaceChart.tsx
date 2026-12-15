@@ -60,7 +60,7 @@ export function InterfaceChart({
   }
   const outSeries = {
     label: 'out',
-    color: resolveColor('--color-ok', '#5a9c5f'),
+    color: resolveColor('--color-ok-mark', resolveColor('--color-ok', '#5a9c5f')),
     values: points.map((p) => p.out_bps),
     format: (v: number) => fmt.bps(v),
   }

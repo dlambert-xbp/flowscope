@@ -297,14 +297,17 @@ type PlotColors = {
 function readPlotColors(): PlotColors {
   const cs = getComputedStyle(document.documentElement)
   const v = (name: string) => cs.getPropertyValue(name).trim()
+  // A drawn state colour is a mark, not text: the light theme gives
+  // marks a plainer hue (index.css); the dark theme has one colour.
+  const mark = (k: string) => v(`--color-${k}-mark`) || v(`--color-${k}`)
   return {
     line: v('--color-line'),
     lineSoft: v('--color-line-soft'),
     faint: v('--color-faint'),
     accent: v('--color-accent'),
-    ok: v('--color-ok'),
-    warn: v('--color-warn'),
-    crit: v('--color-crit'),
+    ok: mark('ok'),
+    warn: mark('warn'),
+    crit: mark('crit'),
   }
 }
 

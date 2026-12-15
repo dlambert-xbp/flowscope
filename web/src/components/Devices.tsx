@@ -1995,14 +1995,14 @@ function rollupOf(
         headline: 'ALL OK',
         unit: '',
         context: `${total} ${total === 1 ? 'supply' : 'supplies'}`,
-        tone: { text: 'text-ok', stroke: 'var(--color-ok, #5a9c5f)' },
+        tone: { text: 'text-ok', stroke: 'var(--color-ok-mark, var(--color-ok, #5a9c5f))' },
       }
     }
     return {
       headline: `${faults} FAULT`,
       unit: '',
       context: `${faults} of ${total} faulted`,
-      tone: { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' },
+      tone: { text: 'text-crit', stroke: 'var(--color-crit-mark, var(--color-crit, #ed424f))' },
     }
   }
 
@@ -2112,8 +2112,8 @@ function reducerFor(kind: DeviceResourceKind): (xs: number[]) => number {
 }
 
 function utilizationToneAt(pct: number): { text: string; stroke: string } {
-  if (pct >= 80) return { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' }
-  if (pct >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a017)' }
+  if (pct >= 80) return { text: 'text-crit', stroke: 'var(--color-crit-mark, var(--color-crit, #ed424f))' }
+  if (pct >= 60) return { text: 'text-warn', stroke: 'var(--color-warn-mark, var(--color-warn, #d4a017))' }
   return { text: 'text-text', stroke: 'var(--color-accent, #ff5b1f)' }
 }
 
@@ -2122,8 +2122,8 @@ function sensorToneFor(
   value: number,
 ): { text: string; stroke: string } {
   if (kind === 'temperature') {
-    if (value >= 75) return { text: 'text-crit', stroke: 'var(--color-crit, #ed424f)' }
-    if (value >= 60) return { text: 'text-warn', stroke: 'var(--color-warn, #d4a017)' }
+    if (value >= 75) return { text: 'text-crit', stroke: 'var(--color-crit-mark, var(--color-crit, #ed424f))' }
+    if (value >= 60) return { text: 'text-warn', stroke: 'var(--color-warn-mark, var(--color-warn, #d4a017))' }
   }
   return { text: 'text-text', stroke: 'var(--color-accent, #ff5b1f)' }
 }
