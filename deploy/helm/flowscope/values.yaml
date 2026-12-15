@@ -121,7 +121,9 @@ api:
     maxUnavailable: 1
   # Shared API token (X-Auth-Token). Never put the token here: name a
   # K8s Secret that holds it and the chart wires it into
-  # FLOWSCOPE_AUTH_TOKEN. Empty secretName = not wired. Create it with:
+  # FLOWSCOPE_AUTH_TOKEN, read through FLOWSCOPE_AUTH_TOKEN_REF
+  # (env:FLOWSCOPE_AUTH_TOKEN unless api.auth.tokenRef names another
+  # source). Empty secretName = not wired. Create it with:
   #   kubectl create secret generic flowscope-auth \
   #     --from-literal=token="$(openssl rand -hex 32)"
   authToken:
@@ -144,6 +146,29 @@ api:
     limits:
       cpu: 1000m
       memory: 512Mi
+  # Auth gate for /api/*.
+  auth:
+    # required | open, pushed into FLOWSCOPE_AUTH_MODE.
+    #   required — a request without a valid credential gets 401, and
+    #              the api refuses to start when no credential source
+    #              exists: no shared token (tokenRef below), no OIDC
+    #              session key (FLOWSCOPE_SESSION_KEY_REF) and no active
+    #              API token in ClickHouse.
+    #              API tokens alone are not a durable source: once the
+    #              last one is revoked or expires, the next pod restart
+    #              fails this check and the api does not start. Set
+    #              tokenRef (or a session key) so a restart never
+    #              depends on them.
+    #   open     — requests are served WITHOUT authentication while no
+    #              credential is configured. Not for production.
+    mode: required
+    # Ref for the shared API token, pushed into FLOWSCOPE_AUTH_TOKEN_REF
+    # when non-empty. Same schemes as secrets.snmpMasterRef:
+    #   env:FLOWSCOPE_AUTH_TOKEN   (set api.authToken.secretName above;
+    #                               the chart then sets this ref itself)
+    #   file:/path                 (mount the file yourself)
+    #   kv:https://my-vault.vault.azure.net/secrets/flowscope-api-token
+    tokenRef: ""
   env:
     FLOWSCOPE_HTTP_ADDR: ":8080"
 

@@ -136,7 +136,7 @@ go test -race ./...                         # Unit tests with race detector (req
 go test -race -tags=integration ./...       # Integration tests (hit a local ClickHouse)
 golangci-lint run                           # Lint
 go run ./cmd/ingest                         # Run ingest locally
-go run ./cmd/api                            # Run api locally</code></pre>
+FLOWSCOPE_AUTH_MODE=open go run ./cmd/api   # Run api locally (default mode "required" exits with no credential source)</code></pre>
 
       <h3>Frontend</h3>
 <pre><code>cd web && npm install
@@ -178,7 +178,8 @@ go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 50000 --duration 60s</code>
           <tr><td><code>FLOWSCOPE_IPFIX_PORT</code></td><td>ingest</td><td>UDP listener (default 4739)</td></tr>
           <tr><td><code>FLOWSCOPE_HTTP_ADDR</code></td><td>api</td><td>Listen address (default <code>:8080</code>)</td></tr>
           <tr><td><code>FLOWSCOPE_CLICKHOUSE_DSN</code></td><td>all</td><td>ClickHouse cluster DSN</td></tr>
-          <tr><td><code>FLOWSCOPE_AUTH_TOKEN_REF</code></td><td>api</td><td>Key Vault reference for the API auth token</td></tr>
+          <tr><td><code>FLOWSCOPE_AUTH_MODE</code></td><td>api</td><td><code>required</code> (default) or <code>open</code>. <code>required</code>: no valid credential = 401, and api refuses to start with no credential source. <code>open</code>: unauthenticated requests pass while no credential is configured; the dev <code>docker-compose.yml</code> sets it</td></tr>
+          <tr><td><code>FLOWSCOPE_AUTH_TOKEN_REF</code></td><td>api</td><td><code>env:</code> / <code>file:</code> / <code>kv:</code> reference for the shared API auth token, resolved by <code>internal/secrets</code></td></tr>
           <tr><td><code>FLOWSCOPE_SNMP_KEY_REF</code></td><td>snmp</td><td>Key Vault reference for the SNMP master key</td></tr>
           <tr><td><code>FLOWSCOPE_LOG_LEVEL</code></td><td>all</td><td><code>debug</code> / <code>info</code> / <code>warn</code> / <code>error</code></td></tr>
           <tr><td><code>FLOWSCOPE_SNMP_WORKERS</code></td><td>snmp</td><td>Worker pool size (default 8)</td></tr>

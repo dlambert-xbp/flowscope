@@ -6,8 +6,9 @@
 # real network gear.
 #
 # Not loaded automatically by `docker compose up` — keeping it out of
-# the auto-load path means local dev defaults to real gosnmp + a real
-# auth gate.
+# the auto-load path means local dev defaults to real gosnmp. The auth
+# gate is not touched here: the base docker-compose.yml sets
+# FLOWSCOPE_AUTH_MODE=open, for local dev and for this stack alike.
 #
 # Overrides:
 #   - FLOWSCOPE_SNMP_MOCK=1 on snmp so the walker emits deterministic

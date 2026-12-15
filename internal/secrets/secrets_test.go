@@ -219,3 +219,77 @@ func TestResolveSNMPMaster_RefFailsDoesNotFallBack(t *testing.T) {
 		t.Fatalf("error %v should reference FLOWSCOPE_SNMP_KEY_REF", err)
 	}
 }
+
+/* ----------------------- ResolveAuthToken ----------------------- */
+
+func TestResolveAuthToken_EnvRef(t *testing.T) {
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN", "")
+	t.Setenv("TEST_API_TOKEN", "from-env-ref")
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN_REF", "env:TEST_API_TOKEN")
+
+	got, err := ResolveAuthToken(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveAuthToken: %v", err)
+	}
+	if got != "from-env-ref" {
+		t.Fatalf("got %q, want from-env-ref", got)
+	}
+}
+
+func TestResolveAuthToken_FileRefPreferredOverLegacy(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "api_token")
+	if err := os.WriteFile(p, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN_REF", "file:"+p)
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN", "from-legacy")
+
+	got, err := ResolveAuthToken(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveAuthToken: %v", err)
+	}
+	if got != "from-file" {
+		t.Fatalf("got %q, want from-file (legacy must not shadow ref; trailing newline stripped)", got)
+	}
+}
+
+func TestResolveAuthToken_LegacyFallback(t *testing.T) {
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN_REF", "")
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN", "legacy-token")
+
+	got, err := ResolveAuthToken(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveAuthToken: %v", err)
+	}
+	if got != "legacy-token" {
+		t.Fatalf("got %q, want legacy-token", got)
+	}
+}
+
+func TestResolveAuthToken_NeitherSet(t *testing.T) {
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN_REF", "")
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN", "")
+
+	got, err := ResolveAuthToken(context.Background())
+	if err != nil {
+		t.Fatalf("ResolveAuthToken: %v", err)
+	}
+	if got != "" {
+		t.Fatalf("got %q, want empty string", got)
+	}
+}
+
+func TestResolveAuthToken_RefFailsDoesNotFallBack(t *testing.T) {
+	// A broken ref must stop startup, not quietly start the api with
+	// the plaintext token (or with none).
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN_REF", "file:/this/path/does/not/exist")
+	t.Setenv("FLOWSCOPE_AUTH_TOKEN", "should-not-be-used")
+
+	_, err := ResolveAuthToken(context.Background())
+	if err == nil {
+		t.Fatal("expected error when _REF is set but resolution fails")
+	}
+	if !strings.Contains(err.Error(), "FLOWSCOPE_AUTH_TOKEN_REF") {
+		t.Fatalf("error %v should reference FLOWSCOPE_AUTH_TOKEN_REF", err)
+	}
+}

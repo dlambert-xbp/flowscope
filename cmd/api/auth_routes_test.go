@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,12 +195,12 @@ func TestReadEndpointsRequireToken(t *testing.T) {
 }
 
 // TestReadGateUnauthBypassWhenNothingConfigured covers the bootstrap
-// mode: when neither SharedToken nor a per-token store is configured,
+// mode (FLOWSCOPE_AUTH_MODE=open): when neither SharedToken nor a per-token store is configured,
 // the read gate must let requests through with subject "unauth-
 // bypass". This is the existing behaviour the write group already
 // has — RequireRead inherits it because it shares requireScope().
 func TestReadGateUnauthBypassWhenNothingConfigured(t *testing.T) {
-	authCfg := authz.Config{} // no token, no store
+	authCfg := authz.Config{Mode: authz.ModeOpen} // open mode, no token, no store
 
 	r := chi.NewRouter()
 	r.Group(func(r chi.Router) {
@@ -218,5 +219,41 @@ func TestReadGateUnauthBypassWhenNothingConfigured(t *testing.T) {
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
+// TestEffectiveConfigReportsAuthMode: /api/config/effective carries
+// auth_mode (FLOWSCOPE_AUTH_MODE as configured) and auth_open (whether
+// unauthenticated requests are let through right now). The SPA shows
+// its "API open" marker on auth_open.
+func TestEffectiveConfigReportsAuthMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		cfg      authz.Config
+		wantMode string
+		wantOpen bool
+	}{
+		{"zero config", authz.Config{}, "required", false},
+		{"required", authz.Config{Mode: authz.ModeRequired, SharedToken: "s"}, "required", false},
+		{"open, no credential", authz.Config{Mode: authz.ModeOpen}, "open", true},
+		{"open, shared token set", authz.Config{Mode: authz.ModeOpen, SharedToken: "s"}, "open", false},
+	}
+	for _, tc := range cases {
+		h := &handlers{authz: tc.cfg}
+		rec := httptest.NewRecorder()
+		h.effectiveConfig(rec, httptest.NewRequest("GET", "/api/config/effective", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.name, rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if body["auth_mode"] != tc.wantMode {
+			t.Errorf("%s: auth_mode = %v, want %q", tc.name, body["auth_mode"], tc.wantMode)
+		}
+		if body["auth_open"] != tc.wantOpen {
+			t.Errorf("%s: auth_open = %v, want %v", tc.name, body["auth_open"], tc.wantOpen)
+		}
 	}
 }

@@ -129,14 +129,49 @@ func run() error {
 	// h.refreshResolver; the tick is the multi-replica safety net.
 	go refreshResolverLoop(ctx, settingsStore, resolver)
 
+	// Auth gate. FLOWSCOPE_AUTH_MODE is "required" (the default: a
+	// request without a valid credential gets 401) or "open" (requests
+	// pass unauthenticated while no credential is configured — the dev
+	// compose file opts in). Anything else stops the api here.
+	authMode, err := authz.ParseMode(os.Getenv("FLOWSCOPE_AUTH_MODE"))
+	if err != nil {
+		return fmt.Errorf("FLOWSCOPE_AUTH_MODE: %w", err)
+	}
+	// Shared token through internal/secrets — FLOWSCOPE_AUTH_TOKEN_REF
+	// preferred, plaintext FLOWSCOPE_AUTH_TOKEN as a deprecation-warned
+	// fallback.
+	sharedToken, err := secrets.ResolveAuthToken(ctx)
+	if err != nil {
+		return fmt.Errorf("auth token: %w", err)
+	}
 	authCfg := authz.Config{
-		SharedToken: os.Getenv("FLOWSCOPE_AUTH_TOKEN"),
+		Mode:        authMode,
+		SharedToken: sharedToken,
 		Tokens:      settingsStore.APITokens,
 	}
 	// Wire session source only when the signer is built. nil leaves the
 	// existing shared/per-token paths unchanged.
 	if sessAdp != nil {
 		authCfg.Sessions = sessAdp
+	}
+	// "required" with nothing that could authenticate a request (no
+	// shared token, no session key, no active API token) would answer
+	// 401 to everything and could not be bootstrapped: stop instead.
+	if err := authCfg.ValidateStartup(ctx); err != nil {
+		if errors.Is(err, authz.ErrNoCredentialSource) {
+			return fmt.Errorf("%w: set FLOWSCOPE_AUTH_TOKEN_REF (shared token) or FLOWSCOPE_SESSION_KEY_REF (OIDC login), or mint an API token; FLOWSCOPE_AUTH_MODE=open runs without authentication", err)
+		}
+		return fmt.Errorf("auth startup check: %w", err)
+	}
+	if authCfg.EffectiveMode() == authz.ModeOpen {
+		slog.Warn("FLOWSCOPE_AUTH_MODE=open — requests are served WITHOUT authentication while no shared token, API token or OIDC session key is configured; counted in flowscope_api_unauth_requests_total",
+			"open_now", authCfg.Open(ctx),
+		)
+	} else {
+		slog.Info("api auth required",
+			"shared_token", sharedToken != "",
+			"oidc_sessions", authCfg.Sessions != nil,
+		)
 	}
 
 	// Webhook test endpoint reuses the dispatcher's delivery pipeline.
@@ -169,7 +204,8 @@ func run() error {
 		ingestHealthHTTP: &http.Client{
 			Timeout: 3 * time.Second,
 		},
-		rdns: rdns.New(rdns.Options{}),
+		rdns:  rdns.New(rdns.Options{}),
+		authz: authCfg,
 		auth: authDeps{
 			signer:  signer,
 			store:   settingsStore.OIDC,
@@ -222,7 +258,8 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 	// /api/config/effective is the unauthenticated bootstrap call the
 	// SPA makes before it has a chance to attach the X-Auth-Token
 	// header (the token is loaded from localStorage on first render).
-	// It returns brand / theme defaults only, no flow data.
+	// It returns brand / theme defaults and the auth mode only, no
+	// flow data.
 	r.Get("/api/config/effective", h.effectiveConfig)
 
 	// OIDC Phase 2 endpoints — all unauthenticated by design (users
@@ -238,10 +275,10 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 	// alert / SNMP-derived data — plus the /api/health/* operator
 	// views and /api/dns/lookup, which surface flow-derived counters
 	// and reverse-DNS for in-flight addresses — is wrapped in
-	// RequireRead so the X-Auth-Token check is enforced when a
-	// SharedToken (or a per-token store) is configured. When neither
-	// is configured the middleware lets the request through and
-	// stamps subject "unauth-bypass" for audit visibility — same
+	// RequireRead so a valid credential is required. Only with
+	// FLOWSCOPE_AUTH_MODE=open, and only while no credential is
+	// configured, does the middleware let the request through and
+	// stamp subject "unauth-bypass" for audit visibility — same
 	// behaviour as the write group below.
 	r.Group(func(r chi.Router) {
 		r.Use(authCfg.RequireRead())

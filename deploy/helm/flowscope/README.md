@@ -52,7 +52,9 @@ Secrets or Key Vault references:
 | Setting | Purpose |
 |---|---|
 | `secrets.backend`, `secrets.snmpMasterRef` | Where the SNMP master key comes from: a K8s Secret as an env var (`env`), a mounted Secret (`file`) or Azure Key Vault through Workload Identity (`kv`). Set both together; the comments in [`values.yaml`](values.yaml) give the ref format for each backend. |
-| `api.authToken.secretName` / `.secretKey` | K8s Secret holding the shared `X-Auth-Token`; wired into `FLOWSCOPE_AUTH_TOKEN`. Empty (the default) leaves the variable unset. |
+| `api.auth.mode` | `required` (default) or `open`, pushed into `FLOWSCOPE_AUTH_MODE`. With `required` the api refuses to start until a credential source exists: the shared token below, a session key, or an active API token. |
+| `api.authToken.secretName` / `.secretKey` | K8s Secret holding the shared `X-Auth-Token`; wired into `FLOWSCOPE_AUTH_TOKEN` and read through `FLOWSCOPE_AUTH_TOKEN_REF=env:FLOWSCOPE_AUTH_TOKEN`. Empty (the default) leaves both unset. |
+| `api.auth.tokenRef` | Another source for the shared token (`file:` / `kv:` ref), pushed into `FLOWSCOPE_AUTH_TOKEN_REF`; takes precedence over the Secret wiring above. |
 | `api.sessionKey.ref`, `.secretName` / `.secretKey` | OIDC session signing key (`FLOWSCOPE_SESSION_KEY_REF`). Empty (the default) leaves OIDC sign-in off. |
 
 ## Things to know
@@ -193,8 +195,11 @@ kubectl create secret generic flowscope-snmp \
 # 4. Install. kind has no cloud load balancer, so a LoadBalancer
 #    Service never gets an address and --wait would time out on it;
 #    NodePort is enough to prove the pods come up.
+#    api.auth.mode=open because this throwaway cluster has no API
+#    credential; with the default (required) the api refuses to start.
 helm install flowscope deploy/helm/flowscope \
-  --set ingest.service.type=NodePort --wait --timeout 5m
+  --set ingest.service.type=NodePort --set api.auth.mode=open \
+  --wait --timeout 5m
 
 # 5. Check.
 kubectl get pods,svc,pdb,hpa

@@ -174,6 +174,14 @@ services:
     environment:
       FLOWSCOPE_HTTP_ADDR: ":8080"
       FLOWSCOPE_CLICKHOUSE_DSN: "clickhouse://flowscope:flowscope@clickhouse:9000/flowscope"
+      # Auth gate. "open" keeps this dev stack frictionless: while no
+      # shared token, API token or OIDC session key is configured the
+      # api serves every request WITHOUT authentication (counted in
+      # flowscope_api_unauth_requests_total, flagged in the UI strip).
+      # The binary default is "required", which refuses to start with
+      # no credential; anything reachable by others should use it and
+      # set FLOWSCOPE_AUTH_TOKEN_REF (env:/file:/kv:).
+      FLOWSCOPE_AUTH_MODE: "open"
       # MUST resolve to the same master as the snmp + alert services;
       # the api uses it to encrypt/decrypt credentials posted to
       # /api/snmp/credentials and to seal webhook + OIDC secrets.

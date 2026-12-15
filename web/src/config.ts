@@ -14,6 +14,15 @@ export type EffectiveConfig = {
   // in Devices → Discovered ('approval'). The value at page load: the
   // Discovered list itself carries the current one.
   new_devices: 'auto' | 'approval'
+  // FLOWSCOPE_AUTH_MODE as the api runs it. 'required': a request
+  // without a valid credential gets 401. 'open': the operator opted in
+  // to serving requests unauthenticated while no credential exists.
+  auth_mode: 'open' | 'required'
+  // Whether the api lets unauthenticated requests through right now:
+  // open mode AND no shared token, API token or OIDC session key
+  // configured. It changes when the first API token is minted or the
+  // last one is revoked or expires; the strip re-reads it (App.tsx).
+  auth_open: boolean
 }
 
 const DEFAULTS: EffectiveConfig = {
@@ -21,9 +30,18 @@ const DEFAULTS: EffectiveConfig = {
   default_time_range: '5m',
   timezone: 'UTC',
   new_devices: 'auto',
+  // Unknown until the api answers: claim nothing rather than show a
+  // warning that may be false.
+  auth_mode: 'required',
+  auth_open: false,
 }
 
 let cached: EffectiveConfig = DEFAULTS
+
+// Query key under which the strip re-reads the effective config for
+// its "API open" marker. Whatever changes auth_open (minting or
+// revoking an API token) invalidates it.
+export const EFFECTIVE_CONFIG_KEY = ['effective-config'] as const
 
 // The last config the api gave this browser. A page load whose config
 // request fails or is slow starts from it, not from DEFAULTS: without
@@ -106,7 +124,12 @@ function retry(attempt: number) {
 // anything. Every consumer must still tolerate DEFAULTS.
 export async function hydrateConfig(): Promise<void> {
   if (await load(BOOT_TIMEOUT_MS)) return
-  if (cached === DEFAULTS) cached = { ...DEFAULTS, ...readStored() }
+  // The stored copy seeds display settings only. Whether the api is
+  // open is never taken from an old answer: the strip would warn, or
+  // stay silent, about a state that may have changed.
+  if (cached === DEFAULTS) {
+    cached = { ...DEFAULTS, ...readStored(), auth_mode: DEFAULTS.auth_mode, auth_open: DEFAULTS.auth_open }
+  }
   retry(0)
 }
 
