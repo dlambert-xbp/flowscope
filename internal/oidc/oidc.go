@@ -45,11 +45,38 @@ type Provider struct {
 // does when the app registration's manifest has groupMembershipClaims
 // set. v1 of FlowScope reads it but does not yet map it to scope (see
 // docs/oidc-setup.md).
+//
+// Email, EmailVerified and HD feed the sign-in policy
+// (internal/ssopolicy, applied in cmd/api's /auth/callback):
+//
+//   - EmailVerified is the standard email_verified claim. A token that
+//     does not carry it reads false. Google always sends it; Entra ID
+//     never does.
+//   - HD is Google's hosted-domain claim: the Workspace domain of the
+//     account, absent for a consumer account. No other provider sends
+//     it.
 type Claims struct {
-	Sub    string   `json:"sub"`
-	Email  string   `json:"email"`
-	Name   string   `json:"name"`
-	Groups []string `json:"groups"`
+	Sub           string    `json:"sub"`
+	Email         string    `json:"email"`
+	EmailVerified BoolClaim `json:"email_verified"`
+	HD            string    `json:"hd"`
+	Name          string    `json:"name"`
+	Groups        []string  `json:"groups"`
+}
+
+// BoolClaim is a boolean claim that is true only for the JSON value
+// true or the JSON string "true". OIDC Core defines email_verified as
+// a boolean, but some providers send it as a string; every other
+// value (false, "false", null, a number, anything else) reads false,
+// so an unexpected encoding can only make a login stricter.
+type BoolClaim bool
+
+// UnmarshalJSON implements json.Unmarshaler. It never returns an
+// error: an unreadable value is false.
+func (b *BoolClaim) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	*b = s == "true" || s == `"true"`
+	return nil
 }
 
 // New discovers issuer and builds a verifier + oauth2 config. The

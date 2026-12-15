@@ -27,6 +27,22 @@ var (
 			Help: "Requests served without authentication because FLOWSCOPE_AUTH_MODE=open and no credential is configured.",
 		},
 	)
+
+	// AuthOIDCRejectedTotal counts OIDC logins the api refused after
+	// the provider had authenticated the person, by reason. The
+	// reasons are the closed set in internal/ssopolicy
+	// (no_allowed_domains, no_email, email_unverified,
+	// domain_not_allowed, hd_not_allowed); the email and its domain
+	// are never a label. cmd/api registers every reason at zero on
+	// startup, so a rate over the series works from the first
+	// rejection.
+	AuthOIDCRejectedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_auth_oidc_rejected_total",
+			Help: "OIDC logins refused by the sign-in policy (allowed domains, verified email), by reason.",
+		},
+		[]string{"reason"},
+	)
 )
 
 // Listener / receiver metrics.

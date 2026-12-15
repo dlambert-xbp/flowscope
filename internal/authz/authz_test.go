@@ -326,6 +326,98 @@ func TestSessionInsufficientScopeReturns403(t *testing.T) {
 	}
 }
 
+// A read or write SSO session must not shadow an admin credential sent
+// with the same request: the admin token is the break-glass path when
+// the SSO settings give the operator less than admin.
+func TestLowScopeSessionDefersToSufficientToken(t *testing.T) {
+	sess := func(scope string) *fakeSession {
+		return &fakeSession{sub: Subject{Source: "session", Actor: "bob@example.com", Scope: scope, Email: "bob@example.com"}}
+	}
+
+	t.Run("admin API token on an admin route", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_admin", scope: "admin", id: uuid.New(), activeCount: 1}
+		cfg := Config{Tokens: tk, Sessions: sess("read")}
+		w := httptest.NewRecorder()
+		cfg.RequireAdmin()(okHandler(t, "token")).ServeHTTP(w, req("fls_admin"))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+		if tk.used != 1 {
+			t.Errorf("MarkUsed calls = %d, want 1", tk.used)
+		}
+	})
+
+	t.Run("shared token on an admin route", func(t *testing.T) {
+		cfg := Config{SharedToken: "shared", Sessions: sess("write")}
+		w := httptest.NewRecorder()
+		cfg.RequireAdmin()(okHandler(t, "shared")).ServeHTTP(w, req("shared"))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+	})
+
+	t.Run("write token on a write route, read session", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_write", scope: "write", id: uuid.New(), activeCount: 1}
+		cfg := Config{Tokens: tk, Sessions: sess("read")}
+		w := httptest.NewRecorder()
+		cfg.RequireWrite()(okHandler(t, "token")).ServeHTTP(w, req("fls_write"))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+	})
+
+	refused := func(t *testing.T, cfg Config, token string) {
+		t.Helper()
+		mw := cfg.RequireAdmin()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("handler should not be called")
+		}))
+		w := httptest.NewRecorder()
+		mw.ServeHTTP(w, req(token))
+		if w.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", w.Code)
+		}
+	}
+
+	t.Run("token whose scope is also too low stays 403", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_write", scope: "write", id: uuid.New(), activeCount: 1}
+		refused(t, Config{Tokens: tk, Sessions: sess("read")}, "fls_write")
+		if tk.used != 0 {
+			t.Errorf("an insufficient token was marked used (%d)", tk.used)
+		}
+	})
+
+	t.Run("wrong token stays 403", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_admin", scope: "admin", id: uuid.New(), activeCount: 1}
+		refused(t, Config{SharedToken: "shared", Tokens: tk, Sessions: sess("read")}, "nope")
+	})
+
+	t.Run("no token stays 403", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_admin", scope: "admin", id: uuid.New(), activeCount: 1}
+		refused(t, Config{SharedToken: "shared", Tokens: tk, Sessions: sess("read")}, "")
+	})
+
+	// Open mode with nothing else configured: the low-scope session
+	// must not fall into the unauthenticated bypass.
+	t.Run("open mode never bypasses a low-scope session", func(t *testing.T) {
+		refused(t, Config{Mode: ModeOpen, Sessions: sess("read")}, "")
+		refused(t, Config{Mode: ModeOpen, Sessions: sess("read")}, "anything")
+	})
+
+	// A session that is sufficient still wins: the token is not read.
+	t.Run("sufficient session is not replaced by the token", func(t *testing.T) {
+		tk := &fakeTokens{plain: "fls_admin", scope: "admin", id: uuid.New(), activeCount: 1}
+		cfg := Config{Tokens: tk, Sessions: sess("admin")}
+		w := httptest.NewRecorder()
+		cfg.RequireAdmin()(okHandler(t, "session")).ServeHTTP(w, req("fls_admin"))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+		if tk.used != 0 {
+			t.Errorf("token path was consulted (used=%d)", tk.used)
+		}
+	})
+}
+
 /* ----------------------------- Read group with sessions ----------------------------- */
 
 // All three scopes (read / write / admin) must satisfy a read route —

@@ -273,6 +273,43 @@ test('with SSO on, the token form is behind "Use an API token", and SSO returns 
   expect(new URL(page.url()).search).toBe('')
 })
 
+// The api refuses a login its sign-in policy does not admit and sends
+// the browser to /?auth_error=<reason>, with no session.
+test('a login the api refused says why, and the reason leaves the address', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await gateApi(page, { oidc: true })
+  await page.goto('/?tab=devices&auth_error=domain_not_allowed')
+
+  const refused = page.getByTestId('signin-sso-refused')
+  await expect(refused).toBeVisible()
+  await expect(refused).toHaveAttribute('data-reason', 'domain_not_allowed')
+  await expect(refused).toContainText('not allowed to sign in')
+  // Both ways in are still offered.
+  await expect(page.getByTestId('signin-sso')).toBeVisible()
+  await expect(page.getByTestId('signin-use-token')).toBeVisible()
+  // The reason is gone from the address; the rest of it is kept.
+  await expect.poll(() => new URL(page.url()).search).toBe('?tab=devices')
+
+  // A token still gets in, at the address asked for.
+  await page.getByTestId('signin-use-token').click()
+  await signInWithToken(page, GOOD)
+  await expect(page.getByTestId('tab-panel-devices')).toBeVisible()
+  expect(new URL(page.url()).searchParams.has('auth_error')).toBe(false)
+
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+test('a reason the page does not know is not repeated from the address', async ({ page }) => {
+  await gateApi(page, { oidc: true })
+  await page.goto('/?auth_error=call-0800-555-0100')
+
+  const refused = page.getByTestId('signin-sso-refused')
+  await expect(refused).toBeVisible()
+  await expect(refused).toHaveAttribute('data-reason', 'unknown')
+  await expect(refused).not.toContainText('0800')
+  await expect(page.getByTestId('signin-page')).not.toContainText('0800')
+})
+
 test('an open api shows the app directly', async ({ page }) => {
   const gate = await gateApi(page, { open: true })
   await page.goto(DEEP_LINK)

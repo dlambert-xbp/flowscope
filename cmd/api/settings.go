@@ -991,7 +991,7 @@ func (h *handlers) resolveWebhookSecret(ctx context.Context, id string) (string,
 
 func (h *handlers) getOIDC(w http.ResponseWriter, r *http.Request) {
 	if h.settings.store == nil {
-		writeJSON(w, http.StatusOK, settings.OIDCConfig{LoginFlowStatus: settings.LoginFlowStatusPhase2})
+		writeJSON(w, http.StatusOK, settings.DefaultOIDCConfig())
 		return
 	}
 	c, err := h.settings.store.OIDC.Get(r.Context())
@@ -1010,6 +1010,13 @@ func (h *handlers) putOIDC(w http.ResponseWriter, r *http.Request) {
 	var c settings.OIDCConfig
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// Validate first, so a refused config is a 400 that names the
+	// field, and so the answer and the audit row carry the stored form
+	// (domains and emails lower-cased and de-duplicated).
+	if err := settings.NormalizeOIDC(&c); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	before, _ := h.settings.store.OIDC.Get(r.Context())

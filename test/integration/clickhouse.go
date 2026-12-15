@@ -153,6 +153,9 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		"webhook_endpoints",
 		"webhook_dispatcher_state",
 		"webhook_deliveries",
+		// The single OIDC config row (000005, 000030); the sign-in
+		// policy tests start from "never saved".
+		"oidc_config",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.
