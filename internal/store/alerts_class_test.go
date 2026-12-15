@@ -26,13 +26,17 @@ func TestSQLAnomalyOwner(t *testing.T) {
 	if strings.Contains(frag, "?") {
 		t.Errorf("fragment has a bound parameter:\n%s", frag)
 	}
+	// The newest version is the one FINAL keeps, as in Settings, not
+	// argMax over a time that two edits in one second share.
+	if strings.Contains(frag, "argMax") {
+		t.Errorf("fragment picks the instance version with argMax:\n%s", frag)
+	}
 	for _, want := range []string{
 		"the_owner IN (",
 		"the_owner NOT IN (SELECT instance_id FROM alert_rule_instances)",
 		"i_class = 'anomaly'",
 		"i_class NOT IN ('alert', 'anomaly')",
-		"argMax(class, updated_at)",
-		"argMax(template_id, updated_at)",
+		"FROM alert_rule_instances FINAL",
 	} {
 		if !strings.Contains(frag, want) {
 			t.Errorf("fragment lacks %q:\n%s", want, frag)

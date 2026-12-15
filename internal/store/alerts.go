@@ -250,16 +250,22 @@ func SQLAnomalyOwner(ownerExpr, ruleExpr string) string {
 }
 
 // sqlInstanceClass reads, per rule instance, the class and template of
-// its newest version, tombstones included (see SQLAnomalyOwner). The
-// aliases must not be column names of alert_rule_instances: an alias in
-// a ClickHouse SELECT hides the column of the same name.
+// its newest version, tombstones included (see SQLAnomalyOwner).
+//
+// FINAL, not argMax over updated_at: the settings store writes
+// updated_at to the whole second, so two edits in one second tie.
+// FINAL then keeps the one written last, which is also the version
+// Settings shows (it reads with FINAL too); argMax would pick either,
+// and this fragment could disagree with the editor.
+//
+// The aliases must not be column names of alert_rule_instances: an
+// alias in a ClickHouse SELECT hides the column of the same name.
 const sqlInstanceClass = `
             SELECT
                 instance_id,
-                argMax(class, updated_at)       AS i_class,
-                argMax(template_id, updated_at) AS i_template
-            FROM alert_rule_instances
-            GROUP BY instance_id`
+                class       AS i_class,
+                template_id AS i_template
+            FROM alert_rule_instances FINAL`
 
 // sqlAnomalyByDefault is a SQL condition that holds when templateExpr
 // names a template that is an anomaly by default (alertclass). A

@@ -55,8 +55,10 @@ export function Anomalies({
   // The row whose detail is open. Set on click, before any fetch.
   const [selected, setSelected] = useState<Anomaly | null>(null)
 
-  // Keyed under 'alerts' like every other alert-derived query, so an
-  // ack or close in the detail refreshes this list too. A plain
+  // Keyed under 'alerts' like every other alert-derived query, so
+  // anything that invalidates ['alerts'] refreshes this list too. The
+  // detail opened from a row is read-only: it has no acknowledge or
+  // close, so nothing in this view changes the list itself. A plain
   // interval, not the page's live interval: this list has its own
   // window, and a fixed page range must not freeze it.
   const q = useQuery({

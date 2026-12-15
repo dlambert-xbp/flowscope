@@ -112,11 +112,18 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 		// alert-by-default rule an operator made an anomaly.
 		instanceVersion{id: "inst_promoted", template: baselineRule, class: "alert", updatedAt: longAgo, updatedBy: "alice"},
 		instanceVersion{id: "inst_demoted", template: heavyRule, class: "anomaly", updatedAt: longAgo, updatedBy: "alice"},
+		// A deleted instance: its last version is the tombstone the delete
+		// wrote, and only the tombstone says anomaly. Were tombstones not
+		// read, or read behind the older version, heavy_talker's default
+		// would make what it fired an alert.
+		instanceVersion{id: "inst_deleted", template: heavyRule, class: "", updatedAt: longAgo.Add(-time.Hour), updatedBy: "alice"},
+		instanceVersion{id: "inst_deleted", template: heavyRule, class: "anomaly", updatedAt: longAgo, updatedBy: "__deleted__"},
 	)
 	insertAlertRows(ctx, t, h.Conn,
 		// Anomalies.
 		alertRow{ts: at(30), ruleID: baselineRule, instanceID: "seed_" + baselineRule, state: "opened", severity: "warning", scope: "baseline-seed", groupKey: "g", title: "baseline"},
 		alertRow{ts: at(15), ruleID: heavyRule, instanceID: "inst_demoted", state: "opened", severity: "warning", scope: "heavy-demoted", groupKey: "g", title: "heavy"},
+		alertRow{ts: at(17), ruleID: heavyRule, instanceID: "inst_deleted", state: "opened", severity: "warning", scope: "heavy-deleted", groupKey: "g", title: "heavy"},
 		// Written before instances existed: no instance_id, so it
 		// belongs to the seed of its rule.
 		alertRow{ts: at(40), ruleID: baselineRule, state: "opened", severity: "warning", scope: "baseline-legacy", groupKey: "g", title: "baseline"},
@@ -156,18 +163,18 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 
 	// The anomaly list holds the rest: newest opened first, open or
 	// closed, and only what opened or was active in the window.
-	wantDay := []string{"heavy-demoted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-ended", "baseline-long"}
+	wantDay := []string{"heavy-demoted", "heavy-deleted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-ended", "baseline-long"}
 	got, total := anomalyScopes(ctx, t, h.Conn, 24, 100, 0)
 	if !reflect.DeepEqual(got, wantDay) || total != uint64(len(wantDay)) {
 		t.Fatalf("anomalies in 24 h = %v (total %d), want %v", got, total, wantDay)
 	}
-	wantThreeDays := []string{"heavy-demoted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-ended", "baseline-long", "baseline-old"}
+	wantThreeDays := []string{"heavy-demoted", "heavy-deleted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-ended", "baseline-long", "baseline-old"}
 	if got, total := anomalyScopes(ctx, t, h.Conn, 72, 100, 0); !reflect.DeepEqual(got, wantThreeDays) || total != uint64(len(wantThreeDays)) {
 		t.Fatalf("anomalies in 72 h = %v (total %d), want %v", got, total, wantThreeDays)
 	}
-	// The last hour: the four that opened in it, and the one that
+	// The last hour: the five that opened in it, and the one that
 	// opened two days ago and is still active.
-	wantHour := []string{"heavy-demoted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-long"}
+	wantHour := []string{"heavy-demoted", "heavy-deleted", "baseline-gone", "baseline-seed", "baseline-legacy", "baseline-long"}
 	if got, total := anomalyScopes(ctx, t, h.Conn, 1, 100, 0); !reflect.DeepEqual(got, wantHour) || total != uint64(len(wantHour)) {
 		t.Fatalf("anomalies in 1 h = %v (total %d), want %v", got, total, wantHour)
 	}
@@ -217,13 +224,24 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 		t.Fatalf("alert list after closing an anomaly = %v, want %v", got, wantAlerts)
 	}
 
-	// A deleted instance keeps a tombstone that carries its class, so
-	// what it fired stays an anomaly.
+	// Two versions written in the same second, as two quick edits in
+	// Settings are (the settings store writes updated_at to the whole
+	// second): the one written last is the instance's class. Here the
+	// first would make heavy-demoted an alert and the second, a delete,
+	// keeps it an anomaly. Two inserts, so the order is the order they
+	// were written in.
+	sameSecond := now.Add(-time.Minute).Truncate(time.Second)
 	insertInstanceVersion(ctx, t, h.Conn,
-		instanceVersion{id: "inst_demoted", template: heavyRule, class: "anomaly", updatedAt: now.Add(-time.Minute), updatedBy: "__deleted__"},
+		instanceVersion{id: "inst_demoted", template: heavyRule, class: "alert", updatedAt: sameSecond, updatedBy: "alice"},
+	)
+	insertInstanceVersion(ctx, t, h.Conn,
+		instanceVersion{id: "inst_demoted", template: heavyRule, class: "anomaly", updatedAt: sameSecond, updatedBy: "__deleted__"},
 	)
 	if got := alertScopes(ctx, t, h.Conn); !reflect.DeepEqual(got, wantAlerts) {
-		t.Fatalf("alert list after deleting the demoted instance = %v, want %v", got, wantAlerts)
+		t.Fatalf("alert list after two versions of the demoted instance in one second = %v, want %v", got, wantAlerts)
+	}
+	if got, total := anomalyScopes(ctx, t, h.Conn, 24, 100, 0); !reflect.DeepEqual(got, wantDay) || total != uint64(len(wantDay)) {
+		t.Fatalf("anomalies after two versions of the demoted instance in one second = %v (total %d), want %v", got, total, wantDay)
 	}
 
 	// Changing an instance's class moves what it has fired, both ways:
@@ -236,7 +254,7 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 	if got, want := alertScopes(ctx, t, h.Conn), []string{"192.0.2.7"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("alert list after the class changes = %v, want %v", got, want)
 	}
-	wantMoved := []string{"baseline-promoted", "heavy-demoted", "baseline-gone", "heavy-seed", "baseline-seed", "baseline-legacy", "heavy-ended", "baseline-ended", "baseline-long"}
+	wantMoved := []string{"baseline-promoted", "heavy-demoted", "heavy-deleted", "baseline-gone", "heavy-seed", "baseline-seed", "baseline-legacy", "heavy-ended", "baseline-ended", "baseline-long"}
 	if got, total := anomalyScopes(ctx, t, h.Conn, 24, 100, 0); !reflect.DeepEqual(got, wantMoved) || total != uint64(len(wantMoved)) {
 		t.Fatalf("anomalies after the class changes = %v (total %d), want %v", got, total, wantMoved)
 	}
