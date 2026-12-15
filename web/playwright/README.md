@@ -210,6 +210,13 @@ notice immediately if broken:
     wider, and the account group at the right end of the header is
     inside it. The header's tabs used to push the whole page past
     the right edge by their counts' width.
+26. The Alerts tab's severity filter (`26-alerts-severity-filter.spec.ts`),
+    with the alerts stubbed: All / Critical / Warning / Info narrow the
+    list and show how many alerts of the list each has; a severity with
+    none says so and offers the rest; the filter stays when the state
+    changes; state and severity are in the address, survive a reload,
+    and leave the address with the tab; a summary tile goes to its
+    list.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

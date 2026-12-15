@@ -1,16 +1,61 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { api, fmt, HttpError } from '../api'
 import type { Alert, AlertSummary } from '../api'
+import {
+  bySeverity,
+  readAlertView,
+  severityCounts,
+  SEVERITY_FILTERS,
+  withAlertView,
+  type AlertState,
+  type AlertView,
+  type SeverityFilter,
+} from '../lib/alertFilter'
 import { AlertDetail } from './AlertDetail'
 
-type StateFilter = 'open' | 'acknowledged' | 'closed'
+type StateFilter = AlertState
+
+const SEVERITY_LABEL: Record<SeverityFilter, string> = {
+  all: 'All',
+  critical: 'Critical',
+  warning: 'Warning',
+  info: 'Info',
+}
+
+// What the list says when it has nothing to show.
+const STATE_PHRASE: Record<StateFilter, string> = {
+  open: 'are open',
+  acknowledged: 'are acknowledged',
+  closed: 'were closed in the last 24 hours',
+}
 
 // Alerts tab — summary stats up top, filter tabs (Open / Acknowledged
-// / Closed 24h), and a list of alerts each rendered as its own
-// "story" with severity, scope, runbook, and ack/close actions.
+// / Closed 24h) with a severity filter beside them, and a list of
+// alerts each rendered as its own "story" with severity, scope,
+// runbook, and ack/close actions.
+//
+// The state and the severity are in the address (lib/alertFilter.ts).
+// The api returns every alert in a state, so the severity filter is
+// applied here and its counts are of the list on screen.
 export function Alerts() {
-  const [state, setState] = useState<StateFilter>('open')
+  const [view, setViewState] = useState<AlertView>(() => readAlertView(window.location.search))
+  // Back and forward restore the view the address names.
+  useEffect(() => {
+    const onPop = () => setViewState(readAlertView(window.location.search))
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+  // Render on state change: the view flips first, the address follows.
+  const setView = (next: AlertView) => {
+    setViewState(next)
+    const search = withAlertView(window.location.search, next)
+    if (search !== window.location.search) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + search + window.location.hash)
+    }
+  }
+  const state = view.state
+  const setState = (s: StateFilter) => setView({ ...view, state: s })
   // Selected alert for the detail modal. Setting this is the
   // synchronous state flip the click handler does *before* the fetch
   // — that's what makes the modal feel immediate (memory:
@@ -34,19 +79,27 @@ export function Alerts() {
   })
   const counts = summary.data
   const totalOpen = counts ? counts.open_critical + counts.open_warning + counts.open_info : 0
+  const all = list.data?.alerts ?? []
+  const shown = bySeverity(all, view.sev)
 
   return (
     <div>
-      <SummaryBar counts={counts} />
+      <SummaryBar counts={counts} view={view} onView={setView} />
       <FilterTabs
         active={state}
         onChange={setState}
         openCount={totalOpen}
         ackCount={counts?.acknowledged ?? 0}
         closedCount={counts?.closed_last_24h ?? 0}
+        sev={view.sev}
+        onSev={(sev) => setView({ ...view, sev })}
+        sevCounts={list.data ? severityCounts(all) : null}
       />
       <List
-        alerts={list.data?.alerts ?? []}
+        alerts={shown}
+        view={view}
+        hidden={all.length - shown.length}
+        onShowAll={() => setView({ ...view, sev: 'all' })}
         loading={list.isLoading}
         error={list.error as Error | undefined}
         onSelect={setSelected}
@@ -62,12 +115,22 @@ export function Alerts() {
 
 /* ----------------------------- Summary stats ----------------------------- */
 
-function SummaryBar({ counts }: { counts?: AlertSummary }) {
-  const tiles: { label: string; value: number; tone: 'crit' | 'warn' | 'info' | 'ok' }[] = [
-    { label: 'critical · open', value: counts?.open_critical ?? 0, tone: 'crit' },
-    { label: 'warning · open', value: counts?.open_warning ?? 0, tone: 'warn' },
-    { label: 'info · open', value: counts?.open_info ?? 0, tone: 'info' },
-    { label: 'closed · 24h', value: counts?.closed_last_24h ?? 0, tone: 'ok' },
+// Each tile is also the way to its list: "critical · open" shows the
+// open critical alerts, "closed · 24h" everything closed.
+function SummaryBar({
+  counts,
+  view,
+  onView,
+}: {
+  counts?: AlertSummary
+  view: AlertView
+  onView: (v: AlertView) => void
+}) {
+  const tiles: { id: string; label: string; value: number; tone: 'crit' | 'warn' | 'info' | 'ok'; to: AlertView }[] = [
+    { id: 'critical', label: 'critical · open', value: counts?.open_critical ?? 0, tone: 'crit', to: { state: 'open', sev: 'critical' } },
+    { id: 'warning', label: 'warning · open', value: counts?.open_warning ?? 0, tone: 'warn', to: { state: 'open', sev: 'warning' } },
+    { id: 'info', label: 'info · open', value: counts?.open_info ?? 0, tone: 'info', to: { state: 'open', sev: 'info' } },
+    { id: 'closed', label: 'closed · 24h', value: counts?.closed_last_24h ?? 0, tone: 'ok', to: { state: 'closed', sev: 'all' } },
   ]
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 border-b border-line">
@@ -89,10 +152,16 @@ function SummaryBar({ counts }: { counts?: AlertSummary }) {
                 ? 'text-accent'
                 : 'text-ok'
         const visible = t.tone === 'info' ? '' : t.value > 0 ? wash : ''
+        const on = view.state === t.to.state && view.sev === t.to.sev
         return (
-          <div
+          <button
             key={i}
-            className={`px-4 py-3.5 border-r border-line last:border-r-0 ${visible}`}
+            type="button"
+            onClick={() => onView(t.to)}
+            aria-pressed={on}
+            title={`Show ${t.label.replace(' · ', ', ')}`}
+            data-testid={`alerts-tile-${t.id}`}
+            className={`relative text-left px-4 py-3.5 border-r border-line last:border-r-0 hover:brightness-95 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent ${visible}`}
           >
             <div className="text-[10px] uppercase tracking-[0.1em] font-mono font-semibold text-faint mb-1.5">
               {t.label}
@@ -104,7 +173,8 @@ function SummaryBar({ counts }: { counts?: AlertSummary }) {
             >
               {fmt.num(t.value)}
             </div>
-          </div>
+            {on && <span className="absolute left-0 right-0 bottom-0 h-0.5 bg-accent" aria-hidden />}
+          </button>
         )
       })}
     </div>
@@ -119,15 +189,23 @@ function FilterTabs({
   openCount,
   ackCount,
   closedCount,
+  sev,
+  onSev,
+  sevCounts,
 }: {
   active: StateFilter
   onChange: (s: StateFilter) => void
   openCount: number
   ackCount: number
   closedCount: number
+  sev: SeverityFilter
+  onSev: (s: SeverityFilter) => void
+  // How many alerts of the list on screen each severity has; null
+  // until the list has loaded.
+  sevCounts: Record<SeverityFilter, number> | null
 }) {
   return (
-    <div className="flex border-b border-line bg-ink">
+    <div className="flex flex-wrap items-stretch border-b border-line bg-ink">
       <Tab id="open" active={active} onChange={onChange} count={openCount}>
         Open
       </Tab>
@@ -137,6 +215,38 @@ function FilterTabs({
       <Tab id="closed" active={active} onChange={onChange} count={closedCount}>
         Closed · 24h
       </Tab>
+      <div
+        role="group"
+        aria-label="Severity"
+        className="ml-auto flex items-center gap-2 px-4 py-1.5"
+        data-testid="alerts-severity"
+      >
+        <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-faint">severity</span>
+        <div className="flex">
+          {SEVERITY_FILTERS.map((s) => {
+            const on = s === sev
+            return (
+              <button
+                key={s}
+                type="button"
+                onClick={() => onSev(s)}
+                aria-pressed={on}
+                data-testid={`alerts-sev-${s}`}
+                className={`relative inline-flex items-center shrink-0 whitespace-nowrap font-mono text-[11px] leading-none px-2 h-7 border -ml-px first:ml-0 ${
+                  on
+                    ? 'z-10 border-accent text-accent bg-accent-wash'
+                    : 'border-line text-dim hover:z-10 hover:border-accent hover:text-text'
+                }`}
+              >
+                {SEVERITY_LABEL[s]}
+                <span className="ml-1.5 text-faint tabular" data-testid={`alerts-sev-${s}-count`}>
+                  {sevCounts ? fmt.num(sevCounts[s]) : '—'}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
     </div>
   )
 }
@@ -158,6 +268,8 @@ function Tab({
   return (
     <button
       onClick={() => onChange(id)}
+      aria-pressed={selected}
+      data-testid={`alerts-state-${id}`}
       className={`relative px-4 py-2.5 text-[13px] border-r border-line ${
         selected ? 'text-text' : 'text-dim hover:text-text hover:bg-surface'
       }`}
@@ -173,11 +285,18 @@ function Tab({
 
 function List({
   alerts,
+  view,
+  hidden,
+  onShowAll,
   loading,
   error,
   onSelect,
 }: {
   alerts: Alert[]
+  view: AlertView
+  // Alerts in this state that the severity filter is leaving out.
+  hidden: number
+  onShowAll: () => void
   loading: boolean
   error?: Error
   onSelect: (a: Alert) => void
@@ -188,6 +307,26 @@ function List({
   if (error) {
     return (
       <div className="px-6 py-6 text-crit font-mono text-[12px]">error · {error.message}</div>
+    )
+  }
+  if (alerts.length === 0 && view.sev !== 'all') {
+    return (
+      <div data-testid="alerts-empty-filtered" className="px-6 py-12 text-center text-[13px] font-mono text-dim">
+        no {view.sev} alerts {STATE_PHRASE[view.state]}
+        {hidden > 0 && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              onClick={onShowAll}
+              className="text-accent underline underline-offset-2 hover:text-text"
+              data-testid="alerts-show-all-severities"
+            >
+              show all {fmt.num(hidden)} of other severities
+            </button>
+          </>
+        )}
+      </div>
     )
   }
   if (alerts.length === 0) {
@@ -257,7 +396,7 @@ function Row({ alert, onSelect }: { alert: Alert; onSelect: (a: Alert) => void }
   // (ack / close) are siblings, so clicks on them don't trigger the
   // modal because the listener is on the content button only.
   return (
-    <li className="relative border-b border-line" data-testid="alert-row">
+    <li className="relative border-b border-line" data-testid="alert-row" data-severity={alert.severity}>
       <div className={`absolute left-0 top-0 bottom-0 w-[3px] ${sevBar}`} aria-hidden />
       <div className="grid grid-cols-[1fr_auto] gap-4 pl-7 pr-6 py-4">
         <button
