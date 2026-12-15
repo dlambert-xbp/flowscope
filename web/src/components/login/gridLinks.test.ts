@@ -262,7 +262,9 @@ describe('createGridScene', () => {
     }
     // Past the longest wait (1.8 s) every link is on screen.
     expect(last.calls.filter((c) => c.startsWith('stroke')).length).toBe(40)
-  })
+    // 250 recorded frames: about 4 s on a loaded two-core runner, so
+    // the default 5 s limit is too close.
+  }, 30_000)
 
   it('moving: dots near the pointer swell and take the accent colour', () => {
     const scene = createGridScene({ random: lcg(3), still: false })
