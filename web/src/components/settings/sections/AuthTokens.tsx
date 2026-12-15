@@ -3,6 +3,13 @@ import { Fragment, useEffect, useState } from 'react'
 import { api, fmt, setSettingsAuthToken, type APIToken, type OIDCConfig } from '../../../api'
 import { holdApp } from '../../../authSession'
 import { EFFECTIVE_CONFIG_KEY } from '../../../config'
+import {
+  formatList,
+  parseDomainList,
+  parseEmailList,
+  policyFieldError,
+  type OIDCPolicyField,
+} from '../../../lib/oidcForm'
 import { DataTable, Th, useTableSort, type SortColumns } from '../../sortable'
 import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
@@ -20,9 +27,9 @@ import {
   errorText,
 } from '../shared'
 
-// AuthTokens: per-token API tokens + OIDC config. The OIDC login
-// flow ships disabled in v1 (Phase 2) — the form is here so the
-// integration can be wired ahead of the rollout.
+// AuthTokens: per-token API tokens + OIDC config: how to reach the
+// identity provider, which email domains may sign in, and what access
+// a signed-in user gets.
 
 export function AuthTokens() {
   return (
@@ -30,7 +37,7 @@ export function AuthTokens() {
       <SectionHeader
         eyebrow="Auth & tokens"
         title="API access & SSO"
-        subtitle="Mint tokens for automation; configure OIDC for the eventual login flow."
+        subtitle="Mint tokens for automation; configure OIDC sign-in and who it admits."
       />
       <StyleScope />
       <SessionToken />
@@ -372,12 +379,21 @@ function OIDC() {
     queryFn: () => api.getOIDC(),
   })
   const [c, setC] = useState<OIDCConfig | null>(null)
+  // The two lists are edited as free text (comma or newline separated)
+  // and only turned into lists on save, so typing a separator never
+  // rewrites what is in the box.
+  const [domainsText, setDomainsText] = useState('')
+  const [adminsText, setAdminsText] = useState('')
   // True while the operator has unsaved edits. Server refetches (the
   // post-save invalidation, the global refresh button) only hydrate
   // the form when it's clean, so in-progress edits are never wiped.
   const [dirty, setDirty] = useState(false)
   useEffect(() => {
-    if (data.data && !dirty) setC(data.data)
+    if (data.data && !dirty) {
+      setC(data.data)
+      setDomainsText(formatList(data.data.allowed_domains))
+      setAdminsText(formatList(data.data.admin_emails))
+    }
   }, [data.dataUpdatedAt])
   const edit = (next: OIDCConfig) => {
     setC(next)
@@ -396,7 +412,11 @@ function OIDC() {
     // Clear dirty up front so the post-save refetch hydrates the
     // saved config; edits made while the save is in flight re-mark it.
     setDirty(false)
-    save.mutate(c)
+    save.mutate({
+      ...c,
+      allowed_domains: parseDomainList(domainsText),
+      admin_emails: parseEmailList(adminsText),
+    })
   }
 
   // Not hydrated yet: say whether it's loading or failed (a 403 here
@@ -413,14 +433,31 @@ function OIDC() {
     )
   }
 
-  // Phase 2 ships in this PR — show the operator the active sign-in
-  // entry point when the flag is on, and the rollback hint when it's
-  // off. The Banner tone tracks state so a glance is enough. It tracks
-  // the SAVED config, not the form: an unsaved (or rejected) "enabled"
-  // must not claim the login flow is active.
-  const enabled = !!(data.data ?? c).enabled
+  // The banner and the sign-in link track the SAVED config, not the
+  // form: an unsaved (or rejected) "enabled" must not claim the login
+  // flow is active.
+  const saved = data.data ?? c
+  const enabled = !!saved.enabled
+  // Enabled with no allowed domain: the api refuses every login. Only
+  // a config saved before allowed domains existed can be in this state.
+  const blocked = !!saved.sign_in_blocked
+  // A refusal about one of the policy fields is shown under that
+  // field; anything else (403, outage, another field) in the banner
+  // under the form.
+  const fieldError = save.error ? policyFieldError(save.error) : null
+  const errorFor = (field: OIDCPolicyField) =>
+    fieldError?.field === field ? fieldError.message : null
   return (
-    <Section eyebrow="OIDC SSO" hint={enabled ? 'login flow active' : 'login flow staged · enable to activate'}>
+    <Section
+      eyebrow="OIDC SSO"
+      hint={
+        blocked
+          ? 'sign-in blocked · add an allowed domain'
+          : enabled
+            ? 'login flow active'
+            : 'login flow staged · enable to activate'
+      }
+    >
       {/* The form keeps the last good config (and any edits) when a
           refetch fails, e.g. after switching to a non-admin token. */}
       {data.error && (
@@ -428,21 +465,30 @@ function OIDC() {
           <LoadError what="OIDC config" error={data.error} need="admin" />
         </div>
       )}
-      {enabled ? (
+      {blocked ? (
+        <div data-testid="oidc-sign-in-blocked">
+          <Banner tone="crit">
+            <strong className="text-crit">Sign-in is blocked.</strong> SSO is enabled but no
+            email domain is allowed, so every sign-in is refused. Add at least one allowed
+            domain below and save. API tokens keep working.
+          </Banner>
+        </div>
+      ) : enabled ? (
         <Banner tone="accent">
-          <strong className="text-accent">Active.</strong> Users can sign in via
-          your IdP at <a href="/auth/login" className="underline">/auth/login</a>.
-          The shared / per-token paths still work — OIDC is additive.
+          <strong className="text-accent">Active.</strong> People whose email is in an
+          allowed domain can sign in via your IdP at{' '}
+          <a href="/auth/login" className="underline">/auth/login</a>. The shared / per-token
+          paths still work — OIDC is additive.
         </Banner>
       ) : (
         <Banner tone="warn">
-          <strong className="text-warn">Staged.</strong> Fill in the fields and
-          flip <em>enabled</em> on to activate the login flow. Shared and per-
-          token auth keep working either way.
+          <strong className="text-warn">Staged.</strong> Fill in the fields, add at least one
+          allowed domain and flip <em>enabled</em> on to activate the login flow. Shared and
+          per-token auth keep working either way.
         </Banner>
       )}
       <div className="flex items-center gap-3 mb-3">
-        {enabled && (
+        {enabled && !blocked && (
           <a
             href="/auth/login"
             className="px-3 py-1.5 border border-accent text-accent text-[12px] hover:bg-accent-wash font-mono"
@@ -456,13 +502,17 @@ function OIDC() {
           <select
             value={c.enabled ? 'on' : 'off'}
             onChange={(e) => edit({ ...c, enabled: e.target.value === 'on' })}
+            data-testid="oidc-enabled"
             className="s-input"
           >
             <option value="off">disabled</option>
             <option value="on">enabled</option>
           </select>
         </Field>
-        <Field label="issuer" hint="https://login.microsoftonline.com/<tenant>/v2.0">
+        <Field
+          label="issuer"
+          hint="Google: https://accounts.google.com · Entra ID: https://login.microsoftonline.com/<tenant>/v2.0"
+        >
           <input
             value={c.issuer ?? ''}
             onChange={(e) => edit({ ...c, issuer: e.target.value })}
@@ -502,17 +552,117 @@ function OIDC() {
           />
         </Field>
       </div>
+
+      <div className="text-[10px] uppercase tracking-[0.1em] text-faint font-mono font-semibold mt-6 mb-2">
+        Who may sign in
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[820px]">
+        <Field
+          label="allowed domains"
+          hint="Email domains that may sign in, separated by commas or new lines. Exact match: example.com does not admit sub.example.com. Required before SSO can be enabled. Keep your IdP's own restriction (Google: consent screen user type Internal) as well."
+        >
+          <textarea
+            value={domainsText}
+            onChange={(e) => {
+              setDomainsText(e.target.value)
+              setDirty(true)
+            }}
+            rows={3}
+            placeholder="example.com"
+            spellCheck={false}
+            aria-invalid={!!errorFor('allowed_domains')}
+            data-testid="oidc-allowed-domains"
+            className="s-input"
+          />
+          <PolicyFieldError testid="oidc-allowed-domains-error" message={errorFor('allowed_domains')} />
+        </Field>
+        <Field
+          label="verified email"
+          hint="Required: the IdP must state that the email is verified (Google always does). Turn this off only for an IdP that never sends email_verified, such as Entra ID, and only with a single-tenant issuer."
+        >
+          <select
+            value={c.require_email_verified === false ? 'off' : 'on'}
+            onChange={(e) => edit({ ...c, require_email_verified: e.target.value === 'on' })}
+            data-testid="oidc-require-email-verified"
+            className="s-input"
+          >
+            <option value="on">required</option>
+            <option value="off">not required</option>
+          </select>
+        </Field>
+        <Field
+          label="default access"
+          hint="What someone who signs in may do unless listed as an admin: read (view only), write (also change settings and SNMP) or admin (also tokens, SSO and the audit log)."
+        >
+          <select
+            value={c.default_scope || 'read'}
+            onChange={(e) => edit({ ...c, default_scope: e.target.value as OIDCConfig['default_scope'] })}
+            aria-invalid={!!errorFor('default_scope')}
+            data-testid="oidc-default-scope"
+            className="s-input"
+          >
+            <option value="read">read</option>
+            <option value="write">write</option>
+            <option value="admin">admin</option>
+          </select>
+          <PolicyFieldError testid="oidc-default-scope-error" message={errorFor('default_scope')} />
+        </Field>
+        <Field
+          label="admin emails"
+          hint="Exact addresses that get admin access whatever the default is, separated by commas or new lines. Each must be in an allowed domain. Keep an admin API token as well: it is the way back in if SSO is misconfigured."
+        >
+          <textarea
+            value={adminsText}
+            onChange={(e) => {
+              setAdminsText(e.target.value)
+              setDirty(true)
+            }}
+            rows={3}
+            placeholder="you@example.com"
+            spellCheck={false}
+            aria-invalid={!!errorFor('admin_emails')}
+            data-testid="oidc-admin-emails"
+            className="s-input"
+          />
+          <PolicyFieldError testid="oidc-admin-emails-error" message={errorFor('admin_emails')} />
+        </Field>
+      </div>
+      <div
+        className="text-[11px] text-faint mt-3 max-w-[820px] leading-[1.4]"
+        data-testid="oidc-session-note"
+      >
+        Access is decided when someone signs in. Changing these settings does not end or
+        change sessions that already exist: they keep the access they were given until they
+        expire (24 hours) or the person signs out. To end every session at once, rotate
+        FLOWSCOPE_SESSION_KEY_REF and restart the api.
+      </div>
       <div className="flex items-center gap-3 mt-4">
-        <Btn tone="accent" size="md" disabled={save.isPending} onClick={submit}>
+        <Btn tone="accent" size="md" disabled={save.isPending} onClick={submit} data-testid="oidc-save">
           {save.isPending ? 'saving…' : 'save'}
         </Btn>
         {dirty && <span className="font-mono text-[11px] text-warn">unsaved changes</span>}
       </div>
-      {save.error && (
+      {save.error && !fieldError && (
         <div className="mt-3">
           <SaveErrorBanner error={save.error} need="admin" />
         </div>
       )}
+      {save.error && fieldError && (
+        <div className="mt-3 font-mono text-[11px] text-crit" data-testid="oidc-save-refused">
+          Not saved: see the message under the highlighted field. Your changes are kept.
+        </div>
+      )}
     </Section>
+  )
+}
+
+// PolicyFieldError is the api's refusal for one policy field, shown
+// directly under that field.
+function PolicyFieldError({ testid, message }: { testid: string; message: string | null }) {
+  if (!message) return null
+  return (
+    <span role="alert" data-testid={testid} className="block text-[11.5px] text-crit font-mono mt-1 leading-[1.4]">
+      {message}
+    </span>
   )
 }

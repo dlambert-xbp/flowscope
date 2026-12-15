@@ -895,8 +895,31 @@ export type OIDCConfig = {
   scopes?: string
   updated_at?: string
   updated_by?: string
+  // Who may sign in, and with which scope. The api stores the lists
+  // trimmed, lower-cased and de-duplicated and answers with that form.
+  // allowed_domains: email domains, exact match; empty = nobody.
+  allowed_domains: string[]
+  // Scope of a signed-in user who is not in admin_emails.
+  default_scope: 'read' | 'write' | 'admin'
+  // Exact addresses that get admin; each in an allowed domain.
+  admin_emails: string[]
+  // The ID token must carry email_verified: true. Off only for
+  // providers that never send the claim (Entra ID).
+  require_email_verified: boolean
+  // Read-only: enabled with no allowed domain, so every login is
+  // refused until one is added.
+  sign_in_blocked: boolean
   login_flow_status: string
 }
+
+// The reasons the api refuses an OIDC login for; it redirects the
+// browser to /?auth_error=<reason>.
+export type OIDCAuthError =
+  | 'no_allowed_domains'
+  | 'no_email'
+  | 'email_unverified'
+  | 'domain_not_allowed'
+  | 'hd_not_allowed'
 
 export type AdvancedField = {
   name: string

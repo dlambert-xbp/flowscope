@@ -451,7 +451,8 @@ func parseLogLevel(s string) slog.Level {
 // auth tiers. Split out of run() so auth_routes_test.go can assert the
 // real wiring (not a copy of it): webhooks are write-tier because their
 // URLs embed secrets; token, audit and OIDC routes are admin-tier because
-// they define who gets in (every OIDC login is granted admin).
+// they define who gets in (the OIDC config holds the allowed domains,
+// the default scope and the admin emails).
 func mountSettingsRoutes(r chi.Router, authCfg authz.Config, h *handlers) {
 	// Settings reads are gated like every other /api/* read. Webhook
 	// URLs (Slack/Teams embed their secret in the URL) and header
@@ -495,8 +496,9 @@ func mountSettingsRoutes(r chi.Router, authCfg authz.Config, h *handlers) {
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(authCfg.RequireAdmin())
-		// OIDC config is admin-only: every OIDC login is granted admin
-		// (auth.go), so whoever controls the issuer controls admin.
+		// OIDC config is admin-only: it names the issuer, who may sign
+		// in and who gets admin (auth.go), so whoever controls it
+		// controls admin.
 		r.Put("/api/settings/oidc", h.putOIDC)
 		r.Post("/api/settings/tokens", h.createToken)
 		r.Delete("/api/settings/tokens/{id}", h.revokeToken)

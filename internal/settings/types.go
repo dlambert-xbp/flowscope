@@ -188,19 +188,39 @@ type Webhook struct {
 
 /* ----------------------------- OIDC ----------------------------- */
 
-// OIDCConfig is the singleton OIDC integration record. Login flow is
-// disabled in v1 even when Enabled=true; the api logs a warning if
-// the operator turns it on. Phase 2 wires the actual gating.
+// OIDCConfig is the singleton OIDC integration record: how to reach
+// the identity provider, and who may sign in through it with which
+// scope (the last four settings; see internal/ssopolicy for the rule).
 type OIDCConfig struct {
-	Enabled       bool      `json:"enabled"`
-	Issuer        string    `json:"issuer,omitempty"`
-	ClientID      string    `json:"client_id,omitempty"`
-	ClientSecret  string    `json:"client_secret,omitempty"` // PUT-only
-	HasSecret     bool      `json:"has_secret"`
-	RedirectURI   string    `json:"redirect_uri,omitempty"`
-	Scopes        string    `json:"scopes,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at,omitempty"`
-	UpdatedBy     string    `json:"updated_by,omitempty"`
+	Enabled      bool      `json:"enabled"`
+	Issuer       string    `json:"issuer,omitempty"`
+	ClientID     string    `json:"client_id,omitempty"`
+	ClientSecret string    `json:"client_secret,omitempty"` // PUT-only
+	HasSecret    bool      `json:"has_secret"`
+	RedirectURI  string    `json:"redirect_uri,omitempty"`
+	Scopes       string    `json:"scopes,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	UpdatedBy    string    `json:"updated_by,omitempty"`
+	// AllowedDomains are the email domains that may sign in: lower
+	// case, exact match. Empty means nobody may, and a config cannot
+	// be saved enabled without one.
+	AllowedDomains []string `json:"allowed_domains"`
+	// DefaultScope is the scope of a signed-in user who is not in
+	// AdminEmails: "read", "write" or "admin". Empty on a PUT means
+	// "read".
+	DefaultScope string `json:"default_scope"`
+	// AdminEmails are exact addresses, lower case, that get admin
+	// scope whatever DefaultScope is. Each is in an allowed domain.
+	AdminEmails []string `json:"admin_emails"`
+	// RequireEmailVerified: the ID token must carry
+	// email_verified: true. A pointer so that a PUT which leaves it
+	// out means true (the safe value) rather than false; reads always
+	// set it.
+	RequireEmailVerified *bool `json:"require_email_verified,omitempty"`
+	// SignInBlocked is read-only: OIDC is enabled but no domain is
+	// allowed, so every login is refused. Only a row saved before
+	// AllowedDomains existed can be in this state.
+	SignInBlocked bool `json:"sign_in_blocked"`
 	// Note for the operator: the api emits this in GET responses so
 	// the UI can show "Phase 2 — login flow not yet active" without
 	// hard-coding the message.

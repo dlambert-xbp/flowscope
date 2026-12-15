@@ -56,7 +56,12 @@ notice immediately if broken:
 4. Walk-now click on the first device reaches the API (regression-canary
    for PR #49).
 5. Devices → Neighbors sub-tab mounts (neighbors table or empty state).
-6. Settings → Auth & tokens form is interactive.
+6. Settings → Auth & tokens form is interactive. The OIDC sign-in
+   policy controls (allowed domains, default access, admin emails,
+   verified email) render, and a save the api refuses shows its message
+   under the field; a config that is enabled with no allowed domain
+   (stubbed) says sign-in is blocked; and the app loads at
+   `/?auth_error=<reason>`, where the api sends a refused login.
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
 8. A render crash stays inside its tab; Retry redraws it.
 9. Switching the theme repaints the page and redraws every chart.

@@ -3318,7 +3318,7 @@ paths:
             type: string
       responses:
         "302":
-          description: "Signed in: redirect to /. Sets the flowscope_session cookie (24 hours, admin scope)."
+          description: "Signed in: Location is / and the flowscope_session cookie is set (24 hours; admin scope for an address in the OIDC config's admin_emails, its default_scope otherwise). Refused by the sign-in policy: Location is /?auth_error=<reason>, no session cookie is set and an existing one is cleared; reason is one of no_allowed_domains, no_email, email_unverified, domain_not_allowed, hd_not_allowed. Counted in flowscope_auth_oidc_rejected_total{reason}. Either way the flowscope_oidc_state cookie is cleared."
           headers:
             Location:
               schema:
@@ -3341,7 +3341,7 @@ paths:
       security: []
       responses:
         "302":
-          description: "Redirect to the identity provider. Sets the flowscope_oidc_state cookie (Path=/auth, 10 minutes)."
+          description: "Redirect to the identity provider. Sets the flowscope_oidc_state cookie (Path=/auth, 10 minutes). When OIDC is enabled with no allowed domain, the redirect goes to /?auth_error=no_allowed_domains instead and no state cookie is set."
           headers:
             Location:
               schema:
@@ -3471,7 +3471,7 @@ components:
       type: apiKey
       in: cookie
       name: flowscope_session
-      description: "Signed session cookie set by /auth/callback after an OIDC login. Checked first; every OIDC session has admin scope."
+      description: "Signed session cookie set by /auth/callback after an OIDC login. Checked first. Its scope (read, write or admin) is decided at sign-in by the OIDC config's default_scope and admin_emails and does not change for the life of the cookie."
   parameters:
     Window:
       name: window
@@ -4842,7 +4842,7 @@ components:
     OIDCConfig:
       type: object
       x-go-type: internal/settings.OIDCConfig
-      required: [enabled, has_secret, updated_at, login_flow_status]
+      required: [enabled, has_secret, updated_at, allowed_domains, default_scope, admin_emails, require_email_verified, sign_in_blocked, login_flow_status]
       properties:
         enabled:
           type: boolean
@@ -4863,11 +4863,31 @@ components:
           format: date-time
         updated_by:
           type: string
+        allowed_domains:
+          type: array
+          description: "Email domains that may sign in: lower case, exact match (no subdomain or suffix matching). A login is refused unless its ID token carries an email in one of them and, when it carries Google's hd claim, hd is in the list too. Empty means nobody may sign in."
+          items:
+            type: string
+        default_scope:
+          type: string
+          enum: [read, write, admin]
+          description: "Scope of a signed-in user whose address is not in admin_emails."
+        admin_emails:
+          type: array
+          description: "Exact addresses, lower case, that get admin scope whatever default_scope is."
+          items:
+            type: string
+        require_email_verified:
+          type: boolean
+          description: "true: the ID token must carry email_verified true (a missing claim counts as not verified). false is for providers that never send the claim, such as Entra ID."
+        sign_in_blocked:
+          type: boolean
+          description: "Read-only. true when enabled is true and allowed_domains is empty: every login is refused until a domain is added. Only a config saved before allowed_domains existed can be in this state."
         login_flow_status:
           type: string
     OIDCConfigInput:
       type: object
-      description: "Request body form of OIDCConfig: the same properties, none required by the decoder."
+      description: "Request body form of OIDCConfig: the same properties, none required by the decoder. The save is refused with 400 when enabled is true and allowed_domains is empty or issuer, client_id or redirect_uri is missing; when a domain is not a plausible DNS name; when default_scope is not read, write or admin; or when an admin email is not an address in an allowed domain. Domains and emails are stored trimmed, lower-cased and de-duplicated, and the answer carries that form. A change here does not end sessions already issued."
       properties:
         enabled:
           type: boolean
@@ -4888,6 +4908,26 @@ components:
           format: date-time
         updated_by:
           type: string
+        allowed_domains:
+          type: array
+          description: "A leading @ is removed. Omitted means empty."
+          items:
+            type: string
+        default_scope:
+          type: string
+          enum: [read, write, admin]
+          description: "Omitted or empty means read."
+        admin_emails:
+          type: array
+          description: "Each must be in one of allowed_domains. Omitted means empty."
+          items:
+            type: string
+        require_email_verified:
+          type: boolean
+          description: "Omitted means true."
+        sign_in_blocked:
+          type: boolean
+          description: "Ignored."
         login_flow_status:
           type: string
     OkExporter:

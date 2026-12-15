@@ -36,6 +36,7 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 │   ├── leaderlease/              # ClickHouse-backed leader lease used by alert
 │   ├── authz/                    # X-Auth-Token / session middleware
 │   ├── oidc/                     # OIDC auth-code + PKCE login
+│   ├── ssopolicy/                # Who may sign in through OIDC, and with which scope
 │   ├── sessionsign/              # Signed session cookies
 │   ├── audit/                    # Append-only audit ledger (audit_events)
 │   ├── rdns/                     # Cached reverse-DNS resolver
@@ -164,6 +165,18 @@ Operator decisions about a sender are appended to `device_decisions` (`added`, `
 - **Keep but hide.** A pending sender's flows and counters are stored as usual; adding it shows its history from the first packet. Flow-level screens (Investigate, Top-N, live tail) are not filtered.
 - **Ignored senders are dropped at the listener.** Ingest re-reads the ignored set on its allowlist refresh tick (30 s) and drops their datagrams before parse, counted in `flowscope_ingest_dropped_ignored_total{exporter}` and summed as `dropped_ignored_total` in `/health/ingest`. An sFlow datagram is also checked against its agent address after parse, because that is the address its data is stored under. Ignoring deletes nothing; SNMP walks stop because discovery skips hidden senders.
 - **API.** `GET /api/devices/discovered?state=pending|ignored&limit=&offset=` (paged, with both totals, the mode and the server time); `POST /api/devices/discovered/{add,ignore,clear}` with `{"exporters": [...]}` answers per address; `DELETE /api/devices/{exporter}?ignore=1` is "forget and ignore".
+
+### Who may sign in through OIDC
+
+The provider says who someone is; `internal/ssopolicy.Decide` is the **single definition** of whether that identity gets a session and with which scope. `/auth/callback` calls it after the ID token is verified, with four settings stored on the `oidc_config` row (migration 000030) and edited in Settings → Auth & tokens → OIDC SSO:
+
+- `allowed_domains` — email domains, lower case, **exact match** (no subdomain or suffix matching). Empty means nobody; `PUT /api/settings/oidc` refuses `enabled` with none, and a row from before the migration that is enabled with none reads `sign_in_blocked: true`.
+- `require_email_verified` (default true) — the token must carry `email_verified: true`; a missing claim is not verified. Off only for providers that never send it (Entra ID, single-tenant issuer).
+- `default_scope` (`read` default, `write`, `admin`) and `admin_emails` (exact addresses, each in an allowed domain, get `admin`). Nothing grants admin by default any more.
+
+A login passes only if a domain is allowed, the email is a plain `local@domain` (one `@`), it is verified, its domain is allowed, and Google's `hd` claim, when present, is allowed too. A refusal sets no session, clears the state cookie and any session cookie, redirects to `/?auth_error=<reason>` (a fixed code, never request input), logs WARN with the reason and the domain (not the address), and counts `flowscope_auth_oidc_rejected_total{reason}` (`no_allowed_domains`, `no_email`, `email_unverified`, `domain_not_allowed`, `hd_not_allowed`). `settings.NormalizeOIDC` validates and normalises the lists with the same package, so storage and decision cannot disagree.
+
+Scope is fixed at sign-in: the session cookie is verified statelessly (`internal/sessionsign`; `oidc_sessions` is written on logout but not read per request), so a policy change does not reach sessions already issued (24 h at most; rotating `FLOWSCOPE_SESSION_KEY_REF` ends them all). API-token and shared-token auth are untouched by the policy; an admin token is the break-glass path. Operator guide, including Google and Entra ID notes: `docs/oidc-setup.md`.
 
 ### Port-channel (LAG) membership
 

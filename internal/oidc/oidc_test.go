@@ -32,6 +32,9 @@ type fakeIdP struct {
 	expectedVerifier string
 	subject          string
 	email            string
+	// extraClaims are merged into the ID token, e.g. email_verified
+	// and hd. A nil value removes the claim of that name.
+	extraClaims map[string]any
 }
 
 func newFakeIdP(t *testing.T, clientID string) *fakeIdP {
@@ -87,7 +90,7 @@ func newFakeIdP(t *testing.T, clientID string) *fakeIdP {
 			http.Error(w, "code mismatch", http.StatusBadRequest)
 			return
 		}
-		idToken := f.signIDToken(t, map[string]any{
+		claims := map[string]any{
 			"iss":   f.server.URL,
 			"sub":   f.subject,
 			"aud":   f.clientID,
@@ -95,7 +98,15 @@ func newFakeIdP(t *testing.T, clientID string) *fakeIdP {
 			"iat":   time.Now().Unix(),
 			"email": f.email,
 			"name":  "Test User",
-		})
+		}
+		for k, v := range f.extraClaims {
+			if v == nil {
+				delete(claims, k)
+				continue
+			}
+			claims[k] = v
+		}
+		idToken := f.signIDToken(t, claims)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token": "fake-access",
@@ -248,5 +259,102 @@ func TestVerifierAcceptsFreshIDToken(t *testing.T) {
 	})
 	if _, err := p.verifier.Verify(context.Background(), idt); err != nil {
 		t.Errorf("verifier rejected fresh token: %v", err)
+	}
+}
+
+// The claims the sign-in policy reads (email_verified, hd) come out of
+// a real signed ID token the way the provider sent them. A token
+// without email_verified reads as not verified, and only true or
+// "true" read as verified.
+func TestExchangeReadsPolicyClaims(t *testing.T) {
+	cases := []struct {
+		name         string
+		extra        map[string]any
+		wantEmail    string
+		wantVerified bool
+		wantHD       string
+	}{
+		{name: "google workspace shape",
+			extra:     map[string]any{"email_verified": true, "hd": "example.com"},
+			wantEmail: "user@example.com", wantVerified: true, wantHD: "example.com"},
+		{name: "google consumer shape: no hd",
+			extra:     map[string]any{"email_verified": true},
+			wantEmail: "user@example.com", wantVerified: true},
+		{name: "entra shape: no email_verified",
+			extra:     nil,
+			wantEmail: "user@example.com", wantVerified: false},
+		{name: "email_verified false",
+			extra:     map[string]any{"email_verified": false},
+			wantEmail: "user@example.com", wantVerified: false},
+		{name: "email_verified as the string true",
+			extra:     map[string]any{"email_verified": "true"},
+			wantEmail: "user@example.com", wantVerified: true},
+		{name: "email_verified as the string false",
+			extra:     map[string]any{"email_verified": "false"},
+			wantEmail: "user@example.com", wantVerified: false},
+		{name: "email_verified as a number",
+			extra:     map[string]any{"email_verified": 1},
+			wantEmail: "user@example.com", wantVerified: false},
+		{name: "no email claim",
+			extra:     map[string]any{"email": nil, "email_verified": true},
+			wantEmail: "", wantVerified: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeIdP(t, "client-1")
+			f.expectedVerifier = "test-verifier-abc-1234567890abcdefghijk"
+			f.extraClaims = c.extra
+			p, err := New(context.Background(), f.server.URL, "client-1", "secret", "https://app/callback", []string{"openid", "email"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			claims, err := p.Exchange(context.Background(), f.lastCode, f.expectedVerifier)
+			if err != nil {
+				t.Fatalf("Exchange: %v", err)
+			}
+			if claims.Email != c.wantEmail {
+				t.Errorf("email = %q, want %q", claims.Email, c.wantEmail)
+			}
+			if bool(claims.EmailVerified) != c.wantVerified {
+				t.Errorf("email_verified = %v, want %v", claims.EmailVerified, c.wantVerified)
+			}
+			if claims.HD != c.wantHD {
+				t.Errorf("hd = %q, want %q", claims.HD, c.wantHD)
+			}
+		})
+	}
+}
+
+func TestBoolClaimUnmarshal(t *testing.T) {
+	cases := map[string]bool{
+		`true`:    true,
+		`"true"`:  true,
+		` true `:  true,
+		`false`:   false,
+		`"false"`: false,
+		`"TRUE"`:  false,
+		`"yes"`:   false,
+		`1`:       false,
+		`null`:    false,
+		`{}`:      false,
+		`[true]`:  false,
+	}
+	for in, want := range cases {
+		var v struct {
+			B BoolClaim `json:"b"`
+		}
+		if err := json.Unmarshal([]byte(`{"b":`+in+`}`), &v); err != nil {
+			t.Errorf("unmarshal %s: %v", in, err)
+			continue
+		}
+		if bool(v.B) != want {
+			t.Errorf("%s reads %v, want %v", in, v.B, want)
+		}
+	}
+	var absent struct {
+		B BoolClaim `json:"b"`
+	}
+	if err := json.Unmarshal([]byte(`{}`), &absent); err != nil || bool(absent.B) {
+		t.Errorf("absent claim reads %v (err %v), want false", absent.B, err)
 	}
 }

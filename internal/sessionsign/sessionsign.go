@@ -15,12 +15,14 @@
 //
 //   - id is a UUID (string form) the api mints at login time and stamps
 //     into oidc_sessions only when a revocation is later required.
-//   - email may be empty if the IdP did not return one.
+//   - email is the address the sign-in policy accepted (a login
+//     without a usable email gets no session; see internal/ssopolicy).
 //   - scope is the same vocabulary as internal/authz ("read" / "write" /
-//     "admin"). Phase 2.5 maps OIDC group claims to scopes; v1 defaults
-//     to "admin" if the IdP login is configured, on the assumption that
-//     the customer wires the IdP only for trusted operators. Documented
-//     in docs/oidc-setup.md as the rollback-by-flag follow-up.
+//     "admin"). The OIDC callback decides it at sign-in from the stored
+//     policy: admin for an address in admin_emails, default_scope
+//     otherwise. It is fixed for the life of the cookie: a later
+//     change to the policy does not reach a session already issued.
+//     Mapping OIDC group claims to scopes is still to come.
 //
 // Distinct from FLOWSCOPE_SNMP_KEY per Session E spec: rotating the
 // session key invalidates outstanding cookies (operators log back in)
