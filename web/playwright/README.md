@@ -195,6 +195,11 @@ notice immediately if broken:
     with the path, not the dashboard, and ask the api for nothing; the
     link goes to `/`; `/?tab=devices` is still answered 200 with the
     app.
+25. The page fits the window (`25-page-fits-window.spec.ts`): at 1280
+    and at 1100 pixels wide the tab panel is as wide as the window, not
+    wider, and the account group at the right end of the header is
+    inside it. The header's tabs used to push the whole page past
+    the right edge by their counts' width.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

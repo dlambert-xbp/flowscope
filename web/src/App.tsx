@@ -142,7 +142,9 @@ export function App() {
   return (
     <div
       className="grid bg-ink text-text overflow-hidden h-screen"
-      style={{ gridTemplateRows: '32px 44px 32px 1fr 24px' }}
+      // One column exactly as wide as the window: a row whose content
+      // will not shrink must not widen the page for every other row.
+      style={{ gridTemplateRows: '32px 44px 32px 1fr 24px', gridTemplateColumns: 'minmax(0, 1fr)' }}
     >
       <Strip />
       <Bar
@@ -509,7 +511,13 @@ function Bar({ tab, onTab, search }: { tab: Tab; onTab: (t: Tab) => void; search
   return (
     <div
       className="grid items-center bg-ink border-b border-line"
-      style={{ gridTemplateColumns: '200px 1fr 320px 320px' }}
+      // The tabs keep the width their labels and counts need and take
+      // the slack; the search box and the account group give way first
+      // (down to 160px and to the group's own width) when the window is
+      // too narrow for 320px each.
+      style={{
+        gridTemplateColumns: '200px minmax(max-content, 1fr) minmax(160px, 320px) minmax(max-content, 320px)',
+      }}
     >
       <div className="flex items-center gap-3 px-4 h-full border-r border-line">
         <Brand testid="brand-name" />
@@ -522,7 +530,10 @@ function Bar({ tab, onTab, search }: { tab: Tab; onTab: (t: Tab) => void; search
         <TabBtn id="settings" active={tab} onTab={onTab} label="Settings" />
       </div>
       <div className="px-4">{search}</div>
-      <div className="flex items-center justify-end gap-3 px-4 h-full border-l border-line">
+      <div
+        className="flex items-center justify-end gap-3 px-4 h-full border-l border-line"
+        data-testid="bar-account"
+      >
         <ThemeToggle />
         <a className="text-faint text-[11px] hover:text-text" href="/metrics">/metrics</a>
         <UserChip />
