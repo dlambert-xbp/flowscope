@@ -195,6 +195,73 @@ func TestDecide(t *testing.T) {
 	}
 }
 
+// Unicode case folding maps some non-ASCII characters onto ASCII
+// letters (U+0130 to "i", U+212A KELVIN SIGN to "k"). A token whose
+// email or hd uses one must not match an allowed domain or an admin
+// address spelled with the ASCII letter.
+func TestDecideRefusesNonASCIILookAlikes(t *testing.T) {
+	p := Policy{
+		AllowedDomains:       []string{"wiki.example.com"},
+		RequireEmailVerified: true,
+		DefaultScope:         ScopeRead,
+		AdminEmails:          []string{"nick@wiki.example.com"},
+	}
+	// The policy itself works for the plain spellings.
+	if d := Decide(p, Identity{Email: "Nick@Wiki.Example.com", EmailVerified: true, HostedDomain: "WIKI.example.com"}); !d.Allowed || d.Scope != ScopeAdmin {
+		t.Fatalf("plain ASCII admin refused: %+v", d)
+	}
+
+	cases := []struct {
+		name   string
+		id     Identity
+		reason Reason
+	}{
+		{"dotted capital I in the domain", Identity{Email: "a@w\u0130ki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"kelvin sign in the domain", Identity{Email: "a@wi\u212Ai.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"dotted capital I in the local part", Identity{Email: "n\u0130ck@wiki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"kelvin sign in the local part", Identity{Email: "nic\u212A@wiki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"other non-ASCII local part", Identity{Email: "j\u00fcrgen@wiki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"non-breaking space", Identity{Email: "a\u00a0b@wiki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"invalid UTF-8", Identity{Email: "a\xff@wiki.example.com", EmailVerified: true}, ReasonNoEmail},
+		{"dotted capital I in hd", Identity{Email: "a@wiki.example.com", EmailVerified: true, HostedDomain: "w\u0130ki.example.com"}, ReasonHDNotAllowed},
+		{"kelvin sign in hd", Identity{Email: "a@wiki.example.com", EmailVerified: true, HostedDomain: "wi\u212Ai.example.com"}, ReasonHDNotAllowed},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Decide(p, c.id)
+			if got.Allowed {
+				t.Fatalf("allowed with scope %q (decision %+v)", got.Scope, got)
+			}
+			if got.Reason != c.reason {
+				t.Errorf("Reason = %q, want %q", got.Reason, c.reason)
+			}
+			if got.Scope != "" {
+				t.Errorf("a rejected login carries scope %q", got.Scope)
+			}
+		})
+	}
+}
+
+// The stored lists are refused, not folded, when an entry is not
+// ASCII: "w\u0130ki" must not be saved as "wiki".
+func TestNormalizeRefusesNonASCIILookAlikes(t *testing.T) {
+	for _, in := range []string{"w\u0130ki.example.com", "wi\u212Ai.example.com", "@w\u0130ki.example.com"} {
+		if got, err := NormalizeDomains([]string{in}); err == nil {
+			t.Errorf("NormalizeDomains(%q) = %v, want an error", in, got)
+		} else if !strings.Contains(err.Error(), "not a valid domain") {
+			t.Errorf("NormalizeDomains(%q) error %q does not say the domain is invalid", in, err)
+		}
+	}
+	domains := []string{"wiki.example.com"}
+	for _, in := range []string{"n\u0130ck@wiki.example.com", "nic\u212A@wiki.example.com", "nick@w\u0130ki.example.com", "j\u00fcrgen@wiki.example.com"} {
+		if got, err := NormalizeAdminEmails([]string{in}, domains); err == nil {
+			t.Errorf("NormalizeAdminEmails(%q) = %v, want an error", in, got)
+		} else if !strings.Contains(err.Error(), "not a valid email") {
+			t.Errorf("NormalizeAdminEmails(%q) error %q does not say the email is invalid", in, err)
+		}
+	}
+}
+
 // The zero Policy allows nobody: a config row that could not be read
 // in full must not open the door.
 func TestDecideZeroPolicyAllowsNobody(t *testing.T) {
@@ -359,7 +426,7 @@ func TestSplitEmail(t *testing.T) {
 	if !ok || local != "alice" || domain != "example.com" {
 		t.Fatalf("got %q %q %v", local, domain, ok)
 	}
-	for _, in := range []string{"", "alice", "@", "a@@b", "a@b@c", "a b@example.com", "a@exa\tmple.com", "a|b@example.com"} {
+	for _, in := range []string{"", "alice", "@", "a@@b", "a@b@c", "a b@example.com", "a@exa\tmple.com", "a|b@example.com", "a\x7fb@example.com", "a@ex\u00e4mple.com", "\u212A@example.com"} {
 		if _, _, ok := SplitEmail(in); ok {
 			t.Errorf("SplitEmail(%q) ok, want refused", in)
 		}

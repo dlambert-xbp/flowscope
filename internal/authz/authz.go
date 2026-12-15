@@ -145,7 +145,9 @@ type Config struct {
 	Tokens      settings.APITokensStore
 	// Sessions is the optional OIDC session-cookie verifier. When set
 	// it is checked FIRST on every gated request. nil disables session
-	// auth — shared/per-token paths still work.
+	// auth — shared/per-token paths still work. A valid session with
+	// too low a scope for the route defers to a token sent with the
+	// request that is sufficient by itself.
 	Sessions SessionSource
 }
 
@@ -185,7 +187,10 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 			// configured. Three outcomes:
 			//
 			//   1. valid session → stamp Subject, proceed (after scope
-			//      check)
+			//      check). A session whose scope is too low for the
+			//      route does not hide a token sent with the same
+			//      request: if that token alone would be let through,
+			//      it is (see tokenGrant); otherwise 403.
 			//   2. expired       → 401 + WWW-Authenticate: oidc so the
 			//      UI can auto-redirect
 			//   3. invalid/absent → fall through to the legacy paths;
@@ -195,6 +200,14 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 				sub, err := c.Sessions.Verify(r)
 				if err == nil {
 					if !scopeAtLeast(sub.Scope, min) {
+						// A read or write SSO session must not shadow
+						// an admin token in the same browser: that
+						// token is the break-glass path when the SSO
+						// settings give the operator too little.
+						if tsub, ok := c.tokenGrant(r.Context(), readToken(r), min); ok {
+							next.ServeHTTP(w, r.WithContext(WithSubject(r.Context(), tsub)))
+							return
+						}
 						slog.Info("session scope insufficient",
 							"subject", sub.Actor,
 							"have", sub.Scope,
@@ -293,6 +306,39 @@ func (c Config) requireScope(min string) func(http.Handler) http.Handler {
 			http.Error(w, "invalid X-Auth-Token", http.StatusUnauthorized)
 		})
 	}
+}
+
+// tokenGrant reports whether plain, on its own, authenticates a
+// request for a route that needs min: the shared token, or an active
+// API token whose scope is at least min. It is the same two checks,
+// in the same order, that requireScope applies to a request without a
+// session, and it is used only when a valid session's scope is too low
+// for the route. It can therefore only let through a request that
+// would also pass without the session cookie, and it never takes the
+// open-mode bypass. A store error counts as no grant (the caller
+// answers 403).
+func (c Config) tokenGrant(ctx context.Context, plain string, min string) (Subject, bool) {
+	if plain == "" {
+		return Subject{}, false
+	}
+	if c.SharedToken != "" &&
+		subtle.ConstantTimeCompare([]byte(plain), []byte(c.SharedToken)) == 1 {
+		return Subject{Source: "shared", Actor: "shared", Scope: "admin"}, true
+	}
+	if c.Tokens == nil {
+		return Subject{}, false
+	}
+	tok, err := c.Tokens.Verify(ctx, plain)
+	if err != nil || tok == nil || !scopeAtLeast(tok.Scope, min) {
+		return Subject{}, false
+	}
+	_ = c.Tokens.MarkUsed(ctx, tok.ID.String())
+	return Subject{
+		Source:  "token",
+		Actor:   tok.Name,
+		Scope:   tok.Scope,
+		TokenID: tok.ID.String(),
+	}, true
 }
 
 // readToken extracts a token from the canonical X-Auth-Token header,

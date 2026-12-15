@@ -60,8 +60,10 @@ notice immediately if broken:
    policy controls (allowed domains, default access, admin emails,
    verified email) render, and a save the api refuses shows its message
    under the field; a config that is enabled with no allowed domain
-   (stubbed) says sign-in is blocked; and the app loads at
-   `/?auth_error=<reason>`, where the api sends a refused login.
+   (stubbed) says sign-in is blocked; correcting a refused field takes
+   its message away; and the app loads at `/?auth_error=<reason>`,
+   where the api sends a refused login (the stack is open, so there is
+   no sign-in page to show the reason: that is spec 23).
 7. Alerts tab renders; click-to-detail-modal opens when rows exist.
 8. A render crash stays inside its tab; Retry redraws it.
 9. Switching the theme repaints the page and redraws every chart.
@@ -189,7 +191,9 @@ notice immediately if broken:
     in localStorage and never in the address; "Sign in with SSO" is
     there only with `oidc_enabled`, goes to `/auth/login` (stubbed)
     only on a click, and the deep link is restored on the "/" the
-    callback returns to; an open api, stubbed and as the stack really
+    callback returns to; a login the api refused
+    (`/?auth_error=<reason>`) shows what the reason means, never text
+    from the address, and the reason is taken out of the address; an open api, stubbed and as the stack really
     is, shows the app directly; a 401 mid-session shows the
     session-ended line and signing in again carries on at the same
     address; "sign out" in the header lands on the sign-in page; with

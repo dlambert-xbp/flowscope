@@ -395,11 +395,6 @@ function OIDC() {
       setAdminsText(formatList(data.data.admin_emails))
     }
   }, [data.dataUpdatedAt])
-  const edit = (next: OIDCConfig) => {
-    setC(next)
-    setDirty(true)
-  }
-
   const qc = useQueryClient()
   const save = useMutation({
     mutationFn: (cfg: OIDCConfig) => api.putOIDC(cfg),
@@ -407,6 +402,18 @@ function OIDC() {
     // Failed save: keep the local edits protected from refetches.
     onError: () => setDirty(true),
   })
+  // Every edit goes through touched(): it marks the form dirty and
+  // drops the last save's refusal. That message is about what was
+  // sent, not about what is in the form now, so it must not stay
+  // under a field the operator has since corrected.
+  const touched = () => {
+    setDirty(true)
+    if (save.isError) save.reset()
+  }
+  const edit = (next: OIDCConfig) => {
+    setC(next)
+    touched()
+  }
   const submit = () => {
     if (!c) return
     // Clear dirty up front so the post-save refetch hydrates the
@@ -565,7 +572,7 @@ function OIDC() {
             value={domainsText}
             onChange={(e) => {
               setDomainsText(e.target.value)
-              setDirty(true)
+              touched()
             }}
             rows={3}
             placeholder="example.com"
@@ -609,13 +616,13 @@ function OIDC() {
         </Field>
         <Field
           label="admin emails"
-          hint="Exact addresses that get admin access whatever the default is, separated by commas or new lines. Each must be in an allowed domain. Keep an admin API token as well: it is the way back in if SSO is misconfigured."
+          hint="Exact addresses that get admin access whatever the default is, separated by commas or new lines. Each must be in an allowed domain. Keep an admin API token as well: pasted into the session token box above, it is the way back in if SSO is misconfigured, even while you are signed in with less access."
         >
           <textarea
             value={adminsText}
             onChange={(e) => {
               setAdminsText(e.target.value)
-              setDirty(true)
+              touched()
             }}
             rows={3}
             placeholder="you@example.com"

@@ -3,6 +3,7 @@ import { useEffect, useState, useSyncExternalStore, type FormEvent } from 'react
 import { api, setSettingsAuthToken } from '../../api'
 import { signedIn } from '../../authSession'
 import { getConfig, onConfigChange } from '../../config'
+import { authRefusal, withoutAuthError } from '../../lib/authError'
 import { stashReturnPath } from '../../lib/loginReturn'
 import { Brand } from '../ui/Brand'
 import { GridLinks } from './GridLinks'
@@ -39,6 +40,15 @@ export function SignIn({ ended }: { ended: boolean }) {
   const [checking, setChecking] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const [problem, setProblem] = useState<TokenProblem | null>(null)
+  // The api refused an SSO sign-in and sent the browser back here with
+  // the reason in the address. Read once; the address is then cleaned
+  // so a reload, or the app that follows a sign-in, does not carry it.
+  const [refusal] = useState(() => authRefusal(window.location.search))
+  useEffect(() => {
+    const search = withoutAuthError(window.location.search)
+    if (search === window.location.search) return
+    window.history.replaceState(window.history.state, '', window.location.pathname + search + window.location.hash)
+  }, [])
   // Read once: whether the picture behind the card moves.
   const [moving] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
 
@@ -121,6 +131,17 @@ export function SignIn({ ended }: { ended: boolean }) {
               data-testid="signin-session-ended"
             >
               Your session ended. Sign in again to carry on where you were.
+            </p>
+          )}
+
+          {refusal && (
+            <p
+              role="alert"
+              data-reason={refusal.reason}
+              className="m-0 border border-crit bg-crit-wash px-3 py-2 text-[13px] leading-normal text-text"
+              data-testid="signin-sso-refused"
+            >
+              {refusal.message}
             </p>
           )}
 

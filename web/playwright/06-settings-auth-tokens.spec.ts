@@ -83,6 +83,13 @@ test('settings → OIDC sign-in policy: controls render and an api refusal shows
   // What was typed is still there to be corrected.
   await expect(domains).toHaveValue('example.com, not a domain')
 
+  // Correcting the field takes the refusal away: the message was about
+  // what was sent, not about what the box holds now.
+  await domains.fill('example.com')
+  await expect(page.getByTestId('oidc-allowed-domains-error')).toHaveCount(0)
+  await expect(page.getByTestId('oidc-save-refused')).toHaveCount(0)
+  await expect(domains).toHaveValue('example.com')
+
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })
 
@@ -125,8 +132,9 @@ test('settings → OIDC says sign-in is blocked until a domain is added', async 
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })
 
-// A login the api refuses lands on /?auth_error=<reason>. Until the
-// sign-in page shows the reason, the app must simply load.
+// A login the api refuses lands on /?auth_error=<reason>. The sign-in
+// page shows the reason (spec 23); on a stack that asks for no
+// credential there is no sign-in page, and the app must simply load.
 test('the app loads when the api redirects a refused login to /?auth_error=', async ({ page }) => {
   const errors = recordConsoleErrors(page)
 

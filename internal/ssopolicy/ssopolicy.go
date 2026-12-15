@@ -68,8 +68,10 @@ var Reasons = []Reason{
 
 // Policy is the stored sign-in policy. AllowedDomains and AdminEmails
 // are expected in the normalised form NormalizeDomains and
-// NormalizeAdminEmails produce (lower case, trimmed, no duplicates);
-// Decide lower-cases the token's side of every comparison.
+// NormalizeAdminEmails produce (ASCII, lower case, trimmed, no
+// duplicates); Decide lower-cases the ASCII letters of the token's side
+// of every comparison and refuses a token whose email or hd is not
+// ASCII.
 type Policy struct {
 	AllowedDomains       []string
 	RequireEmailVerified bool
@@ -114,6 +116,15 @@ type Decision struct {
 // Matching is exact and case-insensitive: "sub.example.com" and
 // "example.com." do not match "example.com".
 //
+// Only ASCII is compared. An email with any non-ASCII character is
+// refused as no_email and such an hd as hd_not_allowed, before any
+// lower-casing: Unicode case folding maps some non-ASCII characters
+// onto ASCII letters (U+0130 to "i", U+212A KELVIN SIGN to "k"), which
+// would let a look-alike of an allowed domain or of an admin address
+// match it. The stored lists are ASCII (an internationalised domain is
+// written in its xn-- form), so nothing legitimate is lost on the
+// domain side; an internationalised local part cannot sign in.
+//
 // An allowed login gets ScopeAdmin when its email is in AdminEmails,
 // p.DefaultScope otherwise, and ScopeRead when DefaultScope is not a
 // known scope (the least privilege, never the most).
@@ -121,18 +132,20 @@ func Decide(p Policy, id Identity) Decision {
 	if len(p.AllowedDomains) == 0 {
 		return Decision{Reason: ReasonNoAllowedDomains}
 	}
-	email := strings.ToLower(id.Email)
-	_, domain, ok := SplitEmail(email)
-	if !ok {
+	if _, _, ok := SplitEmail(id.Email); !ok {
 		return Decision{Reason: ReasonNoEmail}
 	}
+	// ASCII by now (SplitEmail refused anything else), so this is a
+	// plain A-Z fold.
+	email := asciiLower(id.Email)
+	_, domain, _ := SplitEmail(email)
 	if p.RequireEmailVerified && !id.EmailVerified {
 		return Decision{Reason: ReasonEmailUnverified, Domain: domain}
 	}
 	if !contains(p.AllowedDomains, domain) {
 		return Decision{Reason: ReasonDomainNotAllowed, Domain: domain}
 	}
-	if id.HostedDomain != "" && !contains(p.AllowedDomains, strings.ToLower(id.HostedDomain)) {
+	if id.HostedDomain != "" && (!isASCII(id.HostedDomain) || !contains(p.AllowedDomains, asciiLower(id.HostedDomain))) {
 		return Decision{Reason: ReasonHDNotAllowed, Domain: domain}
 	}
 	scope := p.DefaultScope
@@ -152,20 +165,22 @@ func ValidScope(s string) bool {
 
 // SplitEmail splits a plain local@domain address. ok is false unless
 // the address has exactly one "@" with text on both sides, is at most
-// 254 bytes, and contains no whitespace, control character or "|".
+// 254 bytes, is ASCII only, and contains no whitespace, control
+// character or "|".
 //
 // It is deliberately narrower than RFC 5322. A quoted local part may
 // legally contain "@" ("a@b"@example.com); such an address is refused
 // here instead of being split at its last "@", so that no reading of
 // an address with several "@" can disagree about its domain. "|" is
 // refused because it is the field separator of the session cookie
-// (internal/sessionsign).
+// (internal/sessionsign). Non-ASCII is refused so that no caller can
+// case-fold a look-alike character onto an ASCII letter (see Decide).
 func SplitEmail(email string) (local, domain string, ok bool) {
 	if email == "" || len(email) > maxEmailLen {
 		return "", "", false
 	}
 	for _, r := range email {
-		if r <= ' ' || r == 0x7f || r == '|' || r == 0x85 || r == 0xa0 || r == 0x2028 || r == 0x2029 {
+		if r <= ' ' || r >= 0x7f || r == '|' {
 			return "", "", false
 		}
 	}
@@ -189,11 +204,14 @@ func NormalizeDomains(in []string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, raw := range in {
-		d := strings.ToLower(strings.TrimSpace(raw))
-		d = strings.TrimPrefix(d, "@")
+		d := strings.TrimPrefix(strings.TrimSpace(raw), "@")
 		if d == "" {
 			continue
 		}
+		if !isASCII(d) {
+			return nil, fmt.Errorf("%q is not a valid domain: only letters, digits, hyphens and dots are allowed (write an internationalised domain in its xn-- form)", raw)
+		}
+		d = asciiLower(d)
 		if err := validDomain(d); err != nil {
 			return nil, fmt.Errorf("%q is not a valid domain: %s", raw, err)
 		}
@@ -238,7 +256,7 @@ func validDomain(d string) error {
 		}
 		for i := 0; i < len(l); i++ {
 			c := l[i]
-			if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 				return fmt.Errorf("only letters, digits, hyphens and dots are allowed (write an internationalised domain in its xn-- form)")
 			}
 		}
@@ -266,14 +284,17 @@ func NormalizeAdminEmails(in, allowedDomains []string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	seen := make(map[string]bool, len(in))
 	for _, raw := range in {
-		e := strings.ToLower(strings.TrimSpace(raw))
+		e := strings.TrimSpace(raw)
 		if e == "" {
 			continue
 		}
-		_, domain, ok := SplitEmail(e)
-		if !ok {
+		// Checked before lower-casing: SplitEmail refuses non-ASCII, so
+		// the fold below cannot turn a look-alike into an ASCII letter.
+		if _, _, ok := SplitEmail(e); !ok {
 			return nil, fmt.Errorf("%q is not a valid email address", raw)
 		}
+		e = asciiLower(e)
+		_, domain, _ := SplitEmail(e)
 		if !contains(allowedDomains, domain) {
 			return nil, fmt.Errorf("%q is not in an allowed domain (add %s to the allowed domains first)", raw, domain)
 		}
@@ -296,4 +317,27 @@ func contains(list []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// isASCII reports whether s has no byte above 0x7f.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiLower lower-cases A-Z and leaves every other byte alone. Unlike
+// strings.ToLower it never maps a non-ASCII character onto an ASCII
+// letter.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

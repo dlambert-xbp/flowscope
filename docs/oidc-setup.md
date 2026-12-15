@@ -75,9 +75,15 @@ issuer URL + client ID + client secret. The flow is the same.
 - **Consent screen user type: Internal** (Google Auth Platform →
   Audience). Internal limits sign-in to accounts of your Google
   Workspace organisation at Google's side. Leave it Internal even
-  though FlowScope checks the domain as well: with user type External,
-  anyone with a Google account reaches FlowScope's callback and is
-  turned away only by the allowed-domains list.
+  though FlowScope checks the domain as well. With user type External,
+  anyone with a Google account reaches FlowScope's callback, and the
+  allowed-domains list is then the only check. That list does **not**
+  turn away a personal (non-Workspace) Google account that was created
+  on an address in your domain: Google verified that address once, the
+  token carries no `hd` claim, and FlowScope checks `hd` only when it
+  is present. Such an account is outside your Workspace admin's
+  control, so disabling the person in Workspace does not stop it. Only
+  the Internal user type does.
 - **Scopes:** the default `openid email profile`.
 - **Allowed domains:** your Workspace domain(s). Google sends
   `email_verified` and, for Workspace accounts, the `hd` (hosted
@@ -155,14 +161,24 @@ A sign-in is accepted only when **all** of these hold:
 
 1. at least one domain is allowed;
 2. the ID token carries an email that is a plain `local@domain` address
-   (exactly one `@`, no spaces);
+   (exactly one `@`, no spaces, ASCII characters only);
 3. `email_verified` is true (unless *verified email* is *not required*);
 4. the email's domain is one of the allowed domains;
 5. if the token carries Google's `hd` claim, `hd` is one of the allowed
-   domains too.
+   domains too. A token without `hd` passes this step (see the Google
+   note in section 1 for what that means with an External consent
+   screen).
+
+Only ASCII is compared. An email or `hd` with any other character is
+refused (`no_email`, `hd_not_allowed`) rather than case-folded, because
+some non-ASCII characters lower-case to an ASCII letter and would
+otherwise pass for an allowed domain or an admin address. Write an
+internationalised domain in its `xn--` form in **allowed domains**; an
+address with a non-ASCII local part cannot sign in.
 
 Otherwise no session is created, the browser is sent to
-`/?auth_error=<reason>`, the api logs a WARN line with the reason and
+`/?auth_error=<reason>`, where the sign-in page says what the reason
+means, the api logs a WARN line with the reason and
 the email's domain (never the address), and
 `flowscope_auth_oidc_rejected_total{reason}` goes up by one. The
 reasons are `no_allowed_domains`, `no_email`, `email_unverified`,
@@ -187,7 +203,12 @@ every session at once, rotate `FLOWSCOPE_SESSION_KEY_REF` and restart
 the api (section 6).
 
 **Break-glass.** An admin API token (or the shared token) is not
-subject to any of this and keeps working. Keep one.
+subject to any of this and keeps working. Keep one. It also works from
+a browser that is signed in with less than admin: paste it into
+**Settings → Auth & tokens → session token** and the admin pages open
+without signing out first (when the session's scope is too low for a
+request, the api uses the token sent with it, if that token is enough
+by itself).
 
 ## 5. Flip the flag on and test
 
@@ -239,7 +260,7 @@ users are returned to the sign-in page.
 | Symptom | Where to look |
 |---------|---------------|
 | After signing in at the IdP you land on `/?auth_error=<reason>` and are not signed in | The sign-in policy refused you (section 4). `domain_not_allowed` / `hd_not_allowed`: your email's domain is not in **allowed domains**. `email_unverified`: the IdP did not say the email is verified (Entra ID: set **verified email** to *not required*). `no_email`: the ID token has no email (Entra ID: add the optional `email` claim). `no_allowed_domains`: nobody is allowed yet; add a domain. The api log has a WARN line `auth: oidc login rejected` with the reason and domain; `flowscope_auth_oidc_rejected_total{reason}` counts them. |
-| You can sign in but Settings answers 403 | Your session is `read` or `write`. Have an admin add your address to **admin emails** (or raise **default access**), then sign out and in again. |
+| You can sign in but Settings answers 403 | Your session is `read` or `write`. Have an admin add your address to **admin emails** (or raise **default access**), then sign out and in again. If you are the admin, paste an admin API token into the session token box on the same page: it is used for the requests your session may not make, and you can then fix the list. |
 | `/auth/login` returns 503 | `FLOWSCOPE_SESSION_KEY_REF` not set, or OIDC `enabled=false`. Check api logs for "oidc login disabled". |
 | `/auth/callback` returns "state mismatch" | The state cookie expired (>10 min between login and callback) or got dropped by an aggressive cookie policy. Try again. |
 | `/auth/callback` returns "OIDC exchange failed" | Redirect URI in FlowScope doesn't match the IdP registration, or the client secret is wrong. Check api logs for the structured `exchange failed` line. |
