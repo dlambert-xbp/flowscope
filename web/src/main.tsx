@@ -1,10 +1,14 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { api } from './api'
 import { App } from './App'
+import { bootAuth, type ProbeResult } from './authSession'
+import { AuthGate } from './components/login/AuthGate'
 import { AppConfirmProvider } from './components/ui/appConfirm'
 import { AppCrashed, ErrorBoundary } from './components/ui/ErrorBoundary'
-import { hydrateConfig, onConfigChange } from './config'
+import { getConfig, hydrateConfig, onConfigChange } from './config'
+import { restoreReturnPath } from './lib/loginReturn'
 import { TimeRangeProvider } from './timeRange'
 import './index.css'
 
@@ -39,7 +43,33 @@ onConfigChange(() => {
 // admin-configured defaults. The hydrator has its own timeout — if
 // the api is slow, fall through to the config this browser last saw
 // (hard-coded defaults on a first visit) and keep trying behind the app.
-hydrateConfig().finally(() => {
+//
+// Then learn whether this browser may see the app at all. An api that
+// says it is open is taken at its word and asked nothing more. Any
+// other gets one authenticated read: a 401 means the first paint is the
+// sign-in page, not an app whose every request fails. No answer in
+// time, or an error, shows the app as before — if its requests then
+// come back 401, the sign-in page takes over (authSession.ts).
+async function boot() {
+  await hydrateConfig()
+  const authOpen = getConfig().auth_open
+  let probe: ProbeResult = 'unknown'
+  let expired = false
+  if (!authOpen) {
+    const check = await api.authProbe()
+    if (check.kind === 'ok') probe = 'ok'
+    else if (check.kind === 'unauthorized') {
+      probe = 'unauthorized'
+      expired = check.expired
+    }
+  }
+  bootAuth({ authOpen, probe, expired })
+  // An SSO sign-in comes back to "/": put the address the operator
+  // asked for back before anything reads it.
+  restoreReturnPath()
+}
+
+boot().finally(() => {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       {/* Last resort: each tab has its own boundary (App.tsx); this one
@@ -48,7 +78,9 @@ hydrateConfig().finally(() => {
         <QueryClientProvider client={queryClient}>
           <TimeRangeProvider>
             <AppConfirmProvider>
-              <App />
+              <AuthGate>
+                <App />
+              </AuthGate>
             </AppConfirmProvider>
           </TimeRangeProvider>
         </QueryClientProvider>

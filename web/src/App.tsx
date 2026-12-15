@@ -1,7 +1,7 @@
 import { dateTime } from './lib/time'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { api, fmt } from './api'
+import { api, fmt, hasSettingsAuthToken, setSettingsAuthToken } from './api'
 import { EFFECTIVE_CONFIG_KEY, getConfig, hydrateConfig } from './config'
 import {
   Overview,
@@ -24,6 +24,7 @@ import { DEVICES_TAB_PARAMS, devicesHref } from './lib/fleet'
 import { searchArrival } from './lib/search'
 import { GlobalSearch } from './components/GlobalSearch'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
+import { Brand } from './components/ui/Brand'
 type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
 const TAB_PARAM = 'tab'
@@ -511,13 +512,7 @@ function Bar({ tab, onTab, search }: { tab: Tab; onTab: (t: Tab) => void; search
       style={{ gridTemplateColumns: '200px 1fr 320px 320px' }}
     >
       <div className="flex items-center gap-3 px-4 h-full border-r border-line">
-        <span className="relative w-4 h-4 border-[1.5px] border-accent">
-          <span className="absolute inset-[3px] bg-accent" />
-        </span>
-        <span className="font-semibold tracking-tight text-[14px]" data-testid="brand-name">
-          FlowScope
-          <span className="text-accent">.</span>
-        </span>
+        <Brand testid="brand-name" />
       </div>
       <div className="flex h-full">
         <TabBtn id="overview" active={tab} onTab={onTab} label="Overview" />
@@ -539,11 +534,15 @@ function Bar({ tab, onTab, search }: { tab: Tab; onTab: (t: Tab) => void; search
 /* ----------------------------- User chip ----------------------------- */
 
 // UserChip fetches /auth/me on app boot. When an OIDC session exists
-// it renders the operator's initials + email; otherwise it falls back
-// to the unauthenticated marker. Clicking the chip when signed-in
-// opens a small logout menu; when signed-out it doesn't render the
-// menu at all (the Settings page is where you wire OIDC and click
-// "Sign in with SSO").
+// it renders the operator's initials + email; when there is none but
+// this browser holds an API token it says so; otherwise it falls back
+// to the unauthenticated marker. Clicking the chip when signed in
+// (either way) opens a small menu with "sign out"; when signed out
+// there is no menu.
+//
+// Signing out drops both credentials — the session cookie and the
+// stored token — and reloads. If the api requires one, the reload
+// lands on the sign-in page (main.tsx); if it is open, on the app.
 function UserChip() {
   const me = useQuery({
     queryKey: ['auth-me'],
@@ -558,11 +557,54 @@ function UserChip() {
     staleTime: 30_000,
   })
   const [open, setOpen] = useState(false)
+  const signOut = async () => {
+    // Render-on-state-change rule: close the menu first, then perform
+    // the async work. Otherwise the menu lingers while the logout
+    // request flies and the dashboard feels unresponsive.
+    setOpen(false)
+    try {
+      await api.authLogout()
+    } catch {
+      /* clearing the cookie is best-effort */
+    }
+    setSettingsAuthToken('')
+    // Reload so nothing fetched with the old credential stays on
+    // screen.
+    window.location.assign('/')
+  }
   if (me.isLoading) {
     return (
       <span className="flex items-center gap-2 px-2 py-1 border border-line text-[12px] text-faint">
         …
       </span>
+    )
+  }
+  if (!me.data && hasSettingsAuthToken()) {
+    return (
+      <div className="relative">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex items-center gap-2 px-2 py-1 border border-line text-[12px] text-dim hover:bg-surface"
+          aria-expanded={open}
+          title="Signed in with the API token saved in this browser"
+          data-testid="user-chip"
+        >
+          <span className="font-normal">API token</span>
+        </button>
+        {open && (
+          <div className="absolute right-0 mt-1 w-56 border border-line bg-surface z-10">
+            <button
+              type="button"
+              onClick={signOut}
+              className="block w-full text-left px-3 py-2 text-[12px] hover:bg-raise"
+              data-testid="user-sign-out"
+            >
+              sign out
+            </button>
+          </div>
+        )}
+      </div>
     )
   }
   if (!me.data) {
@@ -586,6 +628,7 @@ function UserChip() {
         onClick={() => setOpen((v) => !v)}
         className="flex items-center gap-2 px-2 py-1 border border-line text-[12px] hover:bg-surface"
         aria-expanded={open}
+        data-testid="user-chip"
       >
         <span className="font-medium">{initials}</span>
         <span className="text-dim">·</span>
@@ -598,23 +641,9 @@ function UserChip() {
           </div>
           <button
             type="button"
-            // Render-on-state-change rule: close the menu first, then
-            // perform the async work. Otherwise the menu lingers
-            // while the logout request flies and the dashboard feels
-            // unresponsive.
-            onClick={async () => {
-              setOpen(false)
-              try {
-                await api.authLogout()
-              } catch {
-                /* clearing the cookie is best-effort */
-              }
-              // Reload so every cached query refetches without a stale
-              // session in flight. The brand bar re-resolves /auth/me
-              // and switches back to "signed out".
-              window.location.assign('/')
-            }}
+            onClick={signOut}
             className="block w-full text-left px-3 py-2 text-[12px] hover:bg-raise"
+            data-testid="user-sign-out"
           >
             sign out
           </button>

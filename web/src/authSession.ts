@@ -1,0 +1,144 @@
+// Which screen the page shows: the app, or the sign-in page. One piece
+// of state for the whole page, like the theme (theme.tsx): main.tsx
+// sets it before React mounts, the api layer (api.ts) reports every
+// 401 and every success into it, and AuthGate renders from it.
+//
+// Nothing here makes a request or touches the DOM.
+
+import { useSyncExternalStore } from 'react'
+import { getConfig } from './config'
+
+export type AuthScreen = 'app' | 'sign-in' | 'session-ended'
+
+// What the bootstrap request (an authenticated read, made before the
+// first paint) said. 'unknown': it was not made, did not answer in
+// time, or answered something other than 200 / 401.
+export type ProbeResult = 'ok' | 'unauthorized' | 'unknown'
+
+export type AuthFacts = {
+  // The api said it lets requests through without a credential
+  // (auth_open in /api/config/effective) at some point since the
+  // credential last changed. Sticky on purpose: see decideScreen.
+  authOpen: boolean
+  probe: ProbeResult
+  // A request carrying the current credential has succeeded while the
+  // api was not open: there was a working session to lose.
+  worked: boolean
+  // A 401 arrived after the page started.
+  lost: boolean
+  // The api said the OIDC session cookie has expired
+  // (401 + WWW-Authenticate: oidc).
+  expired: boolean
+}
+
+// decideScreen is the whole decision.
+//
+// An open api never shows the sign-in page, even after a 401. The one
+// way an open api starts answering 401 is the first API token being
+// minted, and the operator who minted it is looking at its plaintext,
+// which is shown once: replacing the app with the sign-in page at that
+// moment would lose the only credential there is. Settings says what
+// to do instead (save the token under Session token), and a reload
+// then lands on the sign-in page.
+export function decideScreen(f: AuthFacts): AuthScreen {
+  if (f.authOpen) return 'app'
+  if (f.lost) return f.worked || f.expired ? 'session-ended' : 'sign-in'
+  if (f.probe === 'unauthorized') return f.expired ? 'session-ended' : 'sign-in'
+  return 'app'
+}
+
+const INITIAL: AuthFacts = {
+  authOpen: false,
+  probe: 'unknown',
+  worked: false,
+  lost: false,
+  expired: false,
+}
+
+let facts: AuthFacts = INITIAL
+let screen: AuthScreen = decideScreen(facts)
+// Counts credential changes. A request notes the epoch it started in;
+// its answer is ignored if the credential has changed since, so a 401
+// for the old credential cannot undo a sign-in that happened while it
+// was in flight.
+let epoch = 0
+const listeners = new Set<() => void>()
+
+function set(next: AuthFacts) {
+  facts = next
+  const s = decideScreen(next)
+  if (s === screen) return
+  screen = s
+  listeners.forEach((l) => l())
+}
+
+function subscribe(onChange: () => void) {
+  listeners.add(onChange)
+  return () => {
+    listeners.delete(onChange)
+  }
+}
+
+export function getAuthScreen(): AuthScreen {
+  return screen
+}
+
+export function useAuthScreen(): AuthScreen {
+  return useSyncExternalStore(subscribe, getAuthScreen)
+}
+
+export function credentialEpoch(): number {
+  return epoch
+}
+
+// bootAuth records what the page learned before its first paint.
+export function bootAuth(boot: { authOpen: boolean; probe: ProbeResult; expired: boolean }) {
+  set({
+    authOpen: boot.authOpen,
+    probe: boot.probe,
+    worked: boot.probe === 'ok' && !boot.authOpen,
+    lost: false,
+    expired: boot.expired,
+  })
+}
+
+// reportAuthorized: a request to a gated endpoint succeeded.
+export function reportAuthorized(startEpoch: number) {
+  if (startEpoch !== epoch || facts.lost) return
+  const open = facts.authOpen || getConfig().auth_open
+  if (open === facts.authOpen && (open || facts.worked)) return
+  set({ ...facts, authOpen: open, worked: facts.worked || !open })
+}
+
+// reportUnauthorized: a request to a gated endpoint answered 401.
+export function reportUnauthorized(startEpoch: number, expired: boolean) {
+  if (startEpoch !== epoch) return
+  set({
+    ...facts,
+    authOpen: facts.authOpen || getConfig().auth_open,
+    lost: true,
+    expired: facts.expired || expired,
+  })
+}
+
+// signedIn: the sign-in page verified a credential and stored it.
+export function signedIn() {
+  epoch++
+  set({ authOpen: false, probe: 'ok', worked: true, lost: false, expired: false })
+}
+
+// credentialChanged: the stored token was replaced or cleared (Settings
+// → Auth & tokens, sign out). What the old one could do says nothing
+// about the new one.
+export function credentialChanged() {
+  epoch++
+  set({ ...facts, authOpen: false, worked: false, lost: false, expired: false, probe: 'unknown' })
+}
+
+// For tests: back to the state of a page that has just loaded.
+export function resetAuthSessionForTest() {
+  epoch = 0
+  facts = INITIAL
+  screen = decideScreen(facts)
+  listeners.clear()
+}

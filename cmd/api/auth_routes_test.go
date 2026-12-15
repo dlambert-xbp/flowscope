@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/dlambert-xbp/flowscope/internal/authz"
+	"github.com/dlambert-xbp/flowscope/internal/sessionsign"
+	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
 
 // TestReadEndpointsRequireToken locks in the Phase 1 gate: every
@@ -254,6 +258,62 @@ func TestEffectiveConfigReportsAuthMode(t *testing.T) {
 		}
 		if body["auth_open"] != tc.wantOpen {
 			t.Errorf("%s: auth_open = %v, want %v", tc.name, body["auth_open"], tc.wantOpen)
+		}
+		// No session signer and no OIDC store on these handlers.
+		if body["oidc_enabled"] != false {
+			t.Errorf("%s: oidc_enabled = %v, want false", tc.name, body["oidc_enabled"])
+		}
+	}
+}
+
+// stubOIDCStore is a settings.OIDCStore holding one answer.
+type stubOIDCStore struct {
+	cfg *settings.OIDCConfig
+	err error
+}
+
+func (s stubOIDCStore) Get(context.Context) (*settings.OIDCConfig, error) { return s.cfg, s.err }
+func (s stubOIDCStore) Set(context.Context, settings.OIDCConfig, string) error {
+	return errors.New("not used")
+}
+
+// TestEffectiveConfigReportsOIDCEnabled: oidc_enabled is true only when
+// /auth/login would start a sign-in: the session signer is wired AND
+// the stored OIDC config is enabled. The SPA's sign-in page shows its
+// SSO button on it, so a true here with a login that answers 503 would
+// be a button to an error page.
+func TestEffectiveConfigReportsOIDCEnabled(t *testing.T) {
+	signer, err := sessionsign.New("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	enabled := stubOIDCStore{cfg: &settings.OIDCConfig{Enabled: true}}
+	cases := []struct {
+		name string
+		auth authDeps
+		want bool
+	}{
+		{"nothing wired", authDeps{}, false},
+		{"signer, no store", authDeps{signer: signer}, false},
+		{"enabled config, no signer", authDeps{store: enabled}, false},
+		{"signer, config disabled", authDeps{signer: signer, store: stubOIDCStore{cfg: &settings.OIDCConfig{}}}, false},
+		{"signer, no config row", authDeps{signer: signer, store: stubOIDCStore{}}, false},
+		{"signer, config unreadable", authDeps{signer: signer, store: stubOIDCStore{err: errors.New("clickhouse down")}}, false},
+		{"signer, config enabled", authDeps{signer: signer, store: enabled}, true},
+	}
+	for _, tc := range cases {
+		h := &handlers{auth: tc.auth}
+		rec := httptest.NewRecorder()
+		h.effectiveConfig(rec, httptest.NewRequest("GET", "/api/config/effective", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", tc.name, rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", tc.name, err)
+		}
+		if body["oidc_enabled"] != tc.want {
+			t.Errorf("%s: oidc_enabled = %v, want %v", tc.name, body["oidc_enabled"], tc.want)
 		}
 	}
 }
