@@ -33,6 +33,12 @@ describe('withAlertView', () => {
     expect(withAlertView('?tab=alerts', { state: 'open', sev: 'warning' })).toBe('?tab=alerts&sev=warning')
   })
 
+  it('writes the two in the same order whichever was set first', () => {
+    expect(withAlertView('?tab=alerts&sev=critical', { state: 'closed', sev: 'critical' })).toBe(
+      '?tab=alerts&alerts=closed&sev=critical',
+    )
+  })
+
   it('round-trips', () => {
     for (const state of ['open', 'acknowledged', 'closed'] as const) {
       for (const sev of ['all', 'critical', 'warning', 'info'] as const) {

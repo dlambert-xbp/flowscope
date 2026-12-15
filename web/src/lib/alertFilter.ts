@@ -36,10 +36,12 @@ export function readAlertView(search: string): AlertView {
 // every other parameter kept ("" when nothing is left).
 export function withAlertView(search: string, view: AlertView): string {
   const q = new URLSearchParams(search)
-  if (view.state === DEFAULT_ALERT_VIEW.state) q.delete(STATE_PARAM)
-  else q.set(STATE_PARAM, view.state)
-  if (view.sev === DEFAULT_ALERT_VIEW.sev) q.delete(SEV_PARAM)
-  else q.set(SEV_PARAM, view.sev)
+  // Taken out and put back, so the two are always in the same order
+  // whichever was chosen first.
+  q.delete(STATE_PARAM)
+  q.delete(SEV_PARAM)
+  if (view.state !== DEFAULT_ALERT_VIEW.state) q.set(STATE_PARAM, view.state)
+  if (view.sev !== DEFAULT_ALERT_VIEW.sev) q.set(SEV_PARAM, view.sev)
   const s = q.toString()
   return s ? `?${s}` : ''
 }
