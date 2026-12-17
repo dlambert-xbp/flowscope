@@ -998,16 +998,26 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [exporter, count, neighbors]
+                required: [exporter, count, neighbors, seen_by]
                 properties:
                   exporter:
                     type: string
                   count:
                     type: integer
+                    description: Rows in neighbors.
                   neighbors:
                     type: array
+                    description: What the device reported in its own newest neighbour walk.
                     items:
                       $ref: "#/components/schemas/NeighborRow"
+                  seen_by:
+                    type: array
+                    description: >-
+                      Where other devices reported this one as their neighbour,
+                      from the same graph as /api/topology. Hidden senders report
+                      nothing here.
+                    items:
+                      $ref: "#/components/schemas/SeenByNeighbor"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -4719,6 +4729,12 @@ components:
         last_walked:
           type: string
           format: date-time
+        snmp_interval_sec:
+          type: integer
+          description: >-
+            Walk interval of the SNMP credential bound to the device, in
+            seconds. 0 when none is bound; the snmp service then walks at
+            its own default (FLOWSCOPE_SNMP_INTERVAL).
         last_heard:
           type: string
           format: date-time
@@ -5243,6 +5259,48 @@ components:
         out_bps:
           type: integer
           format: int64
+    SeenByNeighbor:
+      type: object
+      x-go-type: internal/store.SeenByNeighbor
+      required:
+        - reporter
+        - reporter_name
+        - reporter_port
+        - reporter_ifindex
+        - port
+        - ifindex
+        - discovery_proto
+        - last_seen
+        - reported_here
+      properties:
+        reporter:
+          type: string
+          description: Address of the device that reported the link.
+        reporter_name:
+          type: string
+        reporter_port:
+          type: string
+        reporter_ifindex:
+          type: integer
+        port:
+          type: string
+          description: >-
+            This device's port as the reporter was told it: the walked
+            interface's name when the advertised port ID matched one,
+            else the advertised port ID.
+        ifindex:
+          type: integer
+          description: 0 when the advertised port ID matched no walked interface.
+        discovery_proto:
+          type: string
+        last_seen:
+          type: string
+          format: date-time
+        reported_here:
+          type: boolean
+          description: >-
+            True when the device's own newest neighbour walk lists the
+            reporter too (on this port when it is known).
     NeighborRow:
       type: object
       x-go-type: internal/store.NeighborRow

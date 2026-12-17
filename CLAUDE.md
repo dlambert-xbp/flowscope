@@ -185,6 +185,18 @@ A login passes only if a domain is allowed, the email is a plain `local@domain` 
 
 Scope is fixed at sign-in: the session cookie is verified statelessly (`internal/sessionsign`; `oidc_sessions` is written on logout but not read per request), so a policy change does not reach sessions already issued (24 h at most; rotating `FLOWSCOPE_SESSION_KEY_REF` ends them all). API-token and shared-token auth are untouched by the policy; an admin token is the break-glass path, and `authz` lets a token that is sufficient by itself through when the same request carries a session whose scope is too low (a session that is sufficient still wins). Operator guide, including Google and Entra ID notes: `docs/oidc-setup.md`.
 
+### Interface names
+
+`if_descr` on `device_snmp_interfaces` is the name an interface is shown and matched by everywhere (flow rows, search, alert `ifname_glob`, LLDP port matching). The walker fills it from IF-MIB `ifDescr`, except where that is not a usable name — empty, with a space in it, or shared by another interface of the same device — and the device gave an `ifName` without a space: then `ifName` is stored instead (`snmpx.nameInterfaces`). Check Point Gaia puts the NIC's product name in `ifDescr`, the same for every port of a card. A usable `ifDescr` is never replaced, so a Cisco port stays `GigabitEthernet1/0/1` and not `Gi1/0/1`. There is no separate `if_name` column.
+
+### Neighbours the other end reported
+
+`GET /api/devices/{exporter}/neighbors` returns the device's own newest LLDP/CDP walk (`neighbors`) and `seen_by`: the ports of other devices on which this one was reported. `seen_by` comes from the topology snapshot (`TopologySnapshot.SeenBy`), built from the same rows and the same matching as the map (management address, then sysName), so hidden senders report nothing and the two cannot disagree. Each row carries `reported_here`; the Neighbors sub-tab lists only the rows where it is false, under the device's own table (`web/src/lib/seenBy.ts`). A firewall whose SNMP agent serves no LLDP table gets its neighbours this way.
+
+### The SNMP badge
+
+A device's SNMP badge is lit while its last walk is no older than two walk intervals plus two minutes, never under five minutes (`web/src/lib/snmpFresh.ts`). The interval is `snmp_interval_sec` on the device rows of `/api/devices` (the bound credential's; 0 when none is bound, read as the service default of 15 minutes). A new binding made in Settings → SNMP starts at its profile's interval.
+
 ### Port-channel (LAG) membership
 
 A device usually reports a port-channel member's flows under the port-channel's ifIndex, so the member itself shows none. The SNMP interface walk reads membership in the same pass (no extra poller or cadence): IEEE8023-LAG-MIB `dot3adAggPortAttachedAggID` first, and IF-MIB `ifStackTable` when that names no member and the device has an `ieee8023adLag` interface. It is stored as `lag_ifindex` on `device_snmp_interfaces` (`0` = not a member, or the device did not say). A device that serves neither table is normal. Membership is the last thing a walk asks, after the resource tables, so a device that does not answer it (three lost replies end the session) costs the walk nothing else. A membership column that fails, or a session that had already given up, keeps the interface rows, writes membership as unknown for that walk, and is counted in `flowscope_snmp_walk_failures_total{stage="lag_membership"}`.

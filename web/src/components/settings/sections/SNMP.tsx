@@ -1129,7 +1129,7 @@ function CredentialForm({
       exporter: '',
       version: 'v2c',
       port: 161,
-      interval_sec: 900,
+      interval_sec: profiles[0]?.interval_sec || 900,
       profile_id: profiles[0]?.id || '',
       has_community: false,
       has_auth_pass: false,
@@ -1150,12 +1150,16 @@ function CredentialForm({
   const set = <K extends keyof SNMPCredential>(k: K, v: SNMPCredential[K]) =>
     setC({ ...c, [k]: v })
 
+  // A new binding walks at its profile's interval unless the operator
+  // types another: choosing a profile fills the field in. An existing
+  // binding keeps the interval it was saved with.
+  const profileInterval = (id: string) => profiles.find((p) => p.id === id)?.interval_sec || 900
+  const setProfile = (id: string) =>
+    setC((prev) => ({ ...prev, profile_id: id, interval_sec: isEdit ? prev.interval_sec : profileInterval(id) }))
+
   const setMode = (mode: 'profile' | 'custom') => {
     if (mode === 'profile') {
-      setC((prev) => ({
-        ...prev,
-        profile_id: prev.profile_id || profiles[0]?.id || '',
-      }))
+      setProfile(c.profile_id || profiles[0]?.id || '')
     } else {
       setC((prev) => ({ ...prev, profile_id: '' }))
     }
@@ -1216,6 +1220,7 @@ function CredentialForm({
         <Field label="interval (sec)">
           <input
             type="number"
+            data-testid="snmp-binding-interval"
             value={c.interval_sec}
             onChange={(e) => set('interval_sec', Number(e.target.value) || 900)}
             className="s-input"
@@ -1227,7 +1232,8 @@ function CredentialForm({
         <Field label="profile">
           <select
             value={c.profile_id || ''}
-            onChange={(e) => set('profile_id', e.target.value)}
+            onChange={(e) => setProfile(e.target.value)}
+            data-testid="snmp-binding-profile"
             className="s-input"
           >
             {profiles.length === 0 && <option value="">no profiles configured</option>}

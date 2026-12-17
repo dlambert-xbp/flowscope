@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -331,5 +332,83 @@ func TestBuildTopology_EmptyInputGivesEmptyArrays(t *testing.T) {
 	}
 	if want := `{"nodes":[],"edges":[],"generated_at":"2026-01-02T03:04:05Z"}`; string(raw) != want {
 		t.Errorf("json = %s, want %s", raw, want)
+	}
+}
+
+// seenByText renders a device's sightings as
+// "reporter:port>port(ifindex)[ here]".
+func seenByText(rows []SeenByNeighbor) []string {
+	out := []string{}
+	for _, r := range rows {
+		s := fmt.Sprintf("%s:%s>%s(%d)", r.ReporterName, r.ReporterPort, r.Port, r.IfIndex)
+		if r.ReportedHere {
+			s += " here"
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func TestBuildTopologySeenBy(t *testing.T) {
+	f := newTopoFixture(topoA, topoB, topoC, topoD)
+	// A cable both ends report.
+	f.link(topoA, 1, topoB, 1)
+	// C reports nothing itself (a firewall whose agent serves no LLDP
+	// table). A and B each see it: A on a port ID that is one of C's
+	// interfaces, B on one that is not.
+	f.says(topoA, 2, topoC, "Ethernet3")
+	f.says(topoB, 2, topoC, "eth9")
+	// The same sighting again over CDP is not a second one.
+	f.rows = append(f.rows, lldpRow{
+		localExporter: topoA, localIfIndex: 2, localPortName: "Ethernet2", proto: "cdp",
+		chassisID: "sw3", remotePortID: "Ethernet3", remoteMgmt: topoC, lastSeen: topoNow,
+	})
+	// D reports A on one of its two cables to it; A reports both.
+	f.link(topoA, 3, topoD, 1)
+	f.says(topoA, 4, topoD, "Ethernet2")
+	// A neighbour that is not a device is nobody's sighting.
+	f.says(topoA, 1, "198.51.100.9", "ge-0/0/0")
+	snap := f.build()
+
+	addr := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	for _, tc := range []struct {
+		device string
+		want   []string
+	}{
+		{topoA, []string{"sw2:Ethernet1>Ethernet1(1) here", "sw4:Ethernet1>Ethernet3(3) here"}},
+		{topoB, []string{"sw1:Ethernet1>Ethernet1(1) here"}},
+		{topoC, []string{"sw1:Ethernet2>Ethernet3(3)", "sw2:Ethernet2>eth9(0)"}},
+		{topoD, []string{"sw1:Ethernet3>Ethernet1(1) here", "sw1:Ethernet4>Ethernet2(2)"}},
+	} {
+		if got := seenByText(snap.SeenBy(addr(tc.device))); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("seen by, %s:\n got %v\nwant %v", tc.device, got, tc.want)
+		}
+	}
+	if got := snap.SeenBy(addr(topoC))[0]; got.Reporter != topoA || got.DiscoveryProto != "lldp" || !got.LastSeen.Equal(topoNow) {
+		t.Errorf("first sighting of C = %+v; want reporter %s over lldp at %s", got, topoA, topoNow)
+	}
+	// Never nil: the API answers [] for a device nobody reported, and
+	// for an address that is no device.
+	for _, ip := range []string{"198.51.100.9", "203.0.113.7"} {
+		if got := snap.SeenBy(addr(ip)); got == nil || len(got) != 0 {
+			t.Errorf("SeenBy(%s) = %#v, want an empty list", ip, got)
+		}
+	}
+	// A caller cannot change the snapshot through what it was given.
+	snap.SeenBy(addr(topoC))[0].Port = "changed"
+	if got := snap.SeenBy(addr(topoC))[0].Port; got != "Ethernet3" {
+		t.Errorf("the snapshot's sighting was modified through a returned row: %q", got)
+	}
+}
+
+// A device that reported the other end with a port ID nobody could
+// resolve still counts as having reported it.
+func TestBuildTopologySeenByUnresolvedPort(t *testing.T) {
+	f := newTopoFixture(topoA, topoB)
+	f.says(topoA, 1, topoB, "port-one")
+	f.says(topoB, 1, topoA, "Ethernet1")
+	snap := f.build()
+	if got, want := seenByText(snap.SeenBy(netip.MustParseAddr(topoB))), []string{"sw1:Ethernet1>port-one(0) here"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("seen by, B: got %v, want %v", got, want)
 	}
 }

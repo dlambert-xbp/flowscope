@@ -1,6 +1,7 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { HttpError, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
+import { snmpFreshSeconds } from '../lib/snmpFresh'
 import type {
   BGPPeerRow,
   Device,
@@ -512,6 +513,7 @@ export function Devices({
           onInvestigate={onInvestigate}
           onTrace={onTrace}
           onShowTopology={openTopology}
+          onOpenDevice={selectDevice}
           onBack={openFleet}
           ifaceFocus={ifaceFocus}
           onLeaveIface={clearIfaceFocus}
@@ -528,11 +530,10 @@ export function Devices({
 // own, because that is the name the operator configured on the device.
 type SourceKind = 'snmp' | 'sflow' | 'gnmi' | 'netflow' | 'ipfix'
 
-// freshSeconds is the window in which a source is considered "active"
-// for badge + green-dot purposes. Flow sources stream every few
-// seconds when traffic is present; SNMP polls every poll-interval
-// (default 60s, but configurable longer). Keeping 5 minutes covers
-// both without flicker — slow walks still light up the SNMP badge.
+// FRESH_SECONDS is the window in which a flow source is considered
+// "active" for its badge: flow sources send every few seconds while
+// there is traffic. SNMP is judged against the device's own walk
+// interval instead (snmpFreshSeconds), which can be 15 minutes.
 const FRESH_SECONDS = 300
 
 function sourceKindFor(s: string): SourceKind | null {
@@ -552,8 +553,8 @@ function sourceKindFor(s: string): SourceKind | null {
 }
 
 // activeSourcesFor returns the set of active sources for one exporter.
-// SNMP is active when last_walked is non-epoch AND inside the
-// freshness window. Each flow source is active when at least one
+// SNMP is active when last_walked is non-epoch and no older than two
+// of the device's walk intervals (snmpFreshSeconds). Each flow source is active when at least one
 // ExporterHealthRow for that exporter+source has last_seen inside the
 // freshness window. last_walked is the latest poll whatever the page
 // range, so it is measured from now; flow rows are windowed, so they
@@ -564,7 +565,7 @@ function activeSourcesFor(
   refMs: number,
 ): Set<SourceKind> {
   const out = new Set<SourceKind>()
-  if (!isEpoch(d.last_walked) && secondsSince(d.last_walked) < FRESH_SECONDS) {
+  if (!isEpoch(d.last_walked) && secondsSince(d.last_walked) < snmpFreshSeconds(d.snmp_interval_sec)) {
     out.add('snmp')
   }
   for (const r of health) {
@@ -586,9 +587,10 @@ const BADGE_TONE: Record<SourceKind, string> = {
   // authoritative bytes/sec rather than flow-derived approximations.
   sflow: 'bg-ok-wash text-ok border-ok/40',
   gnmi: 'bg-ok-wash text-ok border-ok/40',
-  // NetFlow is flow-derived — dim tone so it sits behind counter sources.
-  netflow: 'bg-raise text-dim border-line',
-  ipfix: 'bg-raise text-dim border-line',
+  // NetFlow and IPFIX are flow-derived estimates: each has its own hue
+  // (yellow, pink) so the two tell apart, and neither is a state colour.
+  netflow: 'bg-src-netflow-wash text-src-netflow border-src-netflow/40',
+  ipfix: 'bg-src-ipfix-wash text-src-ipfix border-src-ipfix/40',
 }
 
 const BADGE_LABEL: Record<SourceKind, string> = {
@@ -1102,6 +1104,7 @@ function Feature({
   onInvestigate,
   onTrace,
   onShowTopology,
+  onOpenDevice,
   onBack,
   ifaceFocus,
   onLeaveIface,
@@ -1114,6 +1117,8 @@ function Feature({
   onTrace?: (q: TraceQuery) => void
   // onShowTopology opens the topology map centred on a device.
   onShowTopology: (exporter: string) => void
+  // onOpenDevice opens another device's page.
+  onOpenDevice: (exporter: string) => void
   // onBack returns to the fleet table.
   onBack: () => void
   // ifaceFocus is the interface ?iface= asks for; onLeaveIface drops
@@ -1205,7 +1210,9 @@ function Feature({
             onTrace={onTrace}
           />
         )}
-        {sub === 'neighbors' && <NeighborsTab exporter={exporter} onShowTopology={onShowTopology} />}
+        {sub === 'neighbors' && (
+          <NeighborsTab exporter={exporter} onShowTopology={onShowTopology} onOpenDevice={onOpenDevice} />
+        )}
         {sub === 'bgp' && <BGPTab exporter={exporter} />}
         {/* Keyed by device: another device starts with no filter, no
             older pages and nothing expanded. Mounted only as the active
@@ -1597,9 +1604,11 @@ function SubTabs({ active, onChange }: { active: SubTab; onChange: (s: SubTab) =
 function NeighborsTab({
   exporter,
   onShowTopology,
+  onOpenDevice,
 }: {
   exporter: string
   onShowTopology: (exporter: string) => void
+  onOpenDevice: (exporter: string) => void
 }) {
   return (
     <div className="px-6 py-5 space-y-5">
@@ -1618,7 +1627,7 @@ function NeighborsTab({
         >
           Show in topology →
         </a>
-        <NeighborsTable exporter={exporter} />
+        <NeighborsTable exporter={exporter} onOpenDevice={onOpenDevice} />
       </Section>
     </div>
   )

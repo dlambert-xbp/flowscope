@@ -297,6 +297,14 @@ notice immediately if broken:
     estimates and says it sends no counters; a device with counters is
     still labelled as counters.
 
+34. Neighbours the other end reported (`34-neighbors-seen-by.spec.ts`),
+    with every answer stubbed: a device whose own neighbour table is
+    empty lists the links another device reported about it, and the
+    reporting device opens from its name; a link the device reported
+    itself is not listed twice; and the SNMP badge stays on a device
+    walked every 15 minutes ten minutes after its last walk, and is
+    gone from one walked every minute.
+
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
 deferred to a follow-up task.

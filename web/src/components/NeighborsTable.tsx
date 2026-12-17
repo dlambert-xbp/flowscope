@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 
-import { api, fmt, type Neighbor } from '../api'
+import { api, fmt, type Neighbor, type SeenByNeighbor } from '../api'
+import { otherEndOnly, reporterLabel } from '../lib/seenBy'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 
 // epochMs reads an API timestamp as epoch milliseconds, null when it
@@ -24,11 +25,26 @@ const NEIGHBOR_COLS: SortColumns<Neighbor> = {
   last_seen: (n) => epochMs(n.last_seen),
 }
 
+const SEEN_BY_COLS: SortColumns<SeenByNeighbor> = {
+  port: (r) => r.port || null,
+  via: (r) => r.discovery_proto,
+  reporter: (r) => reporterLabel(r),
+  reporter_port: (r) => r.reporter_port || null,
+  last_seen: (r) => epochMs(r.last_seen),
+}
+
 // NeighborsTable renders the per-device LLDP/CDP adjacency list from
 // /api/devices/{exporter}/neighbors: one row per neighbor, in a layout
-// that's easy to scan for "what's plugged into Te1/0/24". It is the
-// whole of the Devices → Neighbors sub-tab.
-export function NeighborsTable({ exporter }: { exporter: string }) {
+// that's easy to scan for "what's plugged into Te1/0/24". Under it,
+// the links only the other end reported (SeenByTable). It is the whole
+// of the Devices → Neighbors sub-tab.
+export function NeighborsTable({
+  exporter,
+  onOpenDevice,
+}: {
+  exporter: string
+  onOpenDevice?: (exporter: string) => void
+}) {
   const q = useQuery({
     queryKey: ['neighbors', exporter],
     queryFn: () => api.deviceNeighbors(exporter),
@@ -48,15 +64,21 @@ export function NeighborsTable({ exporter }: { exporter: string }) {
       </div>
     )
   }
+  const seenBy = otherEndOnly(q.data?.seen_by)
   if (rows.length === 0) {
     return (
-      <div data-testid="neighbors-empty" className="font-mono text-[12px] text-dim p-4">
-        no neighbors observed on this device · LLDP/CDP may not be
-        enabled, or the snmp walker hasn't run yet (5-min cadence)
-      </div>
+      <>
+        <div data-testid="neighbors-empty" className="font-mono text-[12px] text-dim p-4">
+          {seenBy.length > 0
+            ? 'this device reported no neighbors itself · LLDP/CDP may not be enabled on it, or its SNMP agent does not serve the table'
+            : "no neighbors observed on this device · LLDP/CDP may not be enabled, or the snmp walker hasn't run yet (5-min cadence)"}
+        </div>
+        <SeenByTable rows={seenBy} onOpenDevice={onOpenDevice} />
+      </>
     )
   }
   return (
+    <>
     <DataTable
       id="devices-neighbors"
       data-testid="neighbors-table"
@@ -80,6 +102,87 @@ export function NeighborsTable({ exporter }: { exporter: string }) {
         ))}
       </tbody>
     </DataTable>
+    <SeenByTable rows={seenBy} onOpenDevice={onOpenDevice} />
+    </>
+  )
+}
+
+// SeenByTable lists the links only the other end reported: another
+// device heard this one on its port, and this device's own table does
+// not show it. Nothing is drawn when there are none.
+function SeenByTable({
+  rows,
+  onOpenDevice,
+}: {
+  rows: SeenByNeighbor[]
+  onOpenDevice?: (exporter: string) => void
+}) {
+  const { sortedRows, thProps } = useTableSort(rows, SEEN_BY_COLS)
+  if (rows.length === 0) return null
+  return (
+    <div data-testid="neighbors-seen-by" className="mt-5">
+      <div className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-faint px-3 pb-1">
+        reported by the other end · {rows.length}
+      </div>
+      <div className="font-mono text-[11px] text-dim px-3 pb-2">
+        Other devices heard this one on these ports; its own table above does not list them.
+      </div>
+      <DataTable
+        id="devices-neighbors-seen-by"
+        data-testid="neighbors-seen-by-table"
+        className="w-full text-[12px] font-mono border-t border-line"
+      >
+        <thead className="text-[10.5px] uppercase tracking-[0.1em] text-faint">
+          <tr className="border-b border-line bg-surface">
+            <Th {...thProps('port')} title="This device's port, as the other end was told it">
+              local port
+            </Th>
+            <Th {...thProps('via')}>via</Th>
+            <Th {...thProps('reporter')}>reported by</Th>
+            <Th {...thProps('reporter_port')}>its port</Th>
+            <Th {...thProps('last_seen')}>last seen</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {sortedRows.map((r) => (
+            <tr
+              key={`${r.reporter}-${r.reporter_ifindex}-${r.discovery_proto}-${r.port}`}
+              data-testid="neighbors-seen-by-row"
+              className="border-b border-line-soft hover:bg-hover"
+            >
+              <td className="px-3 py-1.5 truncate" title={r.ifindex ? `ifindex ${r.ifindex}` : 'not one of the interfaces SNMP walked'}>
+                {r.port || '—'}
+              </td>
+              <td className="px-3 py-1.5">
+                <span
+                  className={`px-1.5 py-0.5 border text-[10px] uppercase tracking-[0.08em] ${
+                    r.discovery_proto === 'lldp' ? 'border-accent text-accent' : 'border-warn text-warn'
+                  }`}
+                >
+                  {r.discovery_proto}
+                </span>
+              </td>
+              <td className="px-3 py-1.5 truncate" title={r.reporter}>
+                {onOpenDevice ? (
+                  <button
+                    type="button"
+                    data-testid="neighbors-seen-by-open"
+                    onClick={() => onOpenDevice(r.reporter)}
+                    className="text-left underline decoration-line underline-offset-2 hover:text-accent hover:decoration-accent"
+                  >
+                    {reporterLabel(r)}
+                  </button>
+                ) : (
+                  reporterLabel(r)
+                )}
+              </td>
+              <td className="px-3 py-1.5 truncate">{r.reporter_port || `ifindex ${r.reporter_ifindex}`}</td>
+              <td className="px-3 py-1.5 text-faint">{fmt.clock(r.last_seen)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </DataTable>
+    </div>
   )
 }
 
