@@ -19,10 +19,16 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 )
 
+// bgpWalkMarginSeconds is how much older than the newest row of its
+// routing instance a peer's newest row may be and still count as part
+// of the same walk.
+const bgpWalkMarginSeconds = 30
+
 // BGPNeighborDown fires when the latest argMax(state, polled_at) for
 // a (exporter, peer_addr) is not "established" and the most recent
 // poll is fresher than LookbackSeconds (so a long-decommissioned peer
-// can't keep firing forever).
+// can't keep firing forever). A peer missing from the newest walk of its
+// routing instance has been removed from the device and does not fire.
 type BGPNeighborDown struct {
 	EstablishedMinSeconds int // dwell time before firing — default 60
 	LookbackSeconds       int // upper bound on staleness — default 3600
@@ -99,20 +105,43 @@ func (r BGPNeighborDown) EvaluateScoped(ctx context.Context, conn driver.Conn, s
 		having += " AND " + asnFrag
 		args = append(args, asnArgs...)
 	}
+	// A peer the device no longer lists is not down, it is gone: the
+	// operator removed the neighbor. Its last row would otherwise keep
+	// the alert alive for the whole lookback. So a peer counts only if
+	// it was in the newest walk of its routing instance on that device
+	// (every row of one walk carries the same polled_at; the margin
+	// covers a walker that stamps rows one by one). The walk subquery
+	// is not narrowed by the peer scope, or a rule scoped to the
+	// removed peer would compare it with itself. A routing instance
+	// whose walk fails writes no rows, so its peers keep their state
+	// until the lookback runs out, as before.
+	args = append(args, uint64(lookback), uint64(bgpWalkMarginSeconds))
 	q := `
-SELECT IPv6NumToString(exporter)             AS exporter_ip,
-       vrf,
-       IPv6NumToString(peer_addr)            AS peer_ip,
-       argMax(peer_asn, polled_at)           AS peer_asn,
-       argMax(local_asn, polled_at)          AS local_asn,
-       argMax(state, polled_at)              AS state,
-       argMax(peer_description, polled_at)   AS peer_description,
-       argMax(source, polled_at)             AS source,
-       max(polled_at)                        AS latest
-FROM bgp_peers
-WHERE ` + where + `
-GROUP BY exporter, vrf, peer_addr
-HAVING ` + having
+SELECT p.exporter_ip, p.vrf, p.peer_ip, p.peer_asn, p.local_asn, p.state,
+       p.peer_description, p.source, p.latest
+FROM (
+    SELECT exporter,
+           IPv6NumToString(exporter)             AS exporter_ip,
+           vrf,
+           IPv6NumToString(peer_addr)            AS peer_ip,
+           argMax(peer_asn, polled_at)           AS peer_asn,
+           argMax(local_asn, polled_at)          AS local_asn,
+           argMax(state, polled_at)              AS state,
+           argMax(peer_description, polled_at)   AS peer_description,
+           argMax(source, polled_at)             AS source,
+           max(polled_at)                        AS latest
+    FROM bgp_peers
+    WHERE ` + where + `
+    GROUP BY exporter, vrf, peer_addr
+    HAVING ` + having + `
+) AS p
+INNER JOIN (
+    SELECT exporter, vrf, max(polled_at) AS walk_latest
+    FROM bgp_peers
+    WHERE polled_at >= now() - INTERVAL ? SECOND
+    GROUP BY exporter, vrf
+) AS w ON w.exporter = p.exporter AND w.vrf = p.vrf
+WHERE p.latest >= w.walk_latest - INTERVAL ? SECOND`
 	rows, err := conn.Query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("bgp_neighbor_down: %w", err)

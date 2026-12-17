@@ -129,6 +129,8 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// with them so an exporter can't outlive its fixture rows.
 		"exporter_health",
 		"exporter_last_seen",
+		// BGP peer state samples (000018), read by bgp_neighbor_down.
+		"bgp_peers",
 		// Devices an operator forgot (000025), and the SNMP credential
 		// bindings that un-forget them; both are judged against
 		// exporter_last_seen, so they are cleared with it.
