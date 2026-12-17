@@ -4,8 +4,8 @@ import { recordConsoleErrors } from './helpers'
 // Scenario 30: Devices → Topology, the link map and the flow-path
 // trace.
 //
-// The map draws one device and what is around it, never the whole
-// network; the trace lists the devices that reported one flow, in path
+// The map draws the whole network until a device is picked, then that
+// device and what is around it; the trace lists the devices that reported one flow, in path
 // order where the links allow. Both keep their state in the address.
 // /api/topology, /api/topology/trace, /api/devices and (for the way in
 // from a flow) /api/flows/list are stubbed, so the picture is the same
@@ -185,6 +185,28 @@ async function stubDevices(page: Page) {
   )
 }
 
+// stubDiscovered answers the Discovered inbox as approval mode with
+// nobody waiting, so the rail shows its Discovered entry on any stack.
+async function stubDiscovered(page: Page) {
+  await page.route(
+    (url) => url.pathname === '/api/devices/discovered',
+    (route) =>
+      route.fulfill({
+        json: {
+          mode: 'approval',
+          state: 'pending',
+          rows: [],
+          total: 0,
+          pending_total: 0,
+          ignored_total: 0,
+          limit: 100,
+          offset: 0,
+          server_time: NOW,
+        },
+      }),
+  )
+}
+
 async function stubTopology(page: Page, graph: unknown = SMALL) {
   await page.route(
     (url) => url.pathname === '/api/topology',
@@ -210,9 +232,10 @@ const param = (page: Page, name: string) => new URL(page.url()).searchParams.get
 const nodes = (page: Page) => page.getByTestId('topology-node')
 const nodeOf = (page: Page, id: string) => page.locator(`[data-testid="topology-node"][data-node-id="${id}"]`)
 
-test('the rail entry opens the map around one device, and its state is in the address', async ({ page }) => {
+test('the rail entry opens the whole network, a click centres on one device, and the state is in the address', async ({ page }) => {
   const errors = recordConsoleErrors(page)
   await stubDevices(page)
+  await stubDiscovered(page)
   await stubTopology(page)
   await page.goto('/?tab=devices')
 
@@ -222,12 +245,37 @@ test('the rail entry opens the map around one device, and its state is in the ad
   expect(param(page, 'topo')).toBe('map')
   await expect(page.getByTestId('devices-topology-link')).toHaveAttribute('aria-pressed', 'true')
 
-  // With no device named, the best-connected one is the centre. The
-  // neighbour that is not monitored is left out until asked for.
-  await expect(nodeOf(page, CORE)).toHaveAttribute('data-focus', '1')
+  // Topology is about every device: it sits under "All devices", above
+  // the Discovered inbox, not under it.
+  await expect(page.getByTestId('devices-discovered-entry')).toBeVisible()
+  const railY = async (id: string) => (await page.getByTestId(id).boundingBox())?.y ?? -1
+  expect(await railY('devices-rail-fleet')).toBeGreaterThanOrEqual(0)
+  expect(await railY('devices-topology-link')).toBeGreaterThan(await railY('devices-rail-fleet'))
+  expect(await railY('devices-discovered-entry')).toBeGreaterThan(await railY('devices-topology-link'))
+
+  // With no device named, the map is the whole network: every device,
+  // none of them the centre. The neighbour that is not monitored is
+  // left out until asked for.
   await expect(nodes(page)).toHaveCount(4)
+  await expect(page.locator('[data-testid="topology-node"][data-focus="1"]')).toHaveCount(0)
   await expect(nodeOf(page, LEAF4)).toHaveAttribute('data-state', 'unreachable')
-  await expect(page.getByTestId('topology-selection-title')).toHaveText('core-01')
+  await expect(page.getByTestId('topology-whole-summary')).toBeVisible()
+  await expect(page.getByTestId('topology-whole-devices')).toHaveText('4')
+  await expect(page.getByTestId('topology-whole-unlinked')).toHaveText('0')
+  await expect(page.getByTestId('topology-count')).toContainText('whole network')
+  // Hops is about a centre; there is none yet.
+  await expect(page.getByTestId('topology-hops')).toHaveCount(0)
+  await expect(page.getByTestId('topology-focus-default')).toHaveCount(0)
+  expect(param(page, 'tfocus')).toBeNull()
+
+  // The unmonitored neighbour joins the whole picture on request, and
+  // leaves it again.
+  await page.getByTestId('topology-unmonitored-toggle').click()
+  await expect(nodes(page)).toHaveCount(5)
+  await expect(page.getByTestId('topology-whole-devices')).toHaveText('5')
+  await page.getByTestId('topology-unmonitored-toggle').click()
+  await expect(nodes(page)).toHaveCount(4)
+  expect(param(page, 'tunmon')).toBeNull()
 
   // A pair with two links is one line; the panel lists both.
   await page.locator(`[data-testid="topology-link"][data-pair-id="${CORE}<>${LEAF2}"]`).click()
@@ -238,6 +286,15 @@ test('the rail entry opens the map around one device, and its state is in the ad
   await expect(nodeOf(page, LEAF2)).toHaveAttribute('data-focus', '1')
   expect(param(page, 'tfocus')).toBe(LEAF2)
   await expect(nodes(page)).toHaveCount(4)
+  await expect(page.getByTestId('topology-selection-title')).toHaveText('leaf-02')
+  await expect(page.getByTestId('topology-whole-summary')).toHaveCount(0)
+
+  // "Whole network" goes back, and the device is picked again.
+  await page.getByTestId('topology-focus-default').click()
+  expect(param(page, 'tfocus')).toBeNull()
+  await expect(page.getByTestId('topology-whole-summary')).toBeVisible()
+  await nodeOf(page, LEAF2).click()
+  await expect(nodeOf(page, LEAF2)).toHaveAttribute('data-focus', '1')
 
   // Fewer hops, fewer devices.
   await page.getByTestId('topology-hops').selectOption('1')
@@ -295,6 +352,13 @@ test('a network larger than the map says how many devices it left out', async ({
   await stubDevices(page)
   await stubTopology(page, star(70))
   await page.goto('/?tab=devices&topo=map')
+  // The whole network: the hub is drawn, 60 devices in all.
+  await expect(nodeOf(page, '198.51.100.1')).toBeVisible()
+  await expect(nodes(page)).toHaveCount(60)
+  await expect(page.getByTestId('topology-omitted')).toContainText('11 more devices are not drawn')
+  await expect(page.getByTestId('topology-whole-devices')).toHaveText('71')
+  // Centred on the hub it is the same: 60 drawn, 11 said to be left out.
+  await nodeOf(page, '198.51.100.1').click()
   await expect(nodeOf(page, '198.51.100.1')).toHaveAttribute('data-focus', '1')
   await expect(nodes(page)).toHaveCount(60)
   await expect(page.getByTestId('topology-omitted')).toContainText('11 more')

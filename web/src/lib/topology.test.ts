@@ -11,6 +11,7 @@ import {
   isStale,
   layoutRadial,
   layoutTrace,
+  layoutWhole,
   neighbourhood,
   pairId,
   parseTraceForm,
@@ -512,6 +513,116 @@ describe('layoutRadial', () => {
     expect(alone.viewBox.w).toBeGreaterThan(0)
     expect(alone.viewBox.h).toBeGreaterThan(0)
     expect(layoutRadial(A, [], []).positions.size).toBe(0)
+  })
+})
+
+describe('layoutWhole', () => {
+  const E = '192.0.2.5'
+  const F = '192.0.2.6'
+  const G = '192.0.2.7'
+  // A-B-C is one group, D-E another, F and G have no links.
+  const nodes = [node(A), node(B), node(C), node(D), node(E), node(F), node(G)]
+  const edges = [edge(A, B), edge(B, C), edge(D, E)]
+
+  it('draws every device, linked or not, and counts the groups', () => {
+    const w = layoutWhole({ nodes, edges })
+    expect(w.nodes.map((n) => n.id)).toEqual([A, B, C, D, E, F, G])
+    expect(w.positions.size).toBe(7)
+    expect(w.edges).toHaveLength(3)
+    expect(w.total).toBe(7)
+    expect(w.omitted).toBe(0)
+    expect(w.groups).toBe(2)
+    expect(w.unlinked).toBe(2)
+  })
+
+  it('puts no two devices on top of each other, and all inside the view box', () => {
+    const w = layoutWhole({ nodes, edges })
+    const pts = [...w.positions.values()]
+    for (let i = 0; i < pts.length; i++) {
+      expect(pts[i].x).toBeGreaterThan(w.viewBox.x)
+      expect(pts[i].x).toBeLessThan(w.viewBox.x + w.viewBox.w)
+      expect(pts[i].y).toBeGreaterThan(w.viewBox.y)
+      expect(pts[i].y).toBeLessThan(w.viewBox.y + w.viewBox.h)
+      for (let j = i + 1; j < pts.length; j++) {
+        expect(Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y)).toBeGreaterThan(60)
+      }
+    }
+  })
+
+  it('keeps the groups apart: no device of one is inside the span of another', () => {
+    const w = layoutWhole({ nodes, edges })
+    const xs = (ids: string[]) => ids.map((id) => (w.positions.get(id) as { x: number }).x)
+    // Both groups fit in one row, the larger first.
+    expect(Math.max(...xs([A, B, C]))).toBeLessThan(Math.min(...xs([D, E])))
+    // Devices with no links are underneath every group.
+    const ys = (ids: string[]) => ids.map((id) => (w.positions.get(id) as { y: number }).y)
+    expect(Math.min(...ys([F, G]))).toBeGreaterThan(Math.max(...ys([A, B, C, D, E])))
+  })
+
+  it('is the same picture whatever order the nodes and links arrive in', () => {
+    const a = layoutWhole({ nodes, edges })
+    const b = layoutWhole({ nodes: [...nodes].reverse(), edges: [...edges].reverse() })
+    expect([...b.positions].sort()).toEqual([...a.positions].sort())
+    expect(b.viewBox).toEqual(a.viewBox)
+    expect(b.nodes).toEqual(a.nodes)
+  })
+
+  it('leaves neighbours that are not monitored out until asked, and then they join groups', () => {
+    const x = chassis('00:00:5e:00:53:01')
+    // C and F are joined only through a neighbour that is not monitored.
+    const g = { nodes: [...nodes, x], edges: [...edges, edge(C, x.id), edge(F, x.id)] }
+    const off = layoutWhole(g)
+    expect(off.total).toBe(7)
+    expect(off.positions.has(x.id)).toBe(false)
+    expect(off.groups).toBe(2)
+    expect(off.unlinked).toBe(2)
+    const on = layoutWhole(g, TOPO_NODE_CAP, true)
+    expect(on.total).toBe(8)
+    expect(on.positions.has(x.id)).toBe(true)
+    expect(on.groups).toBe(2)
+    expect(on.unlinked).toBe(1)
+    expect(on.edges).toHaveLength(5)
+  })
+
+  it('draws no more than the cap, largest group first, and counts the rest', () => {
+    const w = layoutWhole({ nodes, edges }, 4)
+    expect(w.total).toBe(7)
+    expect(w.omitted).toBe(3)
+    // All of A-B-C, then what fits of D-E; no room for F or G.
+    expect(w.nodes.map((n) => n.id)).toEqual([A, B, C, D])
+    expect(w.positions.size).toBe(4)
+    expect(w.edges).toHaveLength(2)
+    // Counted over the whole graph, not what is drawn.
+    expect(w.groups).toBe(2)
+    expect(w.unlinked).toBe(2)
+  })
+
+  it('cuts a group larger than the cap from its centre outwards, still joined', () => {
+    const spokes = Array.from({ length: 70 }, (_, i) => `198.51.100.${i + 1}`)
+    const w = layoutWhole({
+      nodes: [node(A), ...spokes.map((s) => node(s))],
+      edges: spokes.map((s, i) => edge(A, s, i + 1, 1)),
+    })
+    expect(w.nodes).toHaveLength(TOPO_NODE_CAP)
+    expect(w.omitted).toBe(11)
+    expect(w.positions.has(A)).toBe(true)
+    expect(w.edges).toHaveLength(TOPO_NODE_CAP - 1)
+  })
+
+  it('handles devices with no links at all, one device, and none', () => {
+    const lone = layoutWhole({ nodes: [node(A), node(B), node(C)], edges: [] })
+    expect(lone.positions.size).toBe(3)
+    expect(lone.groups).toBe(0)
+    expect(lone.unlinked).toBe(3)
+    expect(new Set([...lone.positions.values()].map((p) => `${p.x},${p.y}`)).size).toBe(3)
+    const one = layoutWhole({ nodes: [node(A)], edges: [] })
+    expect(one.positions.size).toBe(1)
+    expect(one.viewBox.w).toBeGreaterThan(0)
+    expect(one.viewBox.h).toBeGreaterThan(0)
+    const none = layoutWhole({ nodes: [], edges: [] })
+    expect(none.positions.size).toBe(0)
+    expect(none.total).toBe(0)
+    expect(none.omitted).toBe(0)
   })
 })
 

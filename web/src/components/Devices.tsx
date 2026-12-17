@@ -417,7 +417,7 @@ export function Devices({
     setDiscoveredOpen(true)
   }, [closeTopo, setDiscoveredOpen])
   // openTopology shows the map: centred on focus when one is given (a
-  // device's "Show in topology"), on the best-connected device
+  // device's "Show in topology"), the whole network
   // otherwise. The device and the inbox leave the address, so it names
   // one place.
   const openTopology = useCallback(
@@ -854,8 +854,10 @@ function Directory({
               {loading || (error && devices.length === 0) ? '' : fmt.num(devices.length)}
             </span>
           </button>
-          <DiscoveredRailEntry active={discoveredOpen} onOpen={onOpenDiscovered} />
+          {/* Topology is about every device, so it sits under "All
+              devices" and not under the inbox. */}
           <TopologyRailEntry active={topologyOpen} onOpen={onOpenTopology} />
+          <DiscoveredRailEntry active={discoveredOpen} onOpen={onOpenDiscovered} />
           <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
             <span>exporters</span>
             <span>

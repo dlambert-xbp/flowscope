@@ -17,12 +17,12 @@ import {
   TOPO_NODE_CAP,
   TRACE_NODE_H,
   TRACE_NODE_W,
-  defaultFocus,
   groupPairs,
   ifaceText,
   isStale,
   layoutRadial,
   layoutTrace,
+  layoutWhole,
   neighbourhood,
   parseTraceForm,
   protoLabel,
@@ -35,9 +35,11 @@ import {
   traceHighlight,
   traceRows,
   type LinkPair,
+  type WholeMap,
   type Point,
   type TopoHops,
   type TopoState,
+  type ViewBox,
   type TraceForm,
   type TraceQuery,
 } from '../lib/topology'
@@ -109,7 +111,7 @@ function traceTitle(t: TraceQuery): string {
 }
 
 // TopologyRailEntry is the "Topology" line at the top of the Devices
-// rail, beside Discovered. The header has no room for another tab, and
+// rail, under "All devices". The header has no room for another tab, and
 // the map is about devices, so this is where it is reached from.
 export function TopologyRailEntry({ active, onOpen }: { active: boolean; onOpen: () => void }) {
   return (
@@ -157,8 +159,8 @@ export function TopologyPanel({
       <header className="px-6 pt-5 pb-3 border-b border-line">
         <div className="text-[11px] uppercase tracking-[0.1em] text-dim font-semibold">Topology</div>
         <p className="mt-1 text-[12px] text-dim max-w-[90ch] leading-[1.5]">
-          Links are what devices report about their neighbours over LLDP and CDP, read by SNMP. The map shows one
-          device and what is around it; the trace follows one flow across the devices that reported it.
+          Links are what devices report about their neighbours over LLDP and CDP, read by SNMP. The map shows every
+          device, or one device and what is around it; the trace follows one flow across the devices that reported it.
         </p>
       </header>
       <div className="flex border-b border-line bg-ink">
@@ -274,7 +276,13 @@ function MapBody({
   trace: ReturnType<typeof useTrace>
   onOpenDevice: (exporter: string) => void
 }) {
-  const focus = state.focus ?? defaultFocus(data.nodes, data.edges, state.unmonitored)
+  // With no device named the map is the whole network; with one, that
+  // device and what is within reach of it.
+  const focus = state.focus
+  const whole = useMemo(
+    () => (focus === null ? layoutWhole(data, TOPO_NODE_CAP, state.unmonitored) : null),
+    [data, focus, state.unmonitored],
+  )
   const hood = useMemo(
     () =>
       focus === null
@@ -282,8 +290,12 @@ function MapBody({
         : neighbourhood(data, focus, state.hops, TOPO_NODE_CAP, state.unmonitored),
     [data, focus, state.hops, state.unmonitored],
   )
-  const pairs = useMemo(() => groupPairs(hood.edges), [hood.edges])
-  const layout = useMemo(() => layoutRadial(focus ?? '', hood.nodes, pairs), [focus, hood.nodes, pairs])
+  const shown = whole ?? hood
+  const pairs = useMemo(() => groupPairs(shown.edges), [shown.edges])
+  const layout = useMemo(
+    () => whole ?? layoutRadial(focus ?? '', hood.nodes, pairs),
+    [whole, focus, hood.nodes, pairs],
+  )
   const direction = state.trace ? shownDirection(trace.data, state.reverse) : null
   const highlight = useMemo(() => traceHighlight(direction), [direction])
 
@@ -341,7 +353,7 @@ function MapBody({
             onClick={() => onChange({ ...state, focus: null })}
             className="text-accent hover:underline"
           >
-            show the best-connected device
+            show the whole network
           </button>
           .
         </div>
@@ -352,7 +364,7 @@ function MapBody({
               // A new centre is a new picture: pan and zoom start over.
               key={focus ?? ''}
               focus={focus ?? ''}
-              nodes={hood.nodes}
+              nodes={shown.nodes}
               pairs={pairs}
               layout={layout}
               generatedAt={data.generated_at}
@@ -362,17 +374,25 @@ function MapBody({
               onPair={(id) => setSelection({ kind: 'pair', id })}
             />
             <div className="mt-2 font-mono text-[11px] text-faint flex flex-wrap gap-x-4 gap-y-1">
-              <span>
-                {hood.nodes.length} {hood.nodes.length === 1 ? 'device' : 'devices'} · {hood.edges.length}{' '}
-                {hood.edges.length === 1 ? 'link' : 'links'} within {state.hops} {state.hops === 1 ? 'hop' : 'hops'}
+              <span data-testid="topology-count">
+                {shown.nodes.length} {shown.nodes.length === 1 ? 'device' : 'devices'} · {shown.edges.length}{' '}
+                {shown.edges.length === 1 ? 'link' : 'links'}{' '}
+                {whole ? '· whole network' : `within ${state.hops} ${state.hops === 1 ? 'hop' : 'hops'}`}
               </span>
-              {hood.omitted > 0 && (
+              {whole && whole.omitted > 0 && (
+                <span data-testid="topology-omitted" className="text-warn">
+                  {whole.omitted} more {whole.omitted === 1 ? 'device is' : 'devices are'} not drawn (the map draws
+                  at most {TOPO_NODE_CAP} of the {whole.total}); find a device in the box above to see it and what is
+                  around it
+                </span>
+              )}
+              {!whole && hood.omitted > 0 && (
                 <span data-testid="topology-omitted" className="text-warn">
                   {hood.omitted} more within reach not shown (the map draws at most {TOPO_NODE_CAP}); use fewer hops
                   or centre on a device nearer to what you are looking for
                 </span>
               )}
-              {hood.edges.length === 0 && data.edges.length === 0 && (
+              {shown.edges.length === 0 && data.edges.length === 0 && (
                 <span data-testid="topology-no-links">no device has reported an LLDP or CDP neighbour yet</span>
               )}
             </div>
@@ -383,6 +403,8 @@ function MapBody({
             data={data}
             pairs={pairs}
             focus={focus}
+            whole={whole}
+            unmonitored={state.unmonitored}
             onOpenDevice={onOpenDevice}
             onFocus={focusOn}
           />
@@ -447,19 +469,23 @@ function MapControls({
           </ul>
         )}
       </div>
-      <label className="flex items-center gap-2 text-dim">
-        hops
-        <select
-          value={state.hops}
-          onChange={(e) => onChange({ ...state, hops: Number(e.target.value) as TopoHops })}
-          data-testid="topology-hops"
-          className="bg-surface border border-line px-1 py-1 text-text"
-        >
-          <option value={1}>1</option>
-          <option value={2}>2</option>
-          <option value={3}>3</option>
-        </select>
-      </label>
+      {/* Hops is how far from the centre the map reaches: there is no
+          centre in the whole-network view. */}
+      {state.focus !== null && (
+        <label className="flex items-center gap-2 text-dim">
+          hops
+          <select
+            value={state.hops}
+            onChange={(e) => onChange({ ...state, hops: Number(e.target.value) as TopoHops })}
+            data-testid="topology-hops"
+            className="bg-surface border border-line px-1 py-1 text-text"
+          >
+            <option value={1}>1</option>
+            <option value={2}>2</option>
+            <option value={3}>3</option>
+          </select>
+        </label>
+      )}
       <button
         type="button"
         aria-pressed={state.unmonitored}
@@ -479,7 +505,7 @@ function MapControls({
           data-testid="topology-focus-default"
           className="px-2 py-1 border border-line text-dim hover:text-text"
         >
-          centre on the best-connected device
+          whole network
         </button>
       )}
     </div>
@@ -543,7 +569,7 @@ function MapCanvas({
   focus: string
   nodes: readonly TopologyNode[]
   pairs: readonly LinkPair[]
-  layout: ReturnType<typeof layoutRadial>
+  layout: { positions: Map<string, Point>; viewBox: ViewBox }
   generatedAt: string
   highlight: { nodeIds: Set<string>; edgeIds: Set<string> }
   selected: Selection | null
@@ -613,7 +639,7 @@ function MapCanvas({
         ref={svgRef}
         data-testid="topology-svg"
         role="img"
-        aria-label={`Link map centred on ${byId.get(focus)?.label || focus}`}
+        aria-label={focus === '' ? 'Link map of the whole network' : `Link map centred on ${byId.get(focus)?.label || focus}`}
         viewBox={`${x} ${y} ${w} ${h}`}
         preserveAspectRatio="xMidYMid meet"
         width="100%"
@@ -769,6 +795,8 @@ function SelectionPanel({
   data,
   pairs,
   focus,
+  whole,
+  unmonitored,
   onOpenDevice,
   onFocus,
 }: {
@@ -776,12 +804,43 @@ function SelectionPanel({
   data: TopologyResponse
   pairs: readonly LinkPair[]
   focus: string | null
+  // The whole-network picture when that is what the map shows.
+  whole: WholeMap | null
+  unmonitored: boolean
   onOpenDevice: (exporter: string) => void
   onFocus: (id: string) => void
 }) {
   const nodeById = useMemo(() => new Map(data.nodes.map((n) => [n.id, n])), [data.nodes])
   const name = (id: string) => nodeById.get(id)?.label || id
   let body: ReactNode = <div className="text-faint">Click a device or a link.</div>
+  if (whole && selected === null) {
+    body = (
+      <div data-testid="topology-whole-summary">
+        <div className="text-[13px] text-text" data-testid="topology-selection-title">
+          Whole network
+        </div>
+        <dl className="mt-2">
+          <Field name="devices">
+            <span data-testid="topology-whole-devices">{whole.total}</span>
+            {unmonitored ? ' (with neighbours that are not monitored)' : ''}
+          </Field>
+          <Field name="links">{pairs.reduce((s, p) => s + p.edges.length, 0)}</Field>
+          <Field name="groups">
+            {whole.groups} {whole.groups === 1 ? 'group' : 'groups'} of linked devices
+          </Field>
+          <Field name="no links">
+            <span data-testid="topology-whole-unlinked">{whole.unlinked}</span>
+          </Field>
+        </dl>
+        <div className="mt-2 text-faint leading-[1.5]">
+          {whole.unlinked > 0 && !unmonitored
+            ? 'A device with no links may still be joined to the rest through a neighbour that is not monitored: “show unmonitored neighbours” draws those. '
+            : ''}
+          Click a device to see it and what is around it.
+        </div>
+      </div>
+    )
+  }
   if (selected?.kind === 'node') {
     const n = nodeById.get(selected.id)
     if (n) {

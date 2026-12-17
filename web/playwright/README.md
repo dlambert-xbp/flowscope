@@ -252,9 +252,10 @@ notice immediately if broken:
 30. Devices → Topology (`30-topology-trace.spec.ts`), with
     `/api/topology`, `/api/topology/trace`, `/api/devices` and
     `/api/flows/list` stubbed (29 is kept for Anomalies stage 2): the
-    rail entry opens the map centred on the best-connected device; a
-    click on a device, the hops selector, the search box and the
-    unmonitored toggle change what is drawn and are in the address,
+    rail entry (under All devices, above Discovered) opens the map of
+    the whole network; a click on a device centres on it, and then
+    the hops selector, the search box and the unmonitored toggle
+    change what is drawn and are in the address,
     survive a reload and leave the address with the tab; a pair with
     parallel links lists each; a graph of more than 60 devices says
     how many it left out; a failed graph is an error and never an
