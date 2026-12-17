@@ -53,7 +53,7 @@ import {
   type TraceQuery,
 } from '../lib/topology'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
-import { powerIsState, powerStateRows } from '../lib/powerRows'
+import { healthRows, powerIsState, powerStateRows } from '../lib/sensorRows'
 import { sensorDisplay, temperatureUnitOf } from '../lib/temperature'
 import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
@@ -1896,8 +1896,11 @@ function ResourcesPanel({ exporter }: { exporter: string }) {
   // Group rows by kind so the rollup tile can aggregate across
   // components (CPU0 + CPU1 → "Overall CPU", Inlet + Hotspot →
   // "Overall Temperature", etc.).
+  // An optic's own readings (light levels, laser bias) are not the
+  // device's health and are left out; "power" is the power supplies.
+  const health = healthRows(rows)
   const groups: Partial<Record<DeviceResourceKind, DeviceResource[]>> = {}
-  for (const r of rows) {
+  for (const r of health.rows) {
     const g = groups[r.kind] ?? []
     g.push(r)
     groups[r.kind] = g
@@ -1935,6 +1938,12 @@ function ResourcesPanel({ exporter }: { exporter: string }) {
           comps={selectedComps}
           onClose={() => setSelected(null)}
         />
+      )}
+      {health.optics > 0 && (
+        <p className="font-mono text-[10.5px] text-faint" data-testid="resources-optics-note">
+          {health.optics} optic {health.optics === 1 ? 'reading' : 'readings'} (transceiver light levels,
+          bias, temperature and voltage) not counted here
+        </p>
       )}
     </div>
   )
@@ -2032,7 +2041,10 @@ function ExpandedKindChart({
 }) {
   // Re-render on a theme switch so the palette below is read again.
   useTheme()
-  const usesNumeric = !isUtilizationKind(kind)
+  // A power supply's state is drawn from its 0 (OK) / 100 (FAULT)
+  // field and named in words.
+  const supplyState = kind === 'power' && powerIsState(comps)
+  const usesNumeric = !isUtilizationKind(kind) && !supplyState
   // Pick the longest component as the timestamp source. Components
   // from the same walk should agree on timestamps, but a sensor that
   // came online mid-window will have fewer points; the chart aligns
@@ -2048,6 +2060,7 @@ function ExpandedKindChart({
   const shown = sensorDisplay(kind, comps[0]?.unit || '', temperatureUnitOf(getConfig().temperature_unit))
   const unitSuffix = shown.unit ? ` ${shown.unit}` : ''
   const yFormat = (v: number) => {
+    if (supplyState) return v >= 50 ? 'FAULT' : 'OK'
     if (!usesNumeric) return `${v.toFixed(0)}%`
     return `${v.toFixed(decimals)}${unitSuffix}`
   }
@@ -2095,10 +2108,15 @@ function ExpandedKindChart({
         <MultiSeriesLegend
           series={series}
           comps={comps}
-          unitSuffix={unitSuffix}
-          convert={shown.convert}
-          isPercent={!usesNumeric}
-          decimals={decimals}
+          latest={(c) =>
+            supplyState
+              ? c.latest_percent >= 50
+                ? 'FAULT'
+                : 'OK'
+              : usesNumeric
+                ? `${shown.convert(c.latest_numeric).toFixed(decimals)}${unitSuffix}`
+                : `${c.latest_percent.toFixed(0)}%`
+          }
         />
       </div>
     </div>
@@ -2111,26 +2129,17 @@ function ExpandedKindChart({
 function MultiSeriesLegend({
   series,
   comps,
-  unitSuffix,
-  convert,
-  isPercent,
-  decimals,
+  latest,
 }: {
   series: { label: string; color: string }[]
   comps: DeviceResource[]
-  unitSuffix: string
-  // Stored reading → number to show (temperature unit conversion).
-  convert: (v: number) => number
-  isPercent: boolean
-  decimals: number
+  // A component's newest reading as it is shown.
+  latest: (c: DeviceResource) => string
 }) {
   return (
     <div className="mt-2 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-4 gap-y-1 font-mono text-[11px] text-dim">
       {series.map((s, i) => {
-        const c = comps[i]
-        const latest = isPercent
-          ? `${c.latest_percent.toFixed(0)}%`
-          : `${convert(c.latest_numeric).toFixed(decimals)}${unitSuffix}`
+        const shownLatest = latest(comps[i])
         return (
           <span key={s.label} className="flex items-center gap-2 min-w-0" data-testid="resource-legend-row">
             <span
@@ -2138,7 +2147,7 @@ function MultiSeriesLegend({
               style={{ backgroundColor: s.color }}
             />
             <span className="truncate">{s.label}</span>
-            <span className="ml-auto text-text tabular shrink-0">{latest}</span>
+            <span className="ml-auto text-text tabular shrink-0">{shownLatest}</span>
           </span>
         )
       })}

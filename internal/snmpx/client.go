@@ -391,10 +391,36 @@ func walkResources(s *session) ([]ResourceSample, error) {
 			break
 		}
 	}
+	out = dropDerivedSupplyStates(out)
 	if problems != nil {
 		return out, errors.New(strings.Join(problems, "; "))
 	}
 	return out, nil
+}
+
+// dropDerivedSupplyStates removes the power-supply states worked out
+// from sensors when the device also reported its supplies' status
+// itself (Cisco FRU control): the device's own word wins, and a supply
+// is not listed twice.
+func dropDerivedSupplyStates(samples []ResourceSample) []ResourceSample {
+	own := false
+	for _, r := range samples {
+		if r.Kind == ResourceKindPower && r.Source == ResourceSourceCiscoFRU {
+			own = true
+			break
+		}
+	}
+	if !own {
+		return samples
+	}
+	out := samples[:0]
+	for _, r := range samples {
+		if r.Kind == ResourceKindPower && r.Unit == supplyStateUnit && r.Source == ResourceSourceEntitySensor {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // entityNames walks the entPhysicalTable labels the first time a family
@@ -405,6 +431,64 @@ type entityNames struct {
 	walked bool
 	names  map[uint32]string
 	err    error
+
+	treeWalked bool
+	class      map[uint32]int    // entPhysicalClass
+	parent     map[uint32]uint32 // entPhysicalContainedIn
+	treeErr    error
+}
+
+// entPhysicalClass value of a power supply (ENTITY-MIB PhysicalClass).
+const entClassPowerSupply = 6
+
+// tree walks entPhysicalClass and entPhysicalContainedIn the first
+// time it is asked. A device that serves neither yields empty maps.
+func (e *entityNames) tree() error {
+	if e.treeWalked {
+		return e.treeErr
+	}
+	e.treeWalked = true
+	e.class = map[uint32]int{}
+	e.parent = map[uint32]uint32{}
+	err := e.s.walk(OIDEntPhysicalClass, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDEntPhysicalClass); ok {
+			e.class[idx] = integerValue(pdu)
+		}
+		return nil
+	})
+	if err != nil {
+		e.treeErr = fmt.Errorf("entPhysicalClass: %w", err)
+		return e.treeErr
+	}
+	err = e.s.walk(OIDEntPhysicalContainedIn, func(pdu gosnmp.SnmpPDU) error {
+		if idx, ok := indexFromOID(pdu.Name, OIDEntPhysicalContainedIn); ok {
+			if p := integerValue(pdu); p > 0 {
+				e.parent[idx] = uint32(p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		e.treeErr = fmt.Errorf("entPhysicalContainedIn: %w", err)
+	}
+	return e.treeErr
+}
+
+// supplyOf returns the power supply an entity sits in (itself
+// excluded), following entPhysicalContainedIn upward. The depth bound
+// stops a table that loops.
+func (e *entityNames) supplyOf(idx uint32) (uint32, bool) {
+	for depth := 0; depth < 16; depth++ {
+		p, ok := e.parent[idx]
+		if !ok {
+			return 0, false
+		}
+		if e.class[p] == entClassPowerSupply {
+			return p, true
+		}
+		idx = p
+	}
+	return 0, false
 }
 
 func (e *entityNames) get() (map[uint32]string, error) {
@@ -598,6 +682,16 @@ func classifyHRStorage(typeOID string) ResourceKind {
 // in nonoperational state are skipped — the value is meaningless there.
 // Rows are labelled from entPhysicalTable by their entPhysicalIndex
 // (sensors share that index space with PSUs, CPUs, etc.).
+//
+// A sensor that sits inside a power supply (entPhysicalContainedIn, up
+// to an entity of class powerSupply) is labelled with that supply's
+// name: a device names both supplies' sensors alike ("Output current
+// sensor"), and without it they would be stored as one component. Each
+// such supply also gets one "power" state sample, 0 (OK) or 100
+// (FAULT), in the form walkCiscoPSU writes: a fault is a sensor of the
+// supply that is not operational, or an input or output voltage under
+// supplyDeadVolts. A supply with no sensors gets no state: nothing
+// says how it is.
 func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) {
 	type sensor struct {
 		idx        uint32
@@ -654,10 +748,27 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := phys.tree(); err != nil {
+		return nil, err
+	}
+	// Supplies in the order their first sensor appears, and whether
+	// any of their sensors says the supply is not delivering.
+	var supplies []uint32
+	supplyFault := map[uint32]bool{}
 
 	out := make([]ResourceSample, 0, len(rows))
 	for _, r := range rows {
+		supply, inSupply := phys.supplyOf(r.idx)
+		if inSupply {
+			if _, seen := supplyFault[supply]; !seen {
+				supplies = append(supplies, supply)
+				supplyFault[supply] = false
+			}
+		}
 		if r.operStatus != 1 { // 1 = ok
+			if inSupply {
+				supplyFault[supply] = true
+			}
 			continue
 		}
 		kind, unit := sensorKindAndUnit(r.typ)
@@ -686,6 +797,15 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 		if comp == "" {
 			comp = fmt.Sprintf("Sensor %d", r.idx)
 		}
+		if inSupply {
+			if kind == ResourceKindVoltage && actual < supplyDeadVolts {
+				supplyFault[supply] = true
+			}
+			name := supplyName(physName, supply)
+			if !strings.HasPrefix(strings.ToLower(comp), strings.ToLower(name)) {
+				comp = name + " " + comp
+			}
+		}
 		out = append(out, ResourceSample{
 			Kind:         kind,
 			Component:    comp,
@@ -694,7 +814,39 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 			Source:       ResourceSourceEntitySensor,
 		})
 	}
+	for _, supply := range supplies {
+		// ValueNumeric is 1 while the supply delivers and 0 when it
+		// does not, so the chart of a supply reads as up or down.
+		var pct float32
+		delivering := 1.0
+		if supplyFault[supply] {
+			pct, delivering = 100, 0
+		}
+		out = append(out, ResourceSample{
+			Kind:         ResourceKindPower,
+			Component:    supplyName(physName, supply),
+			ValuePercent: pct,
+			ValueNumeric: delivering,
+			Unit:         supplyStateUnit,
+			Source:       ResourceSourceEntitySensor,
+		})
+	}
 	return out, nil
+}
+
+// supplyStateUnit marks a "power" sample as a power supply's state (0
+// OK, 100 FAULT in ValuePercent), not a measured power.
+const supplyStateUnit = "state"
+
+// supplyDeadVolts: a power supply whose input or output voltage reads
+// under this is not delivering (no feed, or switched off).
+const supplyDeadVolts = 1.0
+
+func supplyName(physName map[uint32]string, idx uint32) string {
+	if n := physName[idx]; n != "" {
+		return n
+	}
+	return fmt.Sprintf("Power supply %d", idx)
 }
 
 // sensorKindAndUnit maps an entPhySensorType enum to one of our
@@ -764,7 +916,7 @@ func walkCiscoPSU(s *session, phys *entityNames) ([]ResourceSample, error) {
 			Component:    comp,
 			ValuePercent: pct,
 			ValueNumeric: float64(p.status),
-			Unit:         "state",
+			Unit:         supplyStateUnit,
 			Source:       ResourceSourceCiscoFRU,
 		})
 	}
