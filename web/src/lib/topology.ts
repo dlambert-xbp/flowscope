@@ -48,7 +48,7 @@ export type TraceQuery = {
 export type TopoState = {
   // null: the pane is not showing.
   view: TopoView | null
-  // The node the map is centred on; null is the best-connected device.
+  // The node the map is centred on; null is the whole network.
   focus: string | null
   hops: TopoHops
   // Whether neighbours that are not monitored devices are drawn.
@@ -581,6 +581,194 @@ export function layoutRadial(
       w: round2(maxX - minX + 2 * MAP_PAD_X),
       h: round2(maxY - minY + 2 * MAP_PAD_Y),
     },
+  }
+}
+
+/* --------------------------- Whole-network map --------------------------- */
+
+export type WholeMap = {
+  // The nodes drawn, in id order.
+  nodes: TopologyNode[]
+  // Every link between two of them.
+  edges: TopologyEdge[]
+  positions: Map<string, Point>
+  viewBox: ViewBox
+  // Nodes that may be drawn (monitored devices, and the rest when asked
+  // for), and how many of them the cap left out.
+  total: number
+  omitted: number
+  // Over all of total, not only what is drawn: the groups of devices
+  // joined by links, and the devices with no link at all.
+  groups: number
+  unlinked: number
+}
+
+// A device with no links has this much room in the grid under the
+// linked groups.
+const WHOLE_CELL_W = 190
+const WHOLE_CELL_H = 84
+// The picture is at least this large, so that a network of two devices
+// is not drawn with circles the size of the pane.
+const WHOLE_MIN_W = 960
+const WHOLE_MIN_H = 480
+// Rows of groups are about this many times wider than they are tall:
+// the pane is.
+const WHOLE_ASPECT = 1.8
+
+// layoutWhole is the map with no device at its centre: every node that
+// may be drawn. Nodes joined by links form a group; each group is laid
+// out radially around its best-connected node (a monitored device
+// before one that is not, the smallest id among equals), and the groups
+// are packed in rows, largest first. Nodes with no link go in a grid
+// underneath, in id order.
+//
+// At most cap nodes are drawn: groups largest first, a group that does
+// not fit in what is left nearest-to-its-centre first, then unlinked
+// nodes. What is left out is counted in omitted.
+export function layoutWhole(
+  graph: TopoGraph,
+  cap: number = TOPO_NODE_CAP,
+  includeUnmonitored = false,
+): WholeMap {
+  const byId = new Map<string, TopologyNode>()
+  for (const n of graph.nodes) byId.set(n.id, n)
+  const ids = shownIds(graph.nodes, includeUnmonitored)
+  const adj = adjacency(ids, graph.edges)
+
+  // Connected groups, each from its lowest id.
+  const groupOf = new Map<string, number>()
+  const groups: string[][] = []
+  const unlinked: string[] = []
+  for (const id of [...ids].sort(cmp)) {
+    if (groupOf.has(id)) continue
+    if ((adj.get(id) ?? []).length === 0) {
+      unlinked.push(id)
+      continue
+    }
+    const members = [id]
+    groupOf.set(id, groups.length)
+    for (let i = 0; i < members.length; i++) {
+      for (const v of adj.get(members[i]) ?? []) {
+        if (groupOf.has(v)) continue
+        groupOf.set(v, groups.length)
+        members.push(v)
+      }
+    }
+    groups.push(members.sort(cmp))
+  }
+  groups.sort((a, b) => b.length - a.length || cmp(a[0], b[0]))
+
+  const rootOf = (members: readonly string[]): string => {
+    let best = members[0]
+    const rank = (id: string) => [byId.get(id)?.discovered ? 0 : 1, adj.get(id)?.length ?? 0]
+    for (const id of members) {
+      const [m, d] = rank(id)
+      const [bm, bd] = rank(best)
+      if (m > bm || (m === bm && d > bd)) best = id
+    }
+    return best
+  }
+
+  // What is drawn of each group, within the cap.
+  let left = Math.max(0, cap)
+  const boxes: { root: string; kept: string[] }[] = []
+  for (const members of groups) {
+    if (left === 0) break
+    const root = rootOf(members)
+    let kept: string[]
+    if (members.length <= left) {
+      kept = members
+    } else {
+      // Breadth-first from the root: what is kept stays joined to it.
+      kept = [root]
+      const seen = new Set<string>([root])
+      for (let i = 0; i < kept.length && kept.length < left; i++) {
+        for (const v of adj.get(kept[i]) ?? []) {
+          if (seen.has(v)) continue
+          seen.add(v)
+          if (kept.length < left) kept.push(v)
+        }
+      }
+    }
+    left -= kept.length
+    boxes.push({ root, kept })
+  }
+  const loose = unlinked.slice(0, left)
+
+  const positions = new Map<string, Point>()
+  const drawn = new Set<string>(loose)
+  const laid = boxes.map((b) => {
+    const keptSet = new Set(b.kept)
+    for (const id of b.kept) drawn.add(id)
+    const links = graph.edges.filter((e) => keptSet.has(e.source) && keptSet.has(e.target))
+    return layoutRadial(
+      b.root,
+      b.kept.map((id) => ({ id })),
+      links,
+    )
+  })
+
+  // Rows of groups, each as wide as the row allows.
+  let area = 0
+  let widest = 0
+  for (const l of laid) {
+    area += l.viewBox.w * l.viewBox.h
+    if (l.viewBox.w > widest) widest = l.viewBox.w
+  }
+  const rowWidth = Math.max(WHOLE_MIN_W, widest, Math.sqrt(area * WHOLE_ASPECT))
+  let width = 0
+  let y = 0
+  let i = 0
+  while (i < laid.length) {
+    let j = i
+    let x = 0
+    let rowH = 0
+    while (j < laid.length && (j === i || x + laid[j].viewBox.w <= rowWidth)) {
+      x += laid[j].viewBox.w
+      if (laid[j].viewBox.h > rowH) rowH = laid[j].viewBox.h
+      j++
+    }
+    let at = 0
+    for (let k = i; k < j; k++) {
+      const vb = laid[k].viewBox
+      // A shorter group is centred in its row.
+      const dx = at - vb.x
+      const dy = y + (rowH - vb.h) / 2 - vb.y
+      for (const [id, p] of laid[k].positions) positions.set(id, { x: round2(p.x + dx), y: round2(p.y + dy) })
+      at += vb.w
+    }
+    if (x > width) width = x
+    y += rowH
+    i = j
+  }
+
+  if (loose.length > 0) {
+    const across = Math.max(width, WHOLE_MIN_W)
+    const cols = Math.max(1, Math.min(loose.length, Math.floor(across / WHOLE_CELL_W)))
+    loose.forEach((id, n) => {
+      positions.set(id, {
+        x: round2((n % cols) * WHOLE_CELL_W + WHOLE_CELL_W / 2),
+        // The circle sits above the middle of its cell: its name goes
+        // under it.
+        y: round2(y + Math.floor(n / cols) * WHOLE_CELL_H + WHOLE_CELL_H / 2 - 10),
+      })
+    })
+    if (cols * WHOLE_CELL_W > width) width = cols * WHOLE_CELL_W
+    y += Math.ceil(loose.length / cols) * WHOLE_CELL_H
+  }
+
+  // A small picture sits in the middle of the least view box.
+  const w = Math.max(width, WHOLE_MIN_W)
+  const h = Math.max(y, WHOLE_MIN_H)
+  return {
+    nodes: [...drawn].sort(cmp).map((id) => byId.get(id) as TopologyNode),
+    edges: graph.edges.filter((e) => e.source !== e.target && drawn.has(e.source) && drawn.has(e.target)),
+    positions,
+    viewBox: { x: round2((width - w) / 2), y: round2((y - h) / 2), w: round2(w), h: round2(h) },
+    total: ids.size,
+    omitted: ids.size - drawn.size,
+    groups: groups.length,
+    unlinked: unlinked.length,
   }
 }
 
