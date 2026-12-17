@@ -428,8 +428,8 @@ export function groupPairs(edges: readonly TopologyEdge[]): LinkPair[] {
 }
 
 // searchNodes finds nodes by name, address or location, ignoring case:
-// names that start with the text first, then the rest, each in the
-// order given, at most max.
+// names that start with the text first, then the rest, each by name,
+// at most max.
 export function searchNodes(nodes: readonly TopologyNode[], text: string, max = 20): TopologyNode[] {
   const t = text.trim().toLowerCase()
   if (t === '') return []
@@ -446,7 +446,10 @@ export function searchNodes(nodes: readonly TopologyNode[], text: string, max = 
       rest.push(n)
     }
   }
-  return [...starts, ...rest].slice(0, max)
+  const byLabel = (a: TopologyNode, b: TopologyNode) =>
+    (a.label || a.id).localeCompare(b.label || b.id, undefined, { numeric: true, sensitivity: 'base' }) ||
+    a.id.localeCompare(b.id, undefined, { numeric: true })
+  return [...starts.sort(byLabel), ...rest.sort(byLabel)].slice(0, max)
 }
 
 // isStale holds for a link last seen more than TOPO_STALE_MS before

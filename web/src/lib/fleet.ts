@@ -5,6 +5,7 @@
 // order. Pure functions over what the api returned, plus the fleet
 // table's view (filters, sort, page) as it is kept in the URL.
 
+import { compareDeviceName } from './deviceGroups'
 import { fmt, isEpoch } from '../api'
 import type { Alert, Device, ExporterHealthRow } from '../api'
 import { DEVICE_STATE_LABEL, deviceState, type DeviceState } from './deviceState'
@@ -383,8 +384,7 @@ export type FleetView = {
   loss: boolean
   // Only devices that need attention: down, alerting or losing.
   attention: boolean
-  // null is the default order: devices that need attention, worst
-  // first, then the rest by bytes.
+  // null is the default order: by name (see sortFleet).
   sort: FleetSortKey | null
   dir: SortDir
   // 1-based.
@@ -471,9 +471,22 @@ export function filterUnlisted(unlisted: UnlistedLoss[], v: FleetView): Unlisted
 }
 
 // sortFleet orders rows by one column; rows with no value there sort
-// last either way. With no column it is the default order.
-export function sortFleet(rows: FleetRow[], sort: FleetSortKey | null, dir: SortDir): FleetRow[] {
-  if (!sort) return [...attentionOrder(rows), ...rows.filter((r) => !needsAttention(r))]
+// last either way. With no column it is the default order: by name, A
+// to Z. The one exception is the table narrowed to the devices that
+// need attention (attentionOnly), which is a triage list and keeps the
+// order Overview shows it in, worst first.
+export function sortFleet(
+  rows: FleetRow[],
+  sort: FleetSortKey | null,
+  dir: SortDir,
+  attentionOnly = false,
+): FleetRow[] {
+  if (!sort) {
+    if (attentionOnly) return [...attentionOrder(rows), ...rows.filter((r) => !needsAttention(r))]
+    // The same order compareDeviceName gives the sidebar: named devices
+    // A to Z, then the ones with no name by address.
+    return [...rows].sort((a, b) => compareDeviceName(a.device, b.device))
+  }
   const get = FLEET_COLUMNS[sort].get
   const sign = dir === 'asc' ? 1 : -1
   return [...rows].sort((a, b) => {
