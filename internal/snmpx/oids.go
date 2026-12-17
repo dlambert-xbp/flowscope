@@ -22,6 +22,13 @@ const (
 	OIDSysName     = "1.3.6.1.2.1.1.5.0"
 	OIDSysLocation = "1.3.6.1.2.1.1.6.0"
 
+	// Two more clocks, read beside sysUpTime (see bestUptimeMs).
+	// hrSystemUptime (HOST-RESOURCES-MIB) is TimeTicks since the host
+	// booted; snmpEngineTime (SNMP-FRAMEWORK-MIB) is whole seconds since
+	// the SNMP engine started, and does not wrap for 68 years.
+	OIDHrSystemUptime = "1.3.6.1.2.1.25.1.1.0"
+	OIDSnmpEngineTime = "1.3.6.1.6.3.10.2.1.3.0"
+
 	// IF-MIB ifTable columns.
 	OIDIfDescr        = "1.3.6.1.2.1.2.2.1.2"
 	OIDIfType         = "1.3.6.1.2.1.2.2.1.3"

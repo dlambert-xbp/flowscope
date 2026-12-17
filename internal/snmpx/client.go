@@ -258,7 +258,11 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 	scalars := []string{
 		OIDSysDescr, OIDSysObjectID, OIDSysUpTime,
 		OIDSysContact, OIDSysName, OIDSysLocation,
+		// Optional: a device without them answers noSuchObject for
+		// that varbind and the rest of the reply is unaffected.
+		OIDHrSystemUptime, OIDSnmpEngineTime,
 	}
+	var sysUpMs, hostUpMs, engineUpMs uint64
 	// One small reply, so the session's resend-smaller logic has nothing
 	// to offer: gosnmp sends it with the configured retries, as before.
 	res, err := s.g.Get(scalars)
@@ -274,7 +278,17 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 		case "." + OIDSysObjectID:
 			inv.SysObjectID = oidString(v)
 		case "." + OIDSysUpTime:
-			inv.SysUpTimeMs = uint64(timeticksToMs(v))
+			sysUpMs = timeticksToMs(v)
+		case "." + OIDHrSystemUptime:
+			if v.Type == gosnmp.TimeTicks {
+				hostUpMs = timeticksToMs(v)
+			}
+		case "." + OIDSnmpEngineTime:
+			if v.Type == gosnmp.Integer {
+				if sec := integerValue(v); sec > 0 {
+					engineUpMs = uint64(sec) * 1000
+				}
+			}
 		case "." + OIDSysContact:
 			inv.SysContact = octetString(v)
 		case "." + OIDSysName:
@@ -283,6 +297,8 @@ func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (
 			inv.SysLocation = octetString(v)
 		}
 	}
+
+	inv.SysUpTimeMs = bestUptimeMs(sysUpMs, hostUpMs, engineUpMs)
 
 	// ifTable / ifXTable bulk walks. Failures here are non-fatal —
 	// a device that answers sys* but not ifTable still produces a
@@ -1130,6 +1146,24 @@ func oidString(p gosnmp.SnmpPDU) string {
 		return s
 	}
 	return ""
+}
+
+// bestUptimeMs picks the device's uptime from the three clocks it may
+// report. Each can only read low, never high:
+//
+//   - sysUpTime counts from when the SNMP agent started, so an agent
+//     restart sets it back to zero on a device that has been up for
+//     months, and as 32-bit TimeTicks it wraps to zero every 497 days;
+//   - hrSystemUptime counts from when the host booted, and wraps the
+//     same way;
+//   - snmpEngineTime counts from when the SNMP engine started, in
+//     seconds, and does not wrap in practice.
+//
+// So the largest is the closest to the truth. It is still short for a
+// device that has been up more than 497 days and whose agent restarted
+// since: nothing it reports says so.
+func bestUptimeMs(sysUpMs, hostUpMs, engineUpMs uint64) uint64 {
+	return max(sysUpMs, hostUpMs, engineUpMs)
 }
 
 func timeticksToMs(p gosnmp.SnmpPDU) uint64 {
