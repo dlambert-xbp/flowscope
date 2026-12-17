@@ -165,7 +165,7 @@ ORDER BY anomalies DESC, burst_exporter ASC`
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", anomalyBurstID, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Violation
 	for rows.Next() {
 		var (

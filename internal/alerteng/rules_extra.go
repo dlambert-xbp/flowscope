@@ -726,7 +726,7 @@ GROUP BY src_addr, dst_addr`
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make(map[flowPair]string, len(pairs))
 	for rows.Next() {
 		var rawSrc, rawDst, rawExporter string

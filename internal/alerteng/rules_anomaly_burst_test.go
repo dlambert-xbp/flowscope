@@ -132,6 +132,7 @@ func TestAnomalyBurstIsWired(t *testing.T) {
 // The legacy override path reads the same two parameters.
 func TestAnomalyBurstOverride(t *testing.T) {
 	base := AnomalyBurst{MinAnomalies: 10, WindowSeconds: 3600}
+	//nolint:staticcheck // the legacy override path still takes the deprecated type
 	got := describe(applyOverride(base, settings.AlertRuleSetting{RuleID: "anomaly_burst", Enabled: true, Params: map[string]any{"min_anomalies": float64(25), "window_seconds": float64(900)}}, true))
 	want := map[string]any{"min_anomalies": 25, "window_seconds": 900}
 	if !reflect.DeepEqual(got, want) {
