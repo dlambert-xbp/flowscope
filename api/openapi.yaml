@@ -544,7 +544,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [default_theme, default_time_range, timezone, new_devices, auth_mode, auth_open, oidc_enabled]
+                required: [default_theme, default_time_range, timezone, new_devices, temperature_unit, auth_mode, auth_open, oidc_enabled]
                 properties:
                   default_theme:
                     description: "Stored app setting value; \"system\" when unset."
@@ -554,6 +554,10 @@ paths:
                     description: "Stored app setting value; \"UTC\" when unset."
                   new_devices:
                     description: "\"auto\" or \"approval\"; \"auto\" when unset."
+                  temperature_unit:
+                    type: string
+                    enum: [F, C]
+                    description: "Unit temperatures are shown in; \"F\" when unset. Sensor values in the API are always degrees Celsius."
                   auth_mode:
                     type: string
                     enum: [required, open]
@@ -2317,6 +2321,7 @@ paths:
               - flow_retention_days
               - counter_retention_days
               - log_retention_days
+              - temperature_unit
               - new_devices
       requestBody:
         required: true
@@ -2327,7 +2332,7 @@ paths:
               required: [value]
               properties:
                 value:
-                  description: "Any JSON value. new_devices takes \"auto\" or \"approval\"."
+                  description: "Any JSON value. new_devices takes \"auto\" or \"approval\"; temperature_unit takes \"F\" or \"C\"."
       responses:
         "200":
           description: The saved setting. For new_devices the second form is returned.

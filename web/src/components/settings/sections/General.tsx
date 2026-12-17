@@ -17,6 +17,7 @@ type Form = {
   counter_retention_days: number
   log_retention_days: number
   new_devices: 'auto' | 'approval'
+  temperature_unit: 'F' | 'C'
 }
 
 const DEFAULTS: Form = {
@@ -27,6 +28,7 @@ const DEFAULTS: Form = {
   counter_retention_days: 30,
   log_retention_days: 14,
   new_devices: 'auto',
+  temperature_unit: 'F',
 }
 
 // timeZoneOptions lists UTC, then every zone the browser knows. The
@@ -131,6 +133,7 @@ export function General() {
             size="md"
             disabled={dirty.size === 0 || save.isPending}
             onClick={submit}
+            data-testid="settings-general-save"
           >
             {save.isPending ? 'saving…' : `save${dirty.size > 0 ? ` (${dirty.size})` : ''}`}
           </Btn>
@@ -174,6 +177,17 @@ export function General() {
                   {tz}
                 </option>
               ))}
+            </select>
+          </Field>
+          <Field label="temperature" hint="how sensor temperatures are shown">
+            <select
+              value={form.temperature_unit}
+              onChange={(e) => set('temperature_unit', e.target.value as Form['temperature_unit'])}
+              className="s-input"
+              data-testid="settings-temperature-unit"
+            >
+              <option value="F">Fahrenheit (°F)</option>
+              <option value="C">Celsius (°C)</option>
             </select>
           </Field>
           <Field

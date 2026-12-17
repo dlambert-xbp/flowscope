@@ -331,6 +331,12 @@ func (h *handlers) putGeneralSetting(w http.ResponseWriter, r *http.Request) {
 		h.putNewDevicesMode(w, r, before, v)
 		return
 	}
+	if name == temperatureUnitKey {
+		if u, ok := body.Value.(string); !ok || !validTemperatureUnit(u) {
+			writeError(w, http.StatusBadRequest, `temperature_unit must be "F" or "C"`)
+			return
+		}
+	}
 	if err := h.settings.store.AppSettings.Set(r.Context(), v, h.actor(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -386,6 +392,7 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 		// Not display-side, but the SPA needs it before its first
 		// Devices render to know whether to offer the Discovered inbox.
 		store.NewDevicesSettingKey: store.NewDevicesAuto,
+		temperatureUnitKey:         temperatureFahrenheit,
 	}
 	if h.settings.store != nil {
 		rows, err := h.settings.store.AppSettings.List(r.Context())
@@ -394,6 +401,12 @@ func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
 				switch row.Name {
 				case "default_theme", "default_time_range", "timezone", store.NewDevicesSettingKey:
 					out[row.Name] = row.Value
+				case temperatureUnitKey:
+					// Only a value the SPA knows; anything else keeps
+					// the default.
+					if u, ok := row.Value.(string); ok && validTemperatureUnit(u) {
+						out[row.Name] = u
+					}
 				}
 			}
 		}
@@ -442,10 +455,25 @@ func validGeneralKey(name string) bool {
 		"flow_retention_days",
 		"counter_retention_days",
 		"log_retention_days",
+		temperatureUnitKey,
 		store.NewDevicesSettingKey:
 		return true
 	}
 	return false
+}
+
+// temperature_unit is the site setting for how temperatures are shown:
+// Fahrenheit unless an operator chose Celsius. It is display only.
+// Sensors are stored in degrees Celsius, as devices report them, and
+// the SPA converts (web/src/lib/temperature.ts).
+const (
+	temperatureUnitKey    = "temperature_unit"
+	temperatureFahrenheit = "F"
+	temperatureCelsius    = "C"
+)
+
+func validTemperatureUnit(u string) bool {
+	return u == temperatureFahrenheit || u == temperatureCelsius
 }
 
 /* =============================================================================

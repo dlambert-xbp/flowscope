@@ -282,6 +282,13 @@ notice immediately if broken:
     and control characters in a message are drawn as text and a
     1500-character token does not widen the page; no other sub-tab
     asks for logs.
+32. The temperature unit (`32-temperature-unit.spec.ts`), with the
+    effective config, the general settings and one device's sensors
+    stubbed (stored in Celsius, as the api returns them): the
+    temperature tile and its expanded chart legend read in Fahrenheit
+    by default and in Celsius when the site setting says so, a fan is
+    never converted, and Settings → General saves the chosen unit as
+    `temperature_unit`.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
