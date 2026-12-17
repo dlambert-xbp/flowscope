@@ -53,6 +53,7 @@ import {
   type TraceQuery,
 } from '../lib/topology'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
+import { sensorDisplay, temperatureUnitOf } from '../lib/temperature'
 import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
   UNCATEGORIZED_LABEL,
@@ -1987,7 +1988,10 @@ function RollupTile({
         </span>
       </div>
       <div className="flex items-baseline gap-2 mt-1">
-        <span className={`font-mono text-[20px] tabular leading-none ${rollup.tone.text}`}>
+        <span
+          className={`font-mono text-[20px] tabular leading-none ${rollup.tone.text}`}
+          data-testid="resource-tile-value"
+        >
           {rollup.headline}
           {rollup.unit && (
             <span className="text-[12px] text-faint">{rollup.unit}</span>
@@ -2043,7 +2047,8 @@ function ExpandedKindChart({
     Math.floor(new Date(p.ts).getTime() / 1000),
   )
   const decimals = kind === 'fan' ? 0 : 1
-  const unitSuffix = comps[0]?.unit ? ` ${comps[0].unit}` : ''
+  const shown = sensorDisplay(kind, comps[0]?.unit || '', temperatureUnitOf(getConfig().temperature_unit))
+  const unitSuffix = shown.unit ? ` ${shown.unit}` : ''
   const yFormat = (v: number) => {
     if (!usesNumeric) return `${v.toFixed(0)}%`
     return `${v.toFixed(decimals)}${unitSuffix}`
@@ -2055,7 +2060,7 @@ function ExpandedKindChart({
     label: c.component,
     color: palette[i % palette.length],
     values: c.points.map((p) =>
-      usesNumeric ? p.value_numeric : p.value_percent,
+      usesNumeric ? shown.convert(p.value_numeric) : p.value_percent,
     ),
     format: yFormat,
   }))
@@ -2093,7 +2098,8 @@ function ExpandedKindChart({
           series={series}
           comps={comps}
           unitSuffix={unitSuffix}
-          isPercent={!usesNumeric ? false : true}
+          convert={shown.convert}
+          isPercent={!usesNumeric}
           decimals={decimals}
         />
       </div>
@@ -2108,12 +2114,15 @@ function MultiSeriesLegend({
   series,
   comps,
   unitSuffix,
+  convert,
   isPercent,
   decimals,
 }: {
   series: { label: string; color: string }[]
   comps: DeviceResource[]
   unitSuffix: string
+  // Stored reading → number to show (temperature unit conversion).
+  convert: (v: number) => number
   isPercent: boolean
   decimals: number
 }) {
@@ -2123,9 +2132,9 @@ function MultiSeriesLegend({
         const c = comps[i]
         const latest = isPercent
           ? `${c.latest_percent.toFixed(0)}%`
-          : `${c.latest_numeric.toFixed(decimals)}${unitSuffix}`
+          : `${convert(c.latest_numeric).toFixed(decimals)}${unitSuffix}`
         return (
-          <span key={s.label} className="flex items-center gap-2 min-w-0">
+          <span key={s.label} className="flex items-center gap-2 min-w-0" data-testid="resource-legend-row">
             <span
               className="inline-block w-3 h-0.5 shrink-0"
               style={{ backgroundColor: s.color }}
@@ -2206,9 +2215,13 @@ function rollupOf(
   }
 
   // Sensor kinds.
+  // Readings are judged as stored (a temperature in Celsius) and
+  // shown through `shown`, which converts a temperature to the unit
+  // the site chose.
   const values = comps.map((c) => c.latest_numeric)
   const decimals = kind === 'fan' ? 0 : 1
-  const unit = comps[0]?.unit || ''
+  const shown = sensorDisplay(kind, comps[0]?.unit || '', temperatureUnitOf(getConfig().temperature_unit))
+  const unit = shown.unit
   let agg: number
   let contextLabel: string
   switch (kind) {
@@ -2243,7 +2256,7 @@ function rollupOf(
       contextLabel = truncate(comps[0]?.component ?? '', 28)
   }
   return {
-    headline: agg.toFixed(decimals),
+    headline: shown.convert(agg).toFixed(decimals),
     unit: unit ? ` ${unit}` : '',
     context: contextLabel,
     tone: sensorToneFor(kind, agg),

@@ -14,6 +14,9 @@ export type EffectiveConfig = {
   // in Devices → Discovered ('approval'). The value at page load: the
   // Discovered list itself carries the current one.
   new_devices: 'auto' | 'approval'
+  // Unit temperatures are shown in. Sensor values from the api are
+  // always degrees Celsius; web/src/lib/temperature.ts converts.
+  temperature_unit: 'F' | 'C'
   // FLOWSCOPE_AUTH_MODE as the api runs it. 'required': a request
   // without a valid credential gets 401. 'open': the operator opted in
   // to serving requests unauthenticated while no credential exists.
@@ -33,6 +36,7 @@ const DEFAULTS: EffectiveConfig = {
   default_time_range: '5m',
   timezone: 'UTC',
   new_devices: 'auto',
+  temperature_unit: 'F',
   // Unknown until the api answers: claim nothing rather than show a
   // warning that may be false.
   auth_mode: 'required',
