@@ -1109,7 +1109,7 @@ func advancedFields() []AdvancedField {
 		},
 		{
 			Name: "FLOWSCOPE_SYSLOG_ADDR", Service: "ingest", EnvVar: "FLOWSCOPE_SYSLOG_ADDR",
-			Description: "UDP listen address for device syslog. Devices send to 514; the deployment maps that port to this one. 'off' disables it.", Reload: "restart", DefaultText: ":5514",
+			Description: "Devices send syslog to UDP port 514. This is the port ingest listens on inside its container (it does not run as root, so it cannot open 514 itself); the deployment forwards 514 to it. 'off' disables it.", Reload: "restart", DefaultText: ":5514 (devices use 514)",
 		},
 		{
 			Name: "FLOWSCOPE_SYSLOG_RATE_PER_SENDER", Service: "ingest", EnvVar: "FLOWSCOPE_SYSLOG_RATE_PER_SENDER",
