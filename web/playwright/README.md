@@ -244,6 +244,22 @@ notice immediately if broken:
     failed when it did. Investigate shows its one-line notice when
     its device filter has anomalies in the range, and nothing when
     it has none.
+30. Devices → Topology (`30-topology-trace.spec.ts`), with
+    `/api/topology`, `/api/topology/trace`, `/api/devices` and
+    `/api/flows/list` stubbed (29 is kept for Anomalies stage 2): the
+    rail entry opens the map centred on the best-connected device; a
+    click on a device, the hops selector, the search box and the
+    unmonitored toggle change what is drawn and are in the address,
+    survive a reload and leave the address with the tab; a pair with
+    parallel links lists each; a graph of more than 60 devices says
+    how many it left out; a failed graph is an error and never an
+    empty map. A trace opened from the address asks for the flow and
+    the page's time range once, shows the hops, the inferred steps,
+    the gap, the caveats and the clamped-range line, switches
+    direction without asking again and marks the path on the map; a
+    mistyped address is refused in the page; a failed trace shows the
+    server's reason; a flow's drawer lands on the trace with the
+    5-tuple and the time range filled in.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

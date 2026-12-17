@@ -42,6 +42,7 @@ import { LiveTail } from './LiveTail'
 import { Anomalies } from './Anomalies'
 import { InvestigateAnomalies } from './AnomalyContext'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
+import type { TraceQuery } from '../lib/topology'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
 import { ColumnResizer, DataTable, Th, isRowClick, useResizable } from './sortable'
@@ -135,9 +136,13 @@ export type FilterAPI = {
 export function Flows({
   range,
   rangeKey,
+  onTrace,
 }: {
   range: TimeRange
   rangeKey: unknown
+  // onTrace opens Devices → Topology → Trace for a flow; the
+  // drill-down drawer offers it when it knows both ends.
+  onTrace?: (q: TraceQuery) => void
 }) {
   const [sub, setSubState] = useState<FlowSubTab>(() => readSubTabFromURL())
   useEffect(() => {
@@ -171,7 +176,7 @@ export function Flows({
     <div>
       <FlowSubTabs active={sub} onChange={setSub} />
       {sub === 'top' && (
-        <FlowsTopN range={range} rangeKey={rangeKey} filterApi={filterApi} />
+        <FlowsTopN range={range} rangeKey={rangeKey} filterApi={filterApi} onTrace={onTrace} />
       )}
       {sub === 'live' && (
         <>
@@ -194,7 +199,7 @@ export function Flows({
         </>
       )}
       {sub === 'investigate' && (
-        <FlowsInvestigate range={range} rangeKey={rangeKey} filterApi={filterApi} />
+        <FlowsInvestigate range={range} rangeKey={rangeKey} filterApi={filterApi} onTrace={onTrace} />
       )}
       {sub === 'anomalies' && <Anomalies onInvestigate={investigateAnomaly} />}
     </div>
@@ -264,12 +269,14 @@ export function FlowsTopN({
   lockedExporter,
   lockedExporterLabel,
   filterApi,
+  onTrace,
 }: {
   range: TimeRange
   rangeKey: unknown
   lockedExporter?: string
   lockedExporterLabel?: string
   filterApi?: FilterAPI
+  onTrace?: (q: TraceQuery) => void
 }) {
   // Internal useFilters fires when filterApi isn't supplied (Devices
   // → Flows sub-tab path). Calling the hook unconditionally keeps the
@@ -334,6 +341,7 @@ export function FlowsTopN({
         pageFilters={qs}
         range={apiRange}
         onClose={() => setDrill(null)}
+        onTrace={onTrace}
       />
     </div>
   )
@@ -354,12 +362,14 @@ export function FlowsInvestigate({
   lockedExporter,
   lockedExporterLabel,
   filterApi,
+  onTrace,
 }: {
   range: TimeRange
   rangeKey: unknown
   lockedExporter?: string
   lockedExporterLabel?: string
   filterApi?: FilterAPI
+  onTrace?: (q: TraceQuery) => void
 }) {
   // Force local mode when filterApi is passed in so the unused internal
   // hook doesn't trample the parent's URL writes.
@@ -426,6 +436,7 @@ export function FlowsInvestigate({
         pageFilters={qs}
         range={apiRange}
         onClose={() => setDrill(null)}
+        onTrace={onTrace}
       />
     </div>
   )

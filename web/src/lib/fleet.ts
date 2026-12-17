@@ -513,10 +513,40 @@ export const FLEET_PARAMS: readonly string[] = Object.values(P)
 // lands for an interface.
 export const DEVICE_IFACE_PARAM = 'iface'
 
+// The Topology pane's parameters (lib/topology reads and writes them;
+// they are declared here so this file does not import that one). All
+// start with "t": src_addr / dst_addr in the address are Flows filter
+// chips, so the trace keeps its pair under names of its own.
+//
+//   topo=map|trace  which sub-view; its presence shows the pane
+//   tfocus          the node the map is centred on
+//   thops           how many hops around it (1-3, default 2)
+//   tunmon=1        show neighbours that are not monitored devices
+//   tsrc, tdst, tproto, tsport, tdport   the traced flow
+//   tdir=rev        show the reverse direction
+export const TOPOLOGY_PARAMS: readonly string[] = [
+  'topo',
+  'tfocus',
+  'thops',
+  'tunmon',
+  'tsrc',
+  'tdst',
+  'tproto',
+  'tsport',
+  'tdport',
+  'tdir',
+]
+
 // Every parameter that belongs to the Devices tab: the selected device
-// (and an interface of it), the Discovered inbox, and the fleet table's
-// view.
-export const DEVICES_TAB_PARAMS: readonly string[] = ['device', DEVICE_IFACE_PARAM, 'discovered', ...FLEET_PARAMS]
+// (and an interface of it), the Discovered inbox, the fleet table's
+// view, and the Topology pane.
+export const DEVICES_TAB_PARAMS: readonly string[] = [
+  'device',
+  DEVICE_IFACE_PARAM,
+  'discovered',
+  ...FLEET_PARAMS,
+  ...TOPOLOGY_PARAMS,
+]
 
 export function readFleetView(search: string = window.location.search): FleetView {
   const sp = new URLSearchParams(search)

@@ -221,10 +221,9 @@ export type DeviceResourcesResponse = {
   window: string
 }
 
-// Neighbor mirrors a row of GET /api/devices/{exporter}/neighbors and
-// the inner row of GET /api/topology — the same shape comes back from
-// both so the Neighbors tab can render either a per-device table or
-// (in the future) a fleet-wide listing without a second type.
+// Neighbor mirrors a row of GET /api/devices/{exporter}/neighbors: one
+// LLDP/CDP neighbour as the device reported it. GET /api/topology has
+// its own shape (TopologyEdge), one row per physical link.
 export type Neighbor = {
   last_seen: string
   first_seen: string
@@ -244,6 +243,149 @@ export type NeighborsResponse = {
   exporter: string
   count: number
   neighbors: Neighbor[]
+}
+
+// TopologyNode is one node of GET /api/topology: a monitored device
+// (id is its address) or a neighbour that LLDP/CDP reported and that
+// is not a monitored device (discovered: true, id "chassis:<id>"). A
+// hidden sender (forgotten, ignored, pending) is never a monitored
+// node.
+export type TopologyNode = {
+  id: string
+  label: string
+  // The device's address; for a discovered node the management address
+  // its neighbour reported, or ''.
+  address: string
+  sys_descr: string
+  sys_location: string
+  // What its neighbours report it as ("bridge", "router"); may be empty.
+  capabilities: string[]
+  discovered: boolean
+  // Heard from in the last 5 minutes; always false for a discovered node.
+  reachable: boolean
+  // RFC 3339, '' when never heard from.
+  last_seen: string
+}
+
+// TopologyEdge is one physical link (a port pair) of GET /api/topology,
+// from the newest SNMP walk of each device. source sorts before target.
+export type TopologyEdge = {
+  // "<source>|<source_ifindex>|<target>|<target_ifindex>"
+  id: string
+  source: string
+  target: string
+  // Port names for display; '' when not known.
+  source_port: string
+  target_port: string
+  // 0: not known, or the end is not a walked device.
+  source_ifindex: number
+  target_ifindex: number
+  // Both devices reported the link.
+  both_ends: boolean
+  discovery_proto: 'lldp' | 'cdp'
+  last_seen: string
+}
+
+export type TopologyResponse = {
+  nodes: TopologyNode[]
+  edges: TopologyEdge[]
+  // The server's clock when the graph was built: age last_seen against
+  // it, not against the browser's clock.
+  generated_at: string
+}
+
+// One (input, output) interface pair a device reported a traced flow
+// on, with that device's own figures for it. 0 / '' is an interface
+// the device did not name.
+export type TraceHopInterface = {
+  in_ifindex: number
+  out_ifindex: number
+  in_name: string
+  out_name: string
+  bytes: number
+  packets: number
+  flows: number
+  first_seen: string
+  last_seen: string
+  // 0: no sampling rate was applied to the rows.
+  sampling_rate_min: number
+  sampling_rate_max: number
+}
+
+// TraceHop is one device on (or beside) a traced flow's path.
+//   reported       the device has flow records for the flow
+//   no_flows_seen  a monitored device the links pass through that has
+//                  none (sampling can miss a small flow)
+//   not_monitored  a neighbour that is not a monitored device
+export type TraceHop = {
+  // The topology node id.
+  id: string
+  // '' for not_monitored.
+  exporter: string
+  label: string
+  kind: 'reported' | 'no_flows_seen' | 'not_monitored'
+  // Which connected piece of the path, from 0; -1 when the device could
+  // not be placed by any link.
+  segment: number
+  // Position inside the piece, from 0; devices an ECMP split shares
+  // have the same rank. -1 when not placed.
+  rank: number
+  // This device's own totals; never added to another device's.
+  bytes: number
+  packets: number
+  flows: number
+  // '' for the two gap kinds.
+  first_seen: string
+  last_seen: string
+  sampling_rate_min: number
+  sampling_rate_max: number
+  interfaces: TraceHopInterface[]
+}
+
+// TraceLink is one step of the path between two hops, in the direction
+// the traffic travels.
+export type TraceLink = {
+  from: string
+  to: string
+  // confirmed: both devices' records agree on the link. inferred: one
+  // side's only.
+  state: 'confirmed' | 'inferred'
+  // The /api/topology edges this step uses.
+  edge_ids: string[]
+  from_port: string
+  to_port: string
+  // The step left out of the ranking to break a loop.
+  back: boolean
+}
+
+export type TraceDirection = {
+  direction: 'forward' | 'reverse'
+  src_addr: string
+  dst_addr: string
+  // full: every reporting device is in one ordered path. partial: the
+  // path is in pieces or some devices are not placed. none: no order.
+  ordering: 'full' | 'partial' | 'none'
+  ordering_reason: '' | 'no_neighbour_data' | 'no_interface_match'
+  loop: boolean
+  hops: TraceHop[]
+  links: TraceLink[]
+}
+
+// TopologyTraceResponse is GET /api/topology/trace: the devices that
+// reported one flow, in path order where LLDP/CDP links allow, for both
+// directions ("forward" first).
+export type TopologyTraceResponse = {
+  // The range that was read, which is shorter than the one asked for
+  // when clamped is true.
+  from: string
+  to: string
+  clamped: boolean
+  max_window_seconds: number
+  // More result groups than the server returns: the smallest were left
+  // out.
+  truncated: boolean
+  generated_at: string
+  directions: TraceDirection[]
 }
 
 // Alert is one alert's current state. state is never 'heartbeat': the
@@ -1473,6 +1615,25 @@ export const api = {
     getJSON<NeighborsResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/neighbors`,
     ),
+  // topology is the whole link graph; the page draws a part of it.
+  topology: () => getJSON<TopologyResponse>('/api/topology'),
+  // topologyTrace asks which devices reported one flow. q carries
+  // src_addr and dst_addr, and optionally proto, src_port and dst_port.
+  // It reads raw flow records, so it is asked for once and not polled.
+  // A failure rejects with an HttpError carrying the server's reason (a
+  // bad address, a query that ran out of time).
+  topologyTrace: async (q: URLSearchParams, range?: TimeRangeArg): Promise<TopologyTraceResponse> => {
+    const url = withFilters(`/api/topology/trace?${timeQuery(range, 3600)}`, q)
+    const r = await apiFetch(url, {
+      cache: 'no-store',
+      headers: authHeaders(false),
+      credentials: 'same-origin',
+    })
+    if (!r.ok) {
+      throw new HttpError(await errorMessage(r), r.status)
+    }
+    return (await r.json()) as TopologyTraceResponse
+  },
   deviceBGP: (exporter: string) =>
     getJSON<DeviceBGPResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/bgp`,
