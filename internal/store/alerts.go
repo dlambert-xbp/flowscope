@@ -646,13 +646,13 @@ func anomalyWhere(aq AnomalyQuery) (string, []any) {
 	if aq.Exporter.IsValid() {
 		cond += `
   AND labels['exporter'] != ''
-  AND IPv6StringToNumOrDefault(labels['exporter']) = IPv6StringToNum(?)`
+  AND toIPv6OrDefault(labels['exporter']) = toIPv6(?)`
 		args = append(args, filterAddrText(aq.Exporter))
 	}
 	if aq.Addr.IsValid() {
 		cond += `
-  AND ((labels['src_addr'] != '' AND IPv6StringToNumOrDefault(labels['src_addr']) = IPv6StringToNum(?))
-    OR (labels['dst_addr'] != '' AND IPv6StringToNumOrDefault(labels['dst_addr']) = IPv6StringToNum(?)))`
+  AND ((labels['src_addr'] != '' AND toIPv6OrDefault(labels['src_addr']) = toIPv6(?))
+    OR (labels['dst_addr'] != '' AND toIPv6OrDefault(labels['dst_addr']) = toIPv6(?)))`
 		text := filterAddrText(aq.Addr)
 		args = append(args, text, text)
 	}

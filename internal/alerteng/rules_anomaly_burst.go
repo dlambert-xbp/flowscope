@@ -128,6 +128,11 @@ func (r AnomalyBurst) EvaluateScoped(ctx context.Context, conn driver.Conn, scop
 	// "::ffff:192.0.2.1" together, and gives the form the hidden-sender
 	// list and the scope are compared in.
 	//
+	// toIPv6OrDefault, not IPv6StringToNumOrDefault: on ClickHouse
+	// 24.8 the latter read a plain IPv4 label as ::ffff:0.0.0.0 for some
+	// rows once a filter on its result was pushed into the read (the
+	// integration test caught a device one anomaly short).
+	//
 	// This rule's own rows are left out by name. As an alert it is not
 	// an anomaly and SQLAnomalyOwner already excludes it, but an
 	// operator can set its class to anomaly, and its opens (one per
@@ -142,7 +147,7 @@ func (r AnomalyBurst) EvaluateScoped(ctx context.Context, conn driver.Conn, scop
 SELECT burst_exporter, uniqExact(burst_owner, scope, group_key) AS anomalies
 FROM (
     SELECT
-        IPv6NumToString(IPv6StringToNumOrDefault(labels['exporter'])) AS burst_exporter,
+        toString(toIPv6OrDefault(labels['exporter'])) AS burst_exporter,
         ` + store.AlertOwnerExpr + ` AS burst_owner,
         scope,
         group_key
