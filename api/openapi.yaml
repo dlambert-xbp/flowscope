@@ -1678,8 +1678,8 @@ paths:
     get:
       operationId: listInterfaces
       tags: [interfaces]
-      summary: "Interfaces with counter samples in the range, ranked by peak rate."
-      description: "Across all exporters the list is capped at 50 rows and total says how many there are; with exporter, all of its interfaces are returned."
+      summary: "Interfaces with traffic in the range, ranked by peak rate."
+      description: "An exporter that sent counter samples in the range is listed from them. One that sent none (NetFlow, IPFIX) is listed from its flow records, an estimate, and those rows say source flows. Across all exporters the list is capped at 50 rows and total says how many there are; with exporter, all of its interfaces are returned."
       x-flowscope-scope: read
       parameters:
         - $ref: "#/components/parameters/Window"
@@ -1705,14 +1705,15 @@ paths:
                   total:
                     type: integer
                     format: int64
-                    description: Interfaces with counter samples in the range.
+                    description: Interfaces before the cap.
                   interfaces:
                     type: array
                     items:
                       $ref: "#/components/schemas/InterfaceRow"
                   source:
                     type: string
-                    enum: [counters]
+                    enum: [counters, flows]
+                    description: "flows when every row is a flow-record estimate; otherwise counters. Each row carries its own."
                   window:
                     type: string
                     description: "The range's length as a Go duration string, e.g. 5m0s."

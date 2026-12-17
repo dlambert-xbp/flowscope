@@ -1242,11 +1242,23 @@ func (h *handlers) interfaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Each row says where its rates come from. The list as a whole is
+	// "flows" only when every row is a flow-record estimate.
+	source := "counters"
+	if len(rows) > 0 {
+		source = "flows"
+		for _, row := range rows {
+			if row.Source != "flows" {
+				source = "counters"
+				break
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":      len(rows),
 		"total":      total,
 		"interfaces": rows,
-		"source":     "counters",
+		"source":     source,
 		"window":     tr.WindowDuration().String(),
 	})
 }
@@ -1281,6 +1293,8 @@ func (h *handlers) exportersHeard(w http.ResponseWriter, r *http.Request) {
 
 // interfaceTimeseries returns bytes/sec rates derived from successive
 // counter samples. Per VISION.md §3.3, this is the AUTHORITATIVE rate.
+// An interface with no counter samples in the range is estimated from
+// flow records instead, and the response says "source": "flows".
 //
 //	GET /api/interfaces/{exporter}/{ifindex}/timeseries?seconds=300
 //	GET /api/interfaces/{exporter}/{ifindex}/timeseries?from=...&to=...

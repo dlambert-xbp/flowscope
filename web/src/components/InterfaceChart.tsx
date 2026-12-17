@@ -50,6 +50,9 @@ export function InterfaceChart({
     meta?.sys_name ? `${meta.sys_name} · ${meta.exporter}` : (meta?.exporter ?? exporter)
   const ifaceLabel = meta?.if_descr ? meta.if_descr : `ifindex ${ifindex}`
   const aliasLabel = meta?.if_alias ?? ''
+  // Counter samples are the measured rate. An interface with none (a
+  // NetFlow or IPFIX device) is estimated from flow records.
+  const fromFlows = meta?.source === 'flows'
 
   const xs = points.map((p) => Math.floor(new Date(p.ts).getTime() / 1000))
   const inSeries = {
@@ -69,8 +72,12 @@ export function InterfaceChart({
     <div className="border-b border-line">
       <SectionHead
         title={`${ifaceLabel} · ${exporterLabel}`}
-        sub={aliasLabel ? aliasLabel : `counter timeseries · ${winLabel}`}
-        right={<SourceBadge>SOURCE · COUNTERS · 1s SAMPLE</SourceBadge>}
+        sub={aliasLabel ? aliasLabel : `${fromFlows ? 'estimated from flow records' : 'counter timeseries'} · ${winLabel}`}
+        right={
+          <span data-testid="iface-chart-source">
+            <SourceBadge>{fromFlows ? 'SOURCE · FLOWS · ESTIMATE' : 'SOURCE · COUNTERS · 1s SAMPLE'}</SourceBadge>
+          </span>
+        }
       />
       <div className="px-4 py-3 bg-surface">
         <TimeseriesChart

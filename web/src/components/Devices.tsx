@@ -2511,6 +2511,9 @@ function InterfacesTab({
       prevQuery?.queryKey[1] === exporter ? prev : undefined,
   })
   const ifaces = q.data?.interfaces ?? []
+  // A device that sends no counter samples is listed from its flow
+  // records; the rates are then estimates and the table says so.
+  const ifacesFromFlows = ifaces.length > 0 && ifaces.every((i) => i.source === 'flows')
   // Port-channel membership comes from the SNMP walk, which the counter
   // list above does not carry. Same query as the device header, so it
   // is already loaded; a device SNMP has not walked has none to show.
@@ -2586,10 +2589,21 @@ function InterfacesTab({
               ? winLabel
               : `${ifaces.length} active · ${winLabel}`}
         </span>
-        <span className="ml-auto font-mono text-[10px] tracking-[0.06em] text-accent">
-          SOURCE · COUNTERS
+        <span
+          className="ml-auto font-mono text-[10px] tracking-[0.06em] text-accent"
+          data-testid="device-ifaces-source"
+        >
+          {ifacesFromFlows ? 'SOURCE · FLOWS · ESTIMATE' : 'SOURCE · COUNTERS'}
         </span>
       </div>
+      {ifacesFromFlows && (
+        <div
+          className="px-4 py-2 font-mono text-[11px] text-dim border-b border-line-soft"
+          data-testid="device-ifaces-flows-note"
+        >
+          this device sends no interface counters · rates are estimated from its flow records
+        </div>
+      )}
       {/* A failed fetch must never read as "no counter samples". Rows
           from the last good fetch (if any) stay so open charts survive
           a transient error. */}
@@ -2604,7 +2618,7 @@ function InterfacesTab({
       ) : ifaces.length === 0 ? (
         !q.error && (
           <div className="px-4 py-8 text-center text-[12px] font-mono text-dim">
-            no counter samples for this exporter · NetFlow-only sources do not produce them
+            no counter samples and no flow records that name an interface for this device in this range
           </div>
         )
       ) : (

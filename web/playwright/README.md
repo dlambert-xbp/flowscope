@@ -291,6 +291,11 @@ notice immediately if broken:
     `temperature_unit`; the power tile counts the power supplies, and
     an optic's own sensors are left out of every tile and counted in
     a note; a device that sends IPFIX is badged IPFIX.
+33. A flow-only device's interfaces (`33-flow-only-interfaces.spec.ts`),
+    with every answer stubbed: a device whose interface rows come from
+    flow records lists them, labels the table and the chart as flow
+    estimates and says it sends no counters; a device with counters is
+    still labelled as counters.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

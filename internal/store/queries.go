@@ -130,10 +130,11 @@ type InterfaceRow struct {
 }
 
 // InterfaceTimeseries is the JSON-friendly response for
-// /api/interfaces/{exp}/{ifindex}/timeseries. Source is always
-// "counters" today; once flow-bucketed fallback lands the field will
-// switch to "flows" when no counter samples are available
-// (VISION.md §3.3).
+// /api/interfaces/{exp}/{ifindex}/timeseries. Source is "counters"
+// when the points are counter-sample diffs, and "flows" when the
+// interface had no counter samples in the range and the points are
+// estimated from flow records (interfaces_flows.go, VISION.md §3.3).
+// With no points at all it reads "counters".
 type InterfaceTimeseries struct {
 	Exporter      string                  `json:"exporter"`
 	SysName       string                  `json:"sys_name"`
@@ -422,21 +423,11 @@ WHERE ` + pred + `
 	return s, nil
 }
 
-// QueryInterfaces lists (exporter, ifindex) pairs that produced at
-// least one counter sample in the trailing window, ordered by most
-// recent peak in_bps + out_bps. Rates come from successive-sample
-// diffs — see comment in QueryInterfaceTimeseries.
-//
-// If exporter is non-empty, the result is filtered to that single
-// exporter and every one of its interfaces is returned. Across all
-// exporters only the busiest interfacesListLimit are returned. total
-// is the number of pairs before that limit, so a caller that only
-// wants the count (the top strip) gets the real one.
-//
-// Hidden senders' interfaces are left out (sqlNotHidden), with or
-// without exporter: a hidden sender has no device detail to list them
-// on (QueryDevice).
-func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
+// queryCounterInterfaces is the counter-sample half of QueryInterfaces
+// (interfaces_flows.go): the pairs that produced at least one counter
+// sample in the range, by most recent peak in_bps + out_bps. Rates come
+// from successive-sample diffs, as in QueryInterfaceTimeseries.
+func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
 	tsPred, args := tr.Predicate("ts")
 	exporterPredicate := ""
 	if exporter != "" {
@@ -596,6 +587,18 @@ ORDER BY ts`
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(out.Points) == 0 {
+		// No counter samples for this interface in the range: estimate
+		// from flow records and say so.
+		pts, err := queryFlowInterfaceTimeseries(ctx, conn, exporter, ifindex, tr)
+		if err != nil {
+			return nil, err
+		}
+		if len(pts) > 0 {
+			out.Points = pts
+			out.Source = "flows"
+		}
 	}
 
 	// SNMP enrichment — non-fatal if missing.
