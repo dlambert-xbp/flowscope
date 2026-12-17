@@ -149,9 +149,11 @@ export function TopologyPanel({
   const topology = useTopology()
   const trace = useTrace(state.trace, range, rangeKey)
   return (
-    // min-w-0 and overflow-hidden: a wide diagram scrolls inside its
-    // own box and never widens the page.
-    <article className="min-w-0 overflow-hidden" data-testid="topology-view">
+    // min-w-0 and no sideways overflow: a wide diagram scrolls inside
+    // its own box and never widens the page. Downwards the pane scrolls
+    // itself, as the other panes of the Devices tab do: the page is as
+    // tall as the window, so nothing else would.
+    <article className="min-w-0 overflow-x-hidden overflow-y-auto" data-testid="topology-view">
       <header className="px-6 pt-5 pb-3 border-b border-line">
         <div className="text-[11px] uppercase tracking-[0.1em] text-dim font-semibold">Topology</div>
         <p className="mt-1 text-[12px] text-dim max-w-[90ch] leading-[1.5]">

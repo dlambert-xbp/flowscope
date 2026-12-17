@@ -396,6 +396,22 @@ test('a trace from the address lists the hops, the inferred steps, the gap and t
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })
 
+test('in a short window the pane scrolls down to the hop table', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 560 })
+  await stubDevices(page)
+  await stubTopology(page)
+  await stubTrace(page)
+  await page.goto(`/?tab=devices&topo=trace&tsrc=${SRC}&tdst=${DST}`)
+  const table = page.getByTestId('trace-hops-table')
+  await expect(table).toBeAttached()
+  await expect(table).not.toBeInViewport()
+  // The wheel, not scrollIntoView: a box that cannot be scrolled by
+  // the operator can still be scrolled by a script.
+  await page.getByTestId('topology-view').hover()
+  await page.mouse.wheel(0, 5000)
+  await expect(table).toBeInViewport()
+})
+
 test('a failed trace is shown as a failure with the server’s reason', async ({ page }) => {
   await stubDevices(page)
   await stubTopology(page)
