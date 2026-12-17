@@ -14,6 +14,7 @@ import { useTheme } from '../theme'
 import { InterfaceChart } from './InterfaceChart'
 import { TimeseriesChart, resolveColor } from './TimeseriesChart'
 import { FlowsTopN, FlowsInvestigate } from './Flows'
+import { DeviceAnomalies } from './AnomalyContext'
 import { NeighborsTable } from './NeighborsTable'
 import type { Filter } from '../filters'
 import {
@@ -1611,6 +1612,11 @@ function SummaryTab({
       </Section>
       <Section title="Health" sub="cpu · memory · storage · last 24h" right="SOURCE · SNMP">
         <ResourcesPanel exporter={exporter} />
+      </Section>
+      {/* Unusual traffic seen on this device. Not alerts: none of these
+          is in the Alerts tab or notified anyone. */}
+      <Section title="Anomalies" sub="last 24h" right="SOURCE · FLOWS">
+        <DeviceAnomalies exporter={exporter} />
       </Section>
     </div>
   )

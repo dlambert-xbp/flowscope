@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -833,22 +834,29 @@ func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exporter": exporter, "forgotten_at": at, "ignored": andIgnore})
 }
 
-// anomalies lists the anomaly-class alerts that opened or were active
-// in the trailing hours, newest opened first, open or closed.
+// anomalies lists the anomaly-class alerts of a window, newest opened
+// first, open or closed.
 //
 //	GET /api/anomalies?hours=24&limit=100&offset=0
+//	GET /api/anomalies?from=<RFC3339>&to=<RFC3339>&exporter=192.0.2.1&addr=198.51.100.7
 //
 // They are the alerts /api/alerts leaves out (store.SQLAnomalyOwner).
-// server_time is ClickHouse's clock, the one opened_at and ended_at
-// were stamped against, so the page can age them without trusting the
-// browser's.
+// The window is the trailing hours, or from..to when both are given;
+// an anomaly is in it when the time it was active overlaps it. With
+// from..to an anomaly that has come back since is still found, and is
+// described as it was in that window (see store.QueryAnomalies).
+// exporter keeps the anomalies about one device and addr those whose
+// source or destination is that address. server_time is ClickHouse's
+// clock, the one opened_at and ended_at were stamped against, so the
+// page can age them without trusting the browser's. from and to in the
+// answer are the window that was read.
 func (h *handlers) anomalies(w http.ResponseWriter, r *http.Request) {
-	hours, limit, offset, err := parseAnomaliesQuery(r.URL.Query())
+	q, err := parseAnomaliesQuery(r.URL.Query())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rows, total, err := store.QueryAnomalies(r.Context(), h.conn, hours, limit, offset)
+	rows, total, err := store.QueryAnomalies(r.Context(), h.conn, q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -858,32 +866,105 @@ func (h *handlers) anomalies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	from, to, hours := anomaliesWindow(q, now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"anomalies":   rows,
 		"total":       total,
 		"hours":       hours,
+		"from":        from,
+		"to":          to,
 		"server_time": now,
 	})
 }
 
-// parseAnomaliesQuery reads hours, limit and offset of /api/anomalies.
-// A parameter left out, or not a number, takes its default; one outside
-// its bounds is an error rather than being quietly changed, so a caller
-// never reads a shorter window than it asked for.
-func parseAnomaliesQuery(q url.Values) (hours, limit, offset int, err error) {
-	hours = parseInt(q.Get("hours"), store.AnomaliesDefaultHours)
-	if hours < 1 || hours > store.AnomaliesMaxHours {
-		return 0, 0, 0, fmt.Errorf("hours must be between 1 and %d", store.AnomaliesMaxHours)
+// anomaliesWindow is the window a query read, as the answer reports
+// it: the one it named, or the trailing hours up to now. hours is the
+// trailing window asked for, or the named window's length in hours,
+// rounded up.
+func anomaliesWindow(q store.AnomalyQuery, now time.Time) (from, to time.Time, hours int) {
+	if !q.From.IsZero() && !q.To.IsZero() {
+		span := q.To.Sub(q.From)
+		hours = int(span / time.Hour)
+		if span%time.Hour != 0 {
+			hours++
+		}
+		return q.From.UTC(), q.To.UTC(), hours
 	}
-	limit = parseInt(q.Get("limit"), store.AnomaliesDefaultLimit)
-	if limit < 1 || limit > store.AnomaliesMaxLimit {
-		return 0, 0, 0, fmt.Errorf("limit must be between 1 and %d", store.AnomaliesMaxLimit)
+	now = now.UTC()
+	return now.Add(-time.Duration(q.Hours) * time.Hour), now, q.Hours
+}
+
+// parseAnomaliesQuery reads the parameters of /api/anomalies. hours,
+// limit or offset left out, or not a number, takes its default; one
+// outside its bounds is an error rather than being quietly changed, so
+// a caller never reads a shorter window than it asked for.
+//
+// from and to name a window of their own and come together: one
+// without the other, one that is not RFC 3339, to not after from, or a
+// span longer than the ledger keeps is an error. With them hours is
+// not read at all.
+//
+// exporter and addr are IP addresses in any form the api writes one
+// (an IPv4-mapped address is the IPv4 one); anything else is an error,
+// not an unfiltered list.
+func parseAnomaliesQuery(q url.Values) (store.AnomalyQuery, error) {
+	var out store.AnomalyQuery
+	fromText, toText := strings.TrimSpace(q.Get("from")), strings.TrimSpace(q.Get("to"))
+	switch {
+	case fromText != "" && toText != "":
+		from, err := time.Parse(time.RFC3339, fromText)
+		if err != nil {
+			return out, fmt.Errorf("from must be an RFC 3339 time")
+		}
+		to, err := time.Parse(time.RFC3339, toText)
+		if err != nil {
+			return out, fmt.Errorf("to must be an RFC 3339 time")
+		}
+		if !to.After(from) {
+			return out, fmt.Errorf("to must be after from")
+		}
+		if to.Sub(from) > store.AnomaliesMaxHours*time.Hour {
+			return out, fmt.Errorf("from and to must be at most %d hours apart", store.AnomaliesMaxHours)
+		}
+		out.From, out.To = from.UTC(), to.UTC()
+	case fromText != "" || toText != "":
+		return out, fmt.Errorf("from and to must be given together")
+	default:
+		out.Hours = parseInt(q.Get("hours"), store.AnomaliesDefaultHours)
+		if out.Hours < 1 || out.Hours > store.AnomaliesMaxHours {
+			return out, fmt.Errorf("hours must be between 1 and %d", store.AnomaliesMaxHours)
+		}
 	}
-	offset = parseInt(q.Get("offset"), 0)
-	if offset < 0 {
-		return 0, 0, 0, fmt.Errorf("offset must not be negative")
+	out.Limit = parseInt(q.Get("limit"), store.AnomaliesDefaultLimit)
+	if out.Limit < 1 || out.Limit > store.AnomaliesMaxLimit {
+		return out, fmt.Errorf("limit must be between 1 and %d", store.AnomaliesMaxLimit)
 	}
-	return hours, limit, offset, nil
+	out.Offset = parseInt(q.Get("offset"), 0)
+	if out.Offset < 0 {
+		return out, fmt.Errorf("offset must not be negative")
+	}
+	var err error
+	if out.Exporter, err = parseAnomalyAddr(q.Get("exporter")); err != nil {
+		return out, fmt.Errorf("exporter must be an IP address")
+	}
+	if out.Addr, err = parseAnomalyAddr(q.Get("addr")); err != nil {
+		return out, fmt.Errorf("addr must be an IP address")
+	}
+	return out, nil
+}
+
+// parseAnomalyAddr reads an address filter: the zero Addr when it is
+// left out, the address without its IPv4 mapping otherwise.
+func parseAnomalyAddr(raw string) (netip.Addr, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return netip.Addr{}, nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return addr.Unmap().WithZone(""), nil
 }
 
 // alerts lists alerts in the supplied state bucket. Anomalies are not

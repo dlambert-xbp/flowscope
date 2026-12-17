@@ -46,6 +46,10 @@ func DefaultRules() []Rule {
 			Multiplier:       3.0,
 			MinBaselineBytes: 1_000_000_000, // 1 GB
 		},
+		AnomalyBurst{
+			MinAnomalies:  defaultBurstMinAnomalies,
+			WindowSeconds: defaultBurstWindowSeconds,
+		},
 		DeviceCPUHigh{
 			ThresholdPct:    80,
 			CriticalBumpPct: 15,

@@ -478,7 +478,10 @@ var (
 	// an error (typically a ClickHouse query failure). Labelled by
 	// template rule_id — a bounded set — not by instance id. While a
 	// rule is failing, the engine holds its open alerts as-is rather
-	// than auto-closing them.
+	// than auto-closing them. The baseline anomaly rule also counts
+	// here when it found its anomalies but could not read which device
+	// each was seen on: those are recorded without a device, and none
+	// is held.
 	AlertRuleEvalFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_alert_rule_eval_failures_total",

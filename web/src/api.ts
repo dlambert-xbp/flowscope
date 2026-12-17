@@ -286,15 +286,33 @@ export type Anomaly = Alert & {
   ended_at: string | null
 }
 
-// AnomaliesResponse is one page of /api/anomalies: the anomalies that
-// opened or were active in the trailing hours, newest opened first.
-// total counts the whole window; server_time is the clock opened_at
-// and ended_at were stamped against.
+// AnomaliesResponse is one page of /api/anomalies: the anomalies of a
+// window, newest opened first. total counts the whole window; from and
+// to are the window that was read (absent from an api older than the
+// fields); server_time is the clock opened_at and ended_at were
+// stamped against. Asked with hours, an anomaly is given as it is now.
+// Asked with from and to, it is given as it was in that window (its
+// times, state, title and labels then), under the same id: the same
+// condition can come back, and a past window is about the earlier time.
 export type AnomaliesResponse = {
   anomalies: Anomaly[]
   total: number
   hours: number
+  from?: string
+  to?: string
   server_time: string
+}
+
+// AnomaliesQuery is what /api/anomalies is asked for. With neither a
+// window nor hours the api reads its default, the trailing 24 hours.
+export type AnomaliesQuery = {
+  hours?: number
+  from?: Date
+  to?: Date
+  exporter?: string
+  addr?: string
+  limit?: number
+  offset?: number
 }
 
 export type AlertSummary = {
@@ -1464,12 +1482,22 @@ export const api = {
       state ? `/api/alerts?state=${state}` : `/api/alerts`,
     ),
   alertSummary: () => getJSON<AlertSummary>(`/api/alerts/summary`),
-  // The anomaly-class alerts of the trailing hours (1..2160), newest
-  // opened first; the api's first page of 100 unless limit says more.
-  anomalies: (hours: number, limit?: number, offset?: number) => {
-    const q = new URLSearchParams({ hours: String(hours) })
-    if (limit !== undefined) q.set('limit', String(limit))
-    if (offset) q.set('offset', String(offset))
+  // The anomaly-class alerts of a window, newest opened first; the
+  // api's first page of 100 unless limit says more. The window is the
+  // trailing hours (1..2160), or from..to when both are given: an
+  // anomaly is in it when the time it was active overlaps it. exporter
+  // keeps the anomalies about one device, addr those whose source or
+  // destination is that address.
+  anomalies: (opts: AnomaliesQuery) => {
+    const q = new URLSearchParams()
+    if (opts.from && opts.to) {
+      q.set('from', opts.from.toISOString())
+      q.set('to', opts.to.toISOString())
+    } else if (opts.hours !== undefined) q.set('hours', String(opts.hours))
+    if (opts.exporter) q.set('exporter', opts.exporter)
+    if (opts.addr) q.set('addr', opts.addr)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.offset) q.set('offset', String(opts.offset))
     return getJSON<AnomaliesResponse>(`/api/anomalies?${q.toString()}`)
   },
   alertDetail: (id: string) =>

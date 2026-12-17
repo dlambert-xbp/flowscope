@@ -9,7 +9,9 @@ import {
   investigateRange,
   investigateWindow,
   ratioText,
+  readAnomalyDevice,
   readAnomalyRange,
+  withAnomalyDevice,
   withAnomalyRange,
 } from './anomalies'
 
@@ -244,5 +246,41 @@ describe('effectiveClass', () => {
   it('is alert when the api names no template class', () => {
     expect(effectiveClass('', undefined)).toBe('alert')
     expect(effectiveClass('page', undefined)).toBe('alert')
+  })
+})
+
+describe('the device filter', () => {
+  it('is empty when the address names none', () => {
+    expect(readAnomalyDevice('')).toBe('')
+    expect(readAnomalyDevice('?tab=flows&fs=anomalies&anomalies=7d')).toBe('')
+    expect(readAnomalyDevice('?anomalies_device=')).toBe('')
+  })
+
+  it('reads a device', () => {
+    expect(readAnomalyDevice('?tab=flows&fs=anomalies&anomalies_device=192.0.2.10')).toBe('192.0.2.10')
+    expect(readAnomalyDevice('?anomalies_device=2001%3Adb8%3A%3A10')).toBe('2001:db8::10')
+    expect(readAnomalyDevice('?anomalies_device=%20192.0.2.10%20')).toBe('192.0.2.10')
+  })
+
+  it('is not the flow filter of the same device', () => {
+    expect(readAnomalyDevice('?exporter=192.0.2.10&device=192.0.2.10')).toBe('')
+  })
+
+  it('writes a device and keeps everything else', () => {
+    const q = new URLSearchParams(withAnomalyDevice('?tab=flows&fs=anomalies&anomalies=7d', '192.0.2.10'))
+    expect(q.get('anomalies_device')).toBe('192.0.2.10')
+    expect(q.get('anomalies')).toBe('7d')
+    expect(q.get('fs')).toBe('anomalies')
+  })
+
+  it('removes the device', () => {
+    expect(withAnomalyDevice('?tab=flows&anomalies_device=192.0.2.10', '')).toBe('?tab=flows')
+    expect(withAnomalyDevice('?anomalies_device=192.0.2.10', '  ')).toBe('')
+  })
+
+  it('round-trips through the window helper', () => {
+    const s = withAnomalyRange(withAnomalyDevice('?tab=flows', '192.0.2.10'), '1h')
+    expect(readAnomalyDevice(s)).toBe('192.0.2.10')
+    expect(readAnomalyRange(s)).toBe('1h')
   })
 })

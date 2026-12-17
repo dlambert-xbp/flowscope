@@ -40,6 +40,7 @@ import {
 import { ServiceLabel, useServiceName } from './ServiceLabel'
 import { LiveTail } from './LiveTail'
 import { Anomalies } from './Anomalies'
+import { InvestigateAnomalies } from './AnomalyContext'
 import { FlowDrawer, type FlowDrillDown } from './FlowDrawer'
 import { Hostname, useReverseDNS } from './Hostname'
 import { FilterTrigger } from './FilterTrigger'
@@ -402,13 +403,23 @@ export function FlowsInvestigate({
           </span>
         </div>
       ) : (
-        <Investigate
-          qs={qs}
-          range={apiRange}
-          rangeKey={rangeKey}
-          onAdd={add}
-          onDrill={setDrill}
-        />
+        <>
+          {/* A hint, when the filters name a device or an address that
+              anomalies were seen for in this range. */}
+          <InvestigateAnomalies
+            filters={visibleFilters}
+            locked={lockedExporter ? { exporter: lockedExporter, label: lockedExporterLabel } : undefined}
+            range={range}
+            rangeKey={rangeKey}
+          />
+          <Investigate
+            qs={qs}
+            range={apiRange}
+            rangeKey={rangeKey}
+            onAdd={add}
+            onDrill={setDrill}
+          />
+        </>
       )}
       <FlowDrawer
         drill={drill}

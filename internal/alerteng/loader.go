@@ -106,6 +106,13 @@ func applyOverride(base Rule, o settings.AlertRuleSetting, hasOverride bool) Rul
 			return severityWrap{Rule: r, severity: o.Severity}
 		}
 		return r
+	case AnomalyBurst:
+		r.MinAnomalies = paramInt(params, "min_anomalies", r.MinAnomalies)
+		r.WindowSeconds = paramInt(params, "window_seconds", r.WindowSeconds)
+		if o.Severity != "" {
+			return severityWrap{Rule: r, severity: o.Severity}
+		}
+		return r
 	case DeviceCPUHigh:
 		r.ThresholdPct = paramInt(params, "threshold_pct", r.ThresholdPct)
 		r.CriticalBumpPct = paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
@@ -222,6 +229,8 @@ func describe(r Rule) map[string]any {
 	case InterfaceErrorsRate:
 		return map[string]any{"window_seconds": x.WindowSeconds, "errors_per_min": x.ErrorsPerMin}
 	case TopTalkerBaselineAnomaly:
+		return x.DefaultParams()
+	case AnomalyBurst:
 		return x.DefaultParams()
 	case DeviceCPUHigh:
 		return map[string]any{

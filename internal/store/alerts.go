@@ -352,25 +352,19 @@ func scanAlerts(ctx context.Context, conn driver.Conn, q string, args ...any) ([
 
 	// Enrich scope_display when an alert's labels carry an exporter
 	// IP and SNMP has resolved a sys_name for it.
-	exporters := make(map[string]struct{}, len(out))
+	// One lookup for the whole page: an anomaly list names a device on
+	// every row, and a query per device would grow with the page.
+	var labels []string
 	for _, a := range out {
 		if ip := a.Labels["exporter"]; ip != "" {
-			exporters[ip] = struct{}{}
+			labels = append(labels, ip)
 		}
 	}
-	if len(exporters) > 0 {
-		names := make(map[string]string, len(exporters))
-		for ip := range exporters {
-			if n := exporterSysName(ctx, conn, ip); n != "" {
-				names[ip] = n
-			}
-		}
-		for i := range out {
-			if ip := out[i].Labels["exporter"]; ip != "" {
-				if n := names[ip]; n != "" {
-					out[i].ScopeDisplay = scopeDisplay(out[i].Scope, ip, n)
-				}
-			}
+	names := exporterSysNames(ctx, conn, labels)
+	for i := range out {
+		ip := out[i].Labels["exporter"]
+		if n := names[ip]; n != "" {
+			out[i].ScopeDisplay = scopeDisplay(out[i].Scope, ip, n)
 		}
 	}
 	return out, nil
@@ -396,36 +390,82 @@ const (
 	AnomaliesMaxLimit     = 500
 )
 
-// QueryAnomalies returns the anomalies (SQLAnomalyOwner) that opened
-// or were last active in the trailing hours, newest opened first, open
-// or closed alike, and how many there are in all for paging. An
-// anomaly that is still open has a recent heartbeat, so it is listed
-// however long ago it opened. hours, limit and offset outside their
-// bounds are brought inside them.
-func QueryAnomalies(ctx context.Context, conn driver.Conn, hours, limit, offset int) ([]Anomaly, uint64, error) {
-	hours = clampInt(hours, 1, AnomaliesMaxHours)
+// AnomalyQuery says which anomalies QueryAnomalies returns. The zero
+// value is the trailing 24 hours, first page, every device.
+type AnomalyQuery struct {
+	// Hours is the trailing window, 1..AnomaliesMaxHours. Read only
+	// when From and To are not both set.
+	Hours int
+	// From and To are an explicit window, used when both are set. The
+	// caller checks that To is after From.
+	From, To time.Time
+	// Exporter keeps only the anomalies about this device (their
+	// "exporter" label, see alertExporter). The zero Addr keeps all.
+	Exporter netip.Addr
+	// Addr keeps only the anomalies whose src_addr or dst_addr label is
+	// this address. The zero Addr keeps all.
+	Addr netip.Addr
+	// Limit and Offset page the result.
+	Limit, Offset int
+}
+
+// explicit reports whether the query names its own window.
+func (q AnomalyQuery) explicit() bool { return !q.From.IsZero() && !q.To.IsZero() }
+
+// QueryAnomalies returns the anomalies (SQLAnomalyOwner) the query
+// selects, newest opened first, open or closed alike, and how many
+// there are in all for paging.
+//
+// An anomaly is in a window when the time it spans, from opened_at to
+// last_active_at, overlaps it. For the trailing window that reads as
+// "opened or last active in the trailing hours": an anomaly that is
+// still open has a recent heartbeat, so it is listed however long ago
+// it opened. Hours and Limit left at zero take their defaults; outside
+// their bounds they, and Offset, are brought inside them.
+//
+// The trailing window reads alert_state, which holds each anomaly's
+// newest occurrence, the one a trailing window wants. An explicit
+// window may lie in the past, and a baseline anomaly keeps one
+// identity per address pair however often the pair comes back, so its
+// earlier occurrences are not in alert_state at all. An explicit
+// window therefore reads the ledger (anomalyEpisodesCTE) and returns
+// each anomaly as it was in that window: the times, state, text and
+// labels (so the device, too) of its occurrence there, not of its
+// newest one.
+//
+// Anomalies written before the baseline rule named a device carry no
+// exporter label and match no Exporter filter.
+func QueryAnomalies(ctx context.Context, conn driver.Conn, aq AnomalyQuery) ([]Anomaly, uint64, error) {
+	limit := aq.Limit
+	if limit == 0 {
+		limit = AnomaliesDefaultLimit
+	}
 	limit = clampInt(limit, 1, AnomaliesMaxLimit)
+	offset := aq.Offset
 	if offset < 0 {
 		offset = 0
 	}
-	// hours is a bounded integer, written into the text: an INTERVAL
-	// takes no bound parameter.
-	where := fmt.Sprintf(`
-WHERE %s
-  AND (opened_at >= now() - INTERVAL %d HOUR OR last_active_at >= now() - INTERVAL %d HOUR)`,
-		sqlAlertIsAnomaly(), hours, hours)
+	cond, args := anomalyWhere(aq)
+	// Where the rows come from, and what makes one an anomaly there:
+	// the episodes are read from anomalies' ledger rows only.
+	with, table, isAnomaly := "WITH "+AlertStateCTE, "alert_state", sqlAlertIsAnomaly()
+	if aq.explicit() {
+		with, table, isAnomaly = "WITH "+anomalyEpisodesCTE(aq.To), "anomaly_episodes", "1"
+	}
+	where := `
+WHERE ` + isAnomaly + cond
 
 	var total uint64
-	if err := conn.QueryRow(ctx, "WITH "+AlertStateCTE+`
-SELECT count() FROM alert_state`+where).Scan(&total); err != nil {
+	if err := conn.QueryRow(ctx, with+`
+SELECT count() FROM `+table+where, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count anomalies: %w", err)
 	}
 	// id breaks ties so two pages never share or skip a row.
-	recs, err := scanAlerts(ctx, conn, "WITH "+AlertStateCTE+`
+	recs, err := scanAlerts(ctx, conn, with+`
 SELECT`+alertColumns+`
-FROM alert_state`+where+fmt.Sprintf(`
+FROM `+table+where+fmt.Sprintf(`
 ORDER BY opened_at DESC, id DESC
-LIMIT %d OFFSET %d`, limit, offset))
+LIMIT %d OFFSET %d`, limit, offset), args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query anomalies: %w", err)
 	}
@@ -434,6 +474,195 @@ LIMIT %d OFFSET %d`, limit, offset))
 		out = append(out, newAnomaly(r))
 	}
 	return out, total, nil
+}
+
+// anomalyEpisodesCTE defines anomaly_episodes: for every anomaly
+// (SQLAnomalyOwner) that had opened by the time to, one row describing
+// the occurrence that was running at to, or the last one before it.
+// It has the columns of alert_state (alertColumns), read from the
+// ledger as of to instead of as of now:
+//
+//   - opened_at: the newest opened row at or before to.
+//   - first_opened_at: the oldest opened row since the close before
+//     that one, as in alert_state.
+//   - last_transition_at: the first close at or after opened_at, which
+//     ended the occurrence, also when it came after to; 1970 while the
+//     occurrence has not been closed.
+//   - last_active_at: that close, or the anomaly's newest row of any
+//     kind while it has not been closed.
+//   - state: closed once that close exists, else opened, or
+//     acknowledged when an ack is newer than the newest open.
+//   - severity, title, body, runbook, labels: from the newest row the
+//     engine wrote while the condition held, at or before to. That row
+//     belongs to the occurrence: the engine writes none between a close
+//     and the next open.
+//
+// So "opened_at <= to" already holds for every row, and a caller that
+// wants the occurrences overlapping a window from..to adds
+// "last_active_at >= from". An older occurrence than the one described
+// cannot overlap the window when this one does not: it ended earlier.
+//
+// An occurrence is the rows from an open to the next close; opens with
+// no close between them are one occurrence. A close stamped with the
+// very time of an open is taken to end it, the way alert_state does
+// not count such an open as after the close. An anomaly whose opened
+// rows have all aged out of the ledger is taken to have opened at its
+// oldest row, as in alert_state.
+//
+// It reads the anomalies' rows of the whole ledger, heartbeats
+// included (the condition's text at the time is in them), not the
+// aggregate alert_state reads: that is one row every five minutes per
+// open anomaly, kept 90 days, and only for the lists that ask about a
+// past window.
+//
+// to is written into the text as epoch milliseconds, since it is used
+// in several places and is a number this code made. Each step that
+// needs the result of the one before is a subquery of its own, and the
+// names follow AlertStateCTE's rule: a_* inside, the column names only
+// in the outermost SELECT.
+func anomalyEpisodesCTE(to time.Time) string {
+	asOf := fmt.Sprintf("fromUnixTimestamp64Milli(toInt64(%d), 'UTC')", to.UnixMilli())
+	const epoch = "toDateTime64(0, 3, 'UTC')"
+	return `anomaly_episodes AS (
+    SELECT
+        cityHash64(concat(a_owner, '|', scope, '|', group_key))            AS id,
+        a_owner                                                            AS owner,
+        a_rule_id                                                          AS rule_id,
+        if(a_engine_rows > 0, a_engine_severity, a_latest_severity)        AS severity,
+        multiIf(a_end_ts > ` + epoch + `, 'closed',
+                a_ack_ts > a_newest_open_ts, 'acknowledged', 'opened')     AS state,
+        scope,
+        group_key,
+        if(a_engine_rows > 0, a_engine_title, a_latest_title)              AS title,
+        if(a_engine_rows > 0, a_engine_body, a_latest_body)                AS body,
+        if(a_engine_rows > 0, a_engine_runbook, a_latest_runbook)          AS runbook,
+        multiIf(a_end_ts > ` + epoch + `, a_end_actor,
+                a_ack_ts > a_newest_open_ts, a_ack_actor, 'engine')        AS actor,
+        a_open_ts                                                          AS opened_at,
+        arraySort(arrayFilter(x -> x > a_prev_close_ts, a_open_tss))[1]    AS first_opened_at,
+        if(a_end_ts > ` + epoch + `, a_end_ts, a_last_ts)                  AS last_active_at,
+        if(a_engine_rows > 0, a_engine_labels, a_latest_labels)            AS labels,
+        a_end_ts                                                           AS last_transition_at
+    FROM (
+        SELECT
+            *,
+            tupleElement(a_end, 1) AS a_end_ts,
+            tupleElement(a_end, 2) AS a_end_actor
+        FROM (
+            SELECT
+                *,
+                tupleElement(arrayReverseSort(arrayFilter(x -> tupleElement(x, 1) < a_open_ts, a_closes))[1], 1) AS a_prev_close_ts,
+                arraySort(arrayFilter(x -> tupleElement(x, 1) >= a_open_ts, a_closes))[1]                        AS a_end
+            FROM (
+                SELECT
+                    *,
+                    arrayReverseSort(arrayFilter(x -> x <= ` + asOf + `, a_open_tss))[1] AS a_open_ts
+                FROM (
+                    SELECT
+                        a_owner,
+                        scope,
+                        group_key,
+                        argMaxIf(toString(rule_id), ts, rule_id != '')                          AS a_rule_id,
+                        if(countIf(state = 'opened') > 0,
+                           groupArrayIf(ts, state = 'opened'), [min(ts)])                       AS a_open_tss,
+                        maxIf(ts, state = 'opened')                                             AS a_newest_open_ts,
+                        groupArrayIf((ts, actor), state = 'closed')                             AS a_closes,
+                        maxIf(ts, state = 'acknowledged')                                       AS a_ack_ts,
+                        argMaxIf(actor, ts, state = 'acknowledged')                             AS a_ack_actor,
+                        countIf(actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `)  AS a_engine_rows,
+                        argMaxIf(toString(severity), ts,
+                                 actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `) AS a_engine_severity,
+                        argMaxIf(title, ts,
+                                 actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `) AS a_engine_title,
+                        argMaxIf(body, ts,
+                                 actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `) AS a_engine_body,
+                        argMaxIf(runbook, ts,
+                                 actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `) AS a_engine_runbook,
+                        argMaxIf(labels, ts,
+                                 actor = 'engine' AND state != 'closed' AND ts <= ` + asOf + `) AS a_engine_labels,
+                        argMax(toString(severity), ts)                                          AS a_latest_severity,
+                        argMax(title, ts)                                                       AS a_latest_title,
+                        argMax(body, ts)                                                        AS a_latest_body,
+                        argMax(runbook, ts)                                                     AS a_latest_runbook,
+                        argMax(labels, ts)                                                      AS a_latest_labels,
+                        max(ts)                                                                 AS a_last_ts
+                    FROM (
+                        SELECT
+                            ` + AlertOwnerExpr + ` AS a_owner,
+                            scope, group_key, ts, rule_id, state, actor,
+                            severity, title, body, runbook, labels
+                        FROM alert_events
+                        WHERE ` + SQLAnomalyOwner(AlertOwnerExpr, "rule_id") + `
+                    )
+                    GROUP BY a_owner, scope, group_key
+                    HAVING countIf(actor = 'engine') > 0
+                )
+            )
+            WHERE a_open_ts > ` + epoch + `
+        )
+    )
+)`
+}
+
+// anomalyWhere is the part of QueryAnomalies' WHERE that the query
+// chooses: the window and the two address filters, each starting with
+// AND, and the arguments they bind, in order. For an explicit window
+// it is written for anomaly_episodes (anomalyEpisodesCTE), which
+// already holds only what had opened by the window's end, so the
+// overlap is the one comparison with its start.
+//
+// A label is text a rule wrote. It is parsed leniently, so one that is
+// not an address compares as '::' instead of failing the query, and
+// parsing lets "192.0.2.1" match "::ffff:192.0.2.1". The filter value
+// is an address already, so the strict parser takes it. The label must
+// also be present, and a filter of '::' itself matches nothing: an
+// absent label, or one that is not an address, parses to '::' too.
+func anomalyWhere(aq AnomalyQuery) (string, []any) {
+	var (
+		cond string
+		args []any
+	)
+	if aq.explicit() {
+		// Bound as epoch milliseconds: clickhouse-go binds a time.Time
+		// to whole seconds.
+		cond += `
+  AND last_active_at >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')`
+		args = append(args, aq.From.UnixMilli())
+	} else {
+		hours := aq.Hours
+		if hours == 0 {
+			hours = AnomaliesDefaultHours
+		}
+		// hours is a bounded integer, written into the text: an INTERVAL
+		// takes no bound parameter. Nothing has opened after now, so the
+		// overlap with [now - hours, now] is this one comparison.
+		cond += fmt.Sprintf(`
+  AND last_active_at >= now() - INTERVAL %d HOUR`, clampInt(hours, 1, AnomaliesMaxHours))
+	}
+	if aq.Exporter == netip.IPv6Unspecified() || aq.Addr == netip.IPv6Unspecified() {
+		return cond + `
+  AND 0`, args
+	}
+	if aq.Exporter.IsValid() {
+		cond += `
+  AND labels['exporter'] != ''
+  AND toIPv6OrDefault(labels['exporter']) = toIPv6(?)`
+		args = append(args, filterAddrText(aq.Exporter))
+	}
+	if aq.Addr.IsValid() {
+		cond += `
+  AND ((labels['src_addr'] != '' AND toIPv6OrDefault(labels['src_addr']) = toIPv6(?))
+    OR (labels['dst_addr'] != '' AND toIPv6OrDefault(labels['dst_addr']) = toIPv6(?)))`
+		text := filterAddrText(aq.Addr)
+		args = append(args, text, text)
+	}
+	return cond, args
+}
+
+// filterAddrText is an address as the label filters bind it: without a
+// zone, an IPv4-mapped one as plain IPv4.
+func filterAddrText(a netip.Addr) string {
+	return a.Unmap().WithZone("").String()
 }
 
 // newAnomaly derives the list's two extra fields from an alert's state.
@@ -460,20 +689,71 @@ func clampInt(v, lo, hi int) int {
 // or "" when none is known (or the lookup fails: enrichment is
 // best-effort).
 func exporterSysName(ctx context.Context, conn driver.Conn, ip string) string {
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return ""
+	return exporterSysNames(ctx, conn, []string{ip})[ip]
+}
+
+// exporterSysNames returns the newest SNMP sys_name of each exporter
+// in labels that has one, in a single query. labels are "exporter"
+// labels as rules wrote them; the map is keyed by the label text, so
+// two spellings of one address both find the name. A label that is not
+// an address has no entry, and neither has any when the lookup fails:
+// enrichment is best-effort.
+func exporterSysNames(ctx context.Context, conn driver.Conn, labels []string) map[string]string {
+	byAddr := sysNameLookup(labels)
+	if len(byAddr) == 0 {
+		return nil
 	}
-	const qn = `
-SELECT argMax(sys_name, polled_at)
+	args := make([]any, 0, len(byAddr))
+	for addr := range byAddr {
+		args = append(args, addr.String())
+	}
+	q := `
+SELECT IPv6NumToString(exporter) AS name_exporter, argMax(sys_name, polled_at) AS name_newest
 FROM device_inventory
-WHERE polled_at >= now() - INTERVAL 7 DAY AND exporter = ?
+WHERE polled_at >= now() - INTERVAL 7 DAY
+  AND exporter IN (` + strings.TrimSuffix(strings.Repeat("toIPv6(?), ", len(args)), ", ") + `)
 GROUP BY exporter`
-	var n string
-	if err := conn.QueryRow(ctx, qn, toIPv6(addr)).Scan(&n); err != nil {
-		return ""
+	rows, err := conn.Query(ctx, q, args...)
+	if err != nil {
+		return nil
 	}
-	return n
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]string, len(labels))
+	for rows.Next() {
+		var raw, name string
+		if err := rows.Scan(&raw, &name); err != nil {
+			return out
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || name == "" {
+			continue
+		}
+		for _, label := range byAddr[netip.AddrFrom16(addr.As16())] {
+			out[label] = name
+		}
+	}
+	return out
+}
+
+// sysNameLookup groups exporter labels by the address they name, in
+// the form the exporter column holds (IPv4 mapped into IPv6, no zone),
+// each label once. Labels that are not addresses are left out.
+func sysNameLookup(labels []string) map[netip.Addr][]string {
+	out := make(map[netip.Addr][]string, len(labels))
+	seen := make(map[string]struct{}, len(labels))
+	for _, label := range labels {
+		if _, dup := seen[label]; dup {
+			continue
+		}
+		seen[label] = struct{}{}
+		addr, err := netip.ParseAddr(label)
+		if err != nil {
+			continue
+		}
+		key := netip.AddrFrom16(addr.As16())
+		out[key] = append(out[key], label)
+	}
+	return out
 }
 
 // scopeDisplay replaces the IP in the scope text with "name · ip" when
