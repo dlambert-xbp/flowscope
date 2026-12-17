@@ -23,6 +23,7 @@ import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
 import { devicesHref } from './lib/fleet'
 import { searchArrival } from './lib/search'
+import { topologyHref, type TraceQuery } from './lib/topology'
 import { GlobalSearch } from './components/GlobalSearch'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 import { Brand } from './components/ui/Brand'
@@ -119,6 +120,17 @@ export function App() {
     },
     [openDevices],
   )
+  // openTopologyTrace takes a flow from a drill-down drawer to Devices
+  // → Topology → Trace. The drawer may be on the Devices tab already
+  // (a device's Flows sub-tab), so the change of address is announced
+  // the same way.
+  const openTopologyTrace = useCallback(
+    (q: TraceQuery) => {
+      openDevices(topologyHref({ view: 'trace', trace: q }))
+      window.dispatchEvent(searchArrival())
+    },
+    [openDevices],
+  )
   const searchInvestigate = useCallback(
     (chips: Filter[]) => {
       navigateToFlowsInvestigate(chips)
@@ -170,13 +182,14 @@ export function App() {
             <Overview range={tr.range} rangeKey={tr.queryKey} onOpenDevices={openDevices} />
           )}
           {tab === 'flows' && (
-            <Flows range={tr.range} rangeKey={tr.queryKey} />
+            <Flows range={tr.range} rangeKey={tr.queryKey} onTrace={openTopologyTrace} />
           )}
           {tab === 'devices' && (
             <Devices
               range={tr.range}
               rangeKey={tr.queryKey}
               onInvestigate={navigateToFlowsInvestigate}
+              onTrace={openTopologyTrace}
             />
           )}
           {tab === 'alerts' && <Alerts />}

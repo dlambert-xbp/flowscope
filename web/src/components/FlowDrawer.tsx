@@ -14,6 +14,7 @@ import { useTheme } from '../theme'
 import { ServiceLabel } from './ServiceLabel'
 import { Hostname } from './Hostname'
 import { type Filter } from '../filters'
+import { traceFromFilters, type TraceQuery } from '../lib/topology'
 
 // FlowDrillDown describes the thing the operator clicked. The drawer
 // renders a chart + a record table narrowed by these filters, on top
@@ -36,11 +37,16 @@ export function FlowDrawer({
   pageFilters,
   range,
   onClose,
+  onTrace,
 }: {
   drill: FlowDrillDown | null
   pageFilters: URLSearchParams
   range: TimeRangeArg
   onClose: () => void
+  // onTrace opens Devices → Topology → Trace for the drill's flow.
+  // The button is offered only when the drill names both a source and
+  // a destination address.
+  onTrace?: (q: TraceQuery) => void
 }) {
   const [tab, setTab] = useState<Tab>('chart')
   // Reset to the chart tab whenever the drill target changes — the
@@ -88,7 +94,7 @@ export function FlowDrawer({
         className="absolute inset-0 bg-ink/60 backdrop-blur-[2px] cursor-default"
       />
       <aside className="absolute right-0 top-0 h-full w-full max-w-[820px] bg-ink border-l border-line flex flex-col shadow-2xl">
-        <DrawerHeader drill={drill} onClose={onClose} />
+        <DrawerHeader drill={drill} onClose={onClose} onTrace={onTrace} />
         <DrawerTabs tab={tab} onChange={setTab} />
         <div className="flex-1 overflow-auto">
           {tab === 'chart' && <ChartTab filters={merged} range={range} />}
@@ -109,10 +115,15 @@ function mergeFilters(page: URLSearchParams, drill: Filter[]): URLSearchParams {
 function DrawerHeader({
   drill,
   onClose,
+  onTrace,
 }: {
   drill: FlowDrillDown
   onClose: () => void
+  onTrace?: (q: TraceQuery) => void
 }) {
+  // Only the drill's own filters: a trace asks every device, so the
+  // page's exporter or interface filter has no part in it.
+  const trace = onTrace ? traceFromFilters(drill.filters) : null
   return (
     <header className="flex items-start gap-3 px-5 py-4 border-b border-line bg-surface">
       <div className="min-w-0 flex-1">
@@ -138,6 +149,21 @@ function DrawerHeader({
           ))}
         </div>
       </div>
+      {trace && onTrace && (
+        <button
+          type="button"
+          data-testid="flow-drawer-trace"
+          title="Which devices reported this flow, in path order (Devices → Topology → Trace)"
+          onClick={() => {
+            // The drawer closes in the same render that the tab changes.
+            onClose()
+            onTrace(trace)
+          }}
+          className="font-mono text-[11px] px-2 py-1 border border-line text-dim hover:border-accent hover:text-text whitespace-nowrap"
+        >
+          Trace across devices →
+        </button>
+      )}
       <button
         type="button"
         onClick={onClose}

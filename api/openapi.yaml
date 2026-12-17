@@ -3368,7 +3368,25 @@ paths:
     get:
       operationId: getTopology
       tags: [topology]
-      summary: "The discovered neighbour graph (nodes and edges); cached for about 30 seconds."
+      summary: "The neighbour graph: devices, the not-monitored neighbours they see, and one edge per physical link. Cached for about 30 seconds."
+      description: |
+        Built from each device's newest LLDP/CDP walk only, so a link that
+        was unplugged is gone after the device's next walk.
+
+        Nodes are the devices the Devices list shows (heard from, or walked
+        by SNMP in the last 7 days) whether or not they have a link, plus a
+        `chassis:<id>` node with `discovered: true` for every neighbour that
+        is not one of them. A hidden sender (forgotten, ignored, or pending
+        approval) is never a device node: a neighbour that turns out to be
+        one is a `chassis:` node.
+
+        Edges are one per pair of ports, so two cables between the same two
+        devices are two edges. `source` is the smaller node id. An ifindex
+        is 0 when the port could not be tied to a walked interface (the far
+        end is not monitored, or its port id matched none of its interface
+        names).
+
+        The whole graph is returned; the caller chooses what to draw.
       x-flowscope-scope: read
       responses:
         "200":
@@ -3383,6 +3401,115 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+  /api/topology/trace:
+    get:
+      operationId: getTopologyTrace
+      tags: [topology]
+      summary: "Which devices carried a conversation, in path order, each with its own byte and packet counts."
+      description: |
+        For a source and destination address (optionally a protocol and
+        ports) and a time range, returns every device that reported the
+        conversation, per pair of in and out interfaces, and chains the
+        devices into path order by following the links of `/api/topology`:
+        a device's out interface leads to a neighbour, a device's in
+        interface leads back to one.
+
+        Both directions are always returned, `forward` (src to dst) first.
+        A port filter is applied swapped to the reverse direction.
+
+        How to read it:
+
+        - `bytes`, `packets` and `flows` are each device's own figures and
+          are never summed across devices: every device on the path counts
+          the same traffic again.
+        - sFlow figures are estimates scaled by the sampling rate, and a
+          sampled device may have seen none of a small stream. Such a device
+          appears as a `no_flows_seen` hop when a neighbour's interface
+          points at it, and not at all otherwise.
+        - A neighbour that is not a monitored device is a `not_monitored`
+          hop. One silent hop between two reporting devices is bridged; two
+          or more in a row split the path into separate `segment`s and
+          `ordering` is `partial`.
+        - A link is `confirmed` when both devices agree on it and `inferred`
+          when only one end's interface says so.
+        - A flow whose addresses or ports are translated on the way (NAT)
+          does not match on the far side of the translation. This is not
+          detected: the path simply ends there.
+        - Hidden senders (forgotten, ignored, pending approval) are not
+          devices, so they are not hops.
+        - With no neighbour data, or when no reported interface is on a
+          known link, `ordering` is `none` and the devices are listed by
+          bytes.
+
+        Parameters are strict: a missing or unparseable address, a proto or
+        port that is present but out of range, a `from` without a `to`, or
+        an unparseable `from`, `to` or `window` is a 400, never ignored.
+
+        Cost and bounds: the trace reads raw flows. The time range prunes
+        partitions and the leading key column, but the addresses sit behind
+        the exporter in the key and ports and protocol are not indexed, so
+        the cost is roughly proportional to the number of flow rows in the
+        range. A range longer than `max_window_seconds` (6 hours) is cut to
+        its newest 6 hours and the response says so (`clamped`, with the
+        `from` and `to` actually read). The query may run for 20 seconds,
+        then answers 504. At most 2000 (device, direction, interface pair)
+        groups are returned, largest by bytes; `truncated` says when some
+        were left out. Results are not cached.
+      x-flowscope-scope: read
+      parameters:
+        - name: src_addr
+          in: query
+          required: true
+          description: Source address of the conversation (IPv4 or IPv6).
+          schema:
+            type: string
+        - name: dst_addr
+          in: query
+          required: true
+          description: Destination address of the conversation (IPv4 or IPv6).
+          schema:
+            type: string
+        - name: proto
+          in: query
+          description: IP protocol number. Omit for any.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 255
+        - name: src_port
+          in: query
+          description: "Source port in the forward direction. Omit for any."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        - name: dst_port
+          in: query
+          description: "Destination port in the forward direction. Omit for any."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: "The path in each direction. For this operation the default window is 1h, and window, from and to are strict (see the description)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopologyTraceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
   /auth/callback:
     get:
       operationId: authCallback
@@ -3869,6 +3996,12 @@ components:
             $ref: "#/components/schemas/Error"
     BadGateway:
       description: "An upstream the api called (ingest, the OIDC provider) failed."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GatewayTimeout:
+      description: "The query ran past its time limit. Ask for less: a shorter time range."
       content:
         application/json:
           schema:
@@ -5751,23 +5884,43 @@ components:
           format: int64
     TopologyEdge:
       type: object
+      description: "One physical link: a pair of ports."
       x-go-type: internal/store.TopologyEdge
-      required: [id, source, target, source_port, target_port, discovery_proto, last_seen]
+      required: [id, source, target, source_port, target_port, source_ifindex, target_ifindex, both_ends, discovery_proto, last_seen]
       properties:
         id:
           type: string
+          description: "<source>|<source_ifindex>|<target>|<target_ifindex>"
         source:
           type: string
+          description: "Node id; the smaller of the two."
         target:
           type: string
         source_port:
           type: string
+          description: "Display name of the port on source: its interface name, or the port id its neighbour advertised. Empty when unknown."
         target_port:
           type: string
+        source_ifindex:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "ifindex of the port on source; 0 when it could not be tied to a walked interface."
+        target_ifindex:
+          type: integer
+          format: int64
+          minimum: 0
+        both_ends:
+          type: boolean
+          description: Both devices reported this link.
         discovery_proto:
           type: string
+          enum: [lldp, cdp]
+          description: "lldp when both protocols describe the link."
         last_seen:
           type: string
+          format: date-time
+          description: "The newer of the two ends' walks."
     TopologyNode:
       type: object
       x-go-type: internal/store.TopologyNode
@@ -5775,37 +5928,233 @@ components:
       properties:
         id:
           type: string
+          description: "The device's address, or chassis:<id> for a neighbour that is not a monitored device."
         label:
           type: string
         address:
           type: string
+          description: "For a chassis node, the management address its neighbour reported, or empty."
         sys_descr:
           type: string
         sys_location:
           type: string
         capabilities:
           type: array
+          description: "What the node's neighbours report it as (bridge, router, ...), sorted."
           items:
             type: string
         discovered:
           type: boolean
+          description: "true = named by a neighbour but not a monitored device."
         reachable:
           type: boolean
+          description: "Heard from in the last 5 minutes. Always false for a chassis node."
         last_seen:
           type: string
+          description: "RFC 3339 time the device was last heard from; empty when never."
     TopologyResponse:
       type: object
       x-go-type: internal/store.TopologyResponse
-      required: [nodes, edges]
+      required: [nodes, edges, generated_at]
       properties:
         nodes:
           type: array
+          description: Sorted by id.
           items:
             $ref: "#/components/schemas/TopologyNode"
         edges:
           type: array
+          description: "Sorted by source, target, source_ifindex, target_ifindex."
           items:
             $ref: "#/components/schemas/TopologyEdge"
+        generated_at:
+          type: string
+          format: date-time
+          description: "Server time the graph was built, to judge how old an edge's last_seen is without the browser's clock."
+    TopologyTraceResponse:
+      type: object
+      x-go-type: internal/store.TopologyTraceResponse
+      required: [from, to, clamped, max_window_seconds, truncated, generated_at, directions]
+      properties:
+        from:
+          type: string
+          format: date-time
+          description: Start of the range actually read.
+        to:
+          type: string
+          format: date-time
+          description: End of the range actually read.
+        clamped:
+          type: boolean
+          description: "The requested range was longer than max_window_seconds; only its newest part was read."
+        max_window_seconds:
+          type: integer
+          description: "The longest range a trace reads: 21600."
+        truncated:
+          type: boolean
+          description: "The conversation had more than 2000 (device, direction, interface pair) groups; the smallest by bytes were left out."
+        generated_at:
+          type: string
+          format: date-time
+        directions:
+          type: array
+          description: "Always two: forward, then reverse."
+          items:
+            $ref: "#/components/schemas/TraceDirection"
+    TraceDirection:
+      type: object
+      x-go-type: internal/store.TraceDirection
+      required: [direction, src_addr, dst_addr, ordering, ordering_reason, loop, hops, links]
+      properties:
+        direction:
+          type: string
+          enum: [forward, reverse]
+        src_addr:
+          type: string
+          description: The source address matched in this direction.
+        dst_addr:
+          type: string
+        ordering:
+          type: string
+          enum: [full, partial, none]
+          description: "full: one chain holds every device that reported. partial: more than one segment, or some device could not be placed. none: no hop could be joined to another."
+        ordering_reason:
+          type: string
+          enum: ["", no_neighbour_data, no_interface_match]
+          description: "Why ordering is none. no_neighbour_data: no device that reported has any link in the graph. no_interface_match: links exist, but no reported interface is on one. Empty otherwise."
+        loop:
+          type: boolean
+          description: "The steps form a cycle; the links marked back were left out of the ranking to break it."
+        hops:
+          type: array
+          description: "Placed hops by segment, rank, id; then the devices that reported but could not be placed (segment -1), largest by bytes first."
+          items:
+            $ref: "#/components/schemas/TraceHop"
+        links:
+          type: array
+          description: "One per ordered pair of hops, sorted by from, to."
+          items:
+            $ref: "#/components/schemas/TraceLink"
+    TraceHop:
+      type: object
+      x-go-type: internal/store.TraceHop
+      required: [id, exporter, label, kind, segment, rank, bytes, packets, flows, first_seen, last_seen, sampling_rate_min, sampling_rate_max, interfaces]
+      properties:
+        id:
+          type: string
+          description: "The /api/topology node id: a device address or chassis:<id>."
+        exporter:
+          type: string
+          description: "The device's address; empty for a not_monitored hop."
+        label:
+          type: string
+        kind:
+          type: string
+          enum: [reported, no_flows_seen, not_monitored]
+          description: "reported: the device sent flows for the conversation. no_flows_seen: a monitored device a neighbour's interface points at that sent none (not exporting, or sampling missed the stream). not_monitored: a neighbour that is not a device here."
+        segment:
+          type: integer
+          description: "The connected piece of the path the hop is in, from 0; -1 when the device reported but could not be placed."
+        rank:
+          type: integer
+          description: "Position inside the segment, from 0; hops on equal-cost branches share a rank. -1 when not placed."
+        bytes:
+          type: integer
+          format: int64
+          description: "This device's own total; 0 for a gap hop. Never summed with another device's."
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+          description: Flow rows the device stored for the conversation.
+        first_seen:
+          type: string
+          description: "RFC 3339; empty for a gap hop."
+        last_seen:
+          type: string
+        sampling_rate_min:
+          type: integer
+          format: int64
+          description: "Smallest sampling rate applied to the device's rows; 0 = no rate applied (NetFlow / IPFIX, whose rate is not read)."
+        sampling_rate_max:
+          type: integer
+          format: int64
+        interfaces:
+          type: array
+          description: "One per (in, out) pair the device reported, largest by bytes first; empty for a gap hop."
+          items:
+            $ref: "#/components/schemas/TraceHopInterface"
+    TraceHopInterface:
+      type: object
+      x-go-type: internal/store.TraceHopInterface
+      required: [in_ifindex, out_ifindex, in_name, out_name, bytes, packets, flows, first_seen, last_seen, sampling_rate_min, sampling_rate_max]
+      properties:
+        in_ifindex:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "0 = not known: the device sent 0 or sFlow's unknown value, or a number that is none of its walked interfaces."
+        out_ifindex:
+          type: integer
+          format: int64
+          minimum: 0
+        in_name:
+          type: string
+          description: "The interface's name; empty when unknown or not walked."
+        out_name:
+          type: string
+        bytes:
+          type: integer
+          format: int64
+        packets:
+          type: integer
+          format: int64
+        flows:
+          type: integer
+          format: int64
+        first_seen:
+          type: string
+          format: date-time
+        last_seen:
+          type: string
+          format: date-time
+        sampling_rate_min:
+          type: integer
+          format: int64
+        sampling_rate_max:
+          type: integer
+          format: int64
+    TraceLink:
+      type: object
+      description: "One step of the path, from one hop to the next."
+      x-go-type: internal/store.TraceLink
+      required: [from, to, state, edge_ids, from_port, to_port, back]
+      properties:
+        from:
+          type: string
+          description: Hop id the traffic leaves.
+        to:
+          type: string
+          description: Hop id the traffic enters.
+        state:
+          type: string
+          enum: [confirmed, inferred]
+          description: "confirmed: the sender's out interface and the receiver's in interface are the two ends of one link. inferred: only one end says so."
+        edge_ids:
+          type: array
+          description: "The /api/topology edge ids this step uses; several for a port-channel."
+          items:
+            type: string
+        from_port:
+          type: string
+          description: "Port names on the from hop, joined with ', '; empty when unknown."
+        to_port:
+          type: string
+        back:
+          type: boolean
+          description: "true for a step left out of the ranking to break a loop."
     Webhook:
       type: object
       x-go-type: internal/settings.Webhook

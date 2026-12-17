@@ -92,67 +92,192 @@ ORDER BY local_ifindex, discovery_proto, remote_chassis_id`
 }
 
 // TopologyNode is one device on the network graph. Discovered = true
-// means the device was named in someone else's LLDP/CDP table but
-// FlowScope hasn't walked it (no SNMP credentials, not in flows yet,
-// or simply unreachable). Reachable distinguishes a recently-seen
-// exporter from a stale one — anything older than 5 min reads as
-// "offline" in the UI.
+// means the device was named in someone else's LLDP/CDP table but is
+// not a device here: nothing was heard from it and SNMP has not walked
+// it, or it is a hidden sender (SQLHiddenExporters). Reachable is true
+// when the device was heard from in the last 5 minutes.
 type TopologyNode struct {
-	ID            string   `json:"id"`
-	Label         string   `json:"label"`
-	Address       string   `json:"address"`      // canonical IP; empty for discovered-only nodes that haven't been mapped
-	SysDescr      string   `json:"sys_descr"`
-	SysLocation   string   `json:"sys_location"` // device_inventory.sys_location; empty for discovered-only nodes and devices we haven't walked. The UI groups nodes by this value in "site" scope.
-	Capabilities  []string `json:"capabilities"` // ["bridge","router"] etc., empty when unknown
-	Discovered    bool     `json:"discovered"`   // true = not actively monitored
-	Reachable     bool     `json:"reachable"`    // last_seen_at < 5min ago
-	LastSeen      string   `json:"last_seen"`    // RFC3339; empty when never seen
+	ID           string   `json:"id"`
+	Label        string   `json:"label"`
+	Address      string   `json:"address"` // canonical IP; for a discovered-only node the management address its neighbour reported, or empty
+	SysDescr     string   `json:"sys_descr"`
+	SysLocation  string   `json:"sys_location"` // device_inventory.sys_location; empty for discovered-only nodes and devices SNMP has not walked
+	Capabilities []string `json:"capabilities"` // what its neighbours report ("bridge", "router", ...), sorted; empty when unknown
+	Discovered   bool     `json:"discovered"`   // true = not a monitored device
+	Reachable    bool     `json:"reachable"`    // heard from in the last 5 minutes; always false for a discovered-only node
+	LastSeen     string   `json:"last_seen"`    // RFC3339; empty when never heard from
 }
 
-// TopologyEdge is one link between two devices. The (Source, Target)
-// pair is canonicalised by lexicographically sorting the two endpoint
-// IDs at compute time so a bidirectional A↔B link collapses to a
-// single edge. SourcePort + TargetPort identify the local interfaces
-// at each end, with one side typically known precisely (the local
-// exporter's ifIndex + name) and the other carrying the chassis-ID-
-// keyed RemotePortID from the TLV.
+// TopologyEdge is one physical link: a pair of ports. Two devices
+// joined by two cables have two edges. Source is the smaller of the two
+// node IDs, so a link both ends reported is one edge, not two.
+//
+// An ifindex is 0 when the port could not be tied to a walked
+// interface: the far end is not a monitored device, or its port ID
+// matched none of its interface names.
 type TopologyEdge struct {
-	ID             string `json:"id"`
+	ID             string `json:"id"` // "<source>|<source_ifindex>|<target>|<target_ifindex>"
 	Source         string `json:"source"`
 	Target         string `json:"target"`
 	SourcePort     string `json:"source_port"`
 	TargetPort     string `json:"target_port"`
+	SourceIfIndex  uint32 `json:"source_ifindex"`
+	TargetIfIndex  uint32 `json:"target_ifindex"`
+	BothEnds       bool   `json:"both_ends"` // both devices reported this link
 	DiscoveryProto string `json:"discovery_proto"`
 	LastSeen       string `json:"last_seen"`
 }
 
-// TopologyResponse is what /api/topology returns. The shape is
-// designed for direct consumption by react-flow on the SPA side —
-// nodes / edges keyed identically to the prop names.
+// TopologyResponse is what /api/topology returns. GeneratedAt is the
+// server's time when the graph was built, so a client can judge how old
+// a link's last_seen is without trusting the browser's clock.
 type TopologyResponse struct {
-	Nodes []TopologyNode `json:"nodes"`
-	Edges []TopologyEdge `json:"edges"`
+	Nodes       []TopologyNode `json:"nodes"`
+	Edges       []TopologyEdge `json:"edges"`
+	GeneratedAt string         `json:"generated_at"`
 }
 
-// QueryTopology builds the full graph. Joins lldp_neighbors against
-// device_inventory (for known-device enrichment) and exporter_health
-// (for reachability). Returns a deduplicated bidirectional graph.
+// topologyReachableWithin is how recently a device must have been heard
+// from to read as reachable.
+const topologyReachableWithin = 5 * time.Minute
+
+// portKey names one interface of one device.
+type portKey struct {
+	exporter string
+	ifIndex  uint32
+}
+
+// TopologySnapshot is the graph plus the lookups the flow-path trace
+// needs to follow it. It is the single definition of which ports are
+// joined: /api/topology serves Response and BuildTrace chains hops over
+// the same edges, so the map and a trace cannot disagree about a link.
 //
-// Bidirectional dedup: a single edge in the response represents the
-// physical link, not the direction. When both ends ran LLDP and
-// reported each other, two rows describe the same cable. We collapse
-// them by sorting the (source, target) IDs lexicographically and
-// keying the edge by the sorted pair plus a per-end port disambiguator.
-// First row wins; the second is dropped.
-//
-// Unknown remotes: anything in lldp_neighbors whose chassis can't be
-// mapped to a known exporter (no inventory join hit, no management
-// IP that matches) lands as a Discovered=true node with a synthetic
-// "chassis:<id>" ID so the operator can still see "I'm peering with
-// something I don't own".
+// It is built once and never modified after LoadTopology returns; the
+// api shares one pointer between requests without a lock.
+type TopologySnapshot struct {
+	Response TopologyResponse
+
+	// edgesByPort lists, per port with a known ifindex, the indexes
+	// into Response.Edges of the links on it.
+	edgesByPort map[portKey][]int
+	// hasEdges holds the nodes that have at least one link.
+	hasEdges map[string]bool
+	// lagOf is a member port's port-channel; membersOf is the reverse.
+	lagOf     map[portKey]uint32
+	membersOf map[portKey][]uint32
+	// ifName holds every walked interface, its name possibly empty.
+	// hasIfaces holds the devices that have any walked interface.
+	ifName    map[portKey]string
+	hasIfaces map[string]bool
+	// nodeByID indexes Response.Nodes.
+	nodeByID map[string]int
+}
+
+// lldpRow is one lldp_neighbors row of a device's newest walk.
+type lldpRow struct {
+	localExporter string
+	localIfIndex  uint32
+	localPortName string
+	proto         string
+	chassisID     string
+	remoteSysName string
+	remoteSysDesc string
+	remotePortID  string
+	remoteCaps    string
+	remoteMgmt    string
+	lastSeen      time.Time
+}
+
+// devInfo is a device's newest device_inventory row.
+type devInfo struct {
+	sysName     string
+	sysDescr    string
+	sysLocation string
+}
+
+// ifaceRow is one walked interface: its name and, for a member port,
+// the ifindex of its port-channel (0 otherwise).
+type ifaceRow struct {
+	exporter string
+	ifIndex  uint32
+	descr    string
+	lag      uint32
+}
+
+// QueryTopology returns the graph alone. See LoadTopology.
 func QueryTopology(ctx context.Context, conn driver.Conn) (*TopologyResponse, error) {
-	// Pull every current neighbor row across all exporters.
-	const qn = `
+	snap, err := LoadTopology(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	return &snap.Response, nil
+}
+
+// LoadTopology reads what the graph is built from and builds it
+// (buildTopology has the rules). The devices are the ones the Devices
+// list shows: heard from, or walked by SNMP in the last 7 days, and not
+// hidden (SQLHiddenExporters). A hidden sender is never a node; a
+// neighbour that turns out to be one is drawn as a not-monitored
+// "chassis:" node, because the cable is real but the sender is not a
+// device.
+//
+// Only each device's newest neighbour walk counts, as in
+// QueryNeighbors: lldp_neighbors keeps a row for 30 days, so without
+// that a link unplugged weeks ago would still be drawn, and a trace
+// would follow it.
+//
+// Every read that fails fails the load. A graph missing its names, its
+// interfaces or its hidden set would look complete and be wrong.
+func LoadTopology(ctx context.Context, conn driver.Conn) (*TopologySnapshot, error) {
+	hidden, err := loadTopologyHidden(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := loadTopologyNeighbors(ctx, conn, hidden)
+	if err != nil {
+		return nil, err
+	}
+	devices, err := loadTopologyInventory(ctx, conn, hidden)
+	if err != nil {
+		return nil, err
+	}
+	ifaces, err := loadTopologyInterfaces(ctx, conn, hidden)
+	if err != nil {
+		return nil, err
+	}
+	seen, err := loadTopologyLastSeen(ctx, conn, hidden)
+	if err != nil {
+		return nil, err
+	}
+	return buildTopology(rows, devices, ifaces, seen, time.Now()), nil
+}
+
+func loadTopologyHidden(ctx context.Context, conn driver.Conn) (map[string]bool, error) {
+	rows, err := conn.Query(ctx, `SELECT DISTINCT IPv6NumToString(exporter) FROM (`+SQLHiddenExporters+`)`)
+	if err != nil {
+		return nil, fmt.Errorf("store: query topology hidden senders: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	hidden := map[string]bool{}
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err != nil {
+			return nil, fmt.Errorf("store: scan topology hidden sender: %w", err)
+		}
+		hidden[unmap4in6(ip)] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read topology hidden senders: %w", err)
+	}
+	return hidden, nil
+}
+
+func loadTopologyNeighbors(ctx context.Context, conn driver.Conn, hidden map[string]bool) ([]lldpRow, error) {
+	// The newest walk is taken among rows that have a port ID, for the
+	// reason QueryNeighbors gives. FINAL folds the copies of one key
+	// that have not merged yet; a neighbour that has gone keeps its
+	// older last_seen and is left out by the IN.
+	const q = `
 SELECT
     IPv6NumToString(local_exporter),
     local_ifindex, local_port_name,
@@ -160,29 +285,24 @@ SELECT
     remote_chassis_id, remote_sys_name, remote_sys_desc,
     remote_port_id, remote_capabilities, remote_management_addr,
     last_seen
-FROM lldp_neighbors FINAL`
-	rows, err := conn.Query(ctx, qn)
+FROM lldp_neighbors FINAL
+WHERE (local_exporter, last_seen) IN (
+    SELECT local_exporter, max(last_seen)
+    FROM lldp_neighbors
+    WHERE remote_port_id != '' AND last_seen >= now() - INTERVAL 7 DAY
+    GROUP BY local_exporter
+)`
+	rows, err := conn.Query(ctx, q)
 	if err != nil {
-		return nil, fmt.Errorf("store: query topology: %w", err)
+		return nil, fmt.Errorf("store: query topology neighbors: %w", err)
 	}
-	defer rows.Close()
-	type rowT struct {
-		localExporter      string
-		localIfIndex       uint32
-		localPortName      string
-		proto              string
-		chassisID          string
-		remoteSysName      string
-		remoteSysDesc      string
-		remotePortID       string
-		remoteCaps         string
-		remoteMgmt         string
-		lastSeen           time.Time
-	}
-	var raw []rowT
+	defer func() { _ = rows.Close() }()
+	var out []lldpRow
 	for rows.Next() {
-		var r rowT
-		var mgmt *netip.Addr
+		var (
+			r    lldpRow
+			mgmt *netip.Addr
+		)
 		if err := rows.Scan(
 			&r.localExporter,
 			&r.localIfIndex, &r.localPortName,
@@ -191,280 +311,510 @@ FROM lldp_neighbors FINAL`
 			&r.remotePortID, &r.remoteCaps, &mgmt,
 			&r.lastSeen,
 		); err != nil {
-			return nil, fmt.Errorf("store: scan topology row: %w", err)
+			return nil, fmt.Errorf("store: scan topology neighbor: %w", err)
 		}
 		r.localExporter = unmap4in6(r.localExporter)
+		if hidden[r.localExporter] {
+			continue
+		}
 		if mgmt != nil {
 			r.remoteMgmt = mgmt.Unmap().String()
 		}
-		raw = append(raw, r)
+		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("store: read topology neighbors: %w", err)
 	}
-
-	// Walked-device enrichment: sys_name + sys_descr + iface_count
-	// for every exporter we've walked. Lets us label nodes with the
-	// hostname instead of just an IP, and lets a "discovered-only"
-	// remote that happens to be a walked device map back to its
-	// canonical ID.
-	type devInfo struct {
-		sysName     string
-		sysDescr    string
-		sysLocation string
-	}
-	knownByIP := map[string]devInfo{}
-	knownBySysName := map[string]string{} // sys_name → IP
-	{
-		const q = `
-SELECT
-    IPv6NumToString(exporter),
-    argMax(sys_name, polled_at),
-    argMax(sys_descr, polled_at),
-    argMax(sys_location, polled_at)
-FROM device_inventory
-WHERE polled_at >= now() - INTERVAL 30 DAY
-GROUP BY exporter`
-		drows, derr := conn.Query(ctx, q)
-		if derr == nil {
-			for drows.Next() {
-				var ipStr, sn, sd, sl string
-				if err := drows.Scan(&ipStr, &sn, &sd, &sl); err == nil {
-					ipStr = unmap4in6(ipStr)
-					knownByIP[ipStr] = devInfo{sysName: sn, sysDescr: sd, sysLocation: sl}
-					if sn != "" {
-						knownBySysName[strings.ToLower(sn)] = ipStr
-					}
-				}
-			}
-			drows.Close()
-		}
-	}
-
-	// Reachability: a device is reachable if it has an
-	// exporter_health row newer than 5 minutes ago. Falls back to
-	// "unreachable" when there's no row at all (probably never sent
-	// flows; rendered greyed-out so operators notice).
-	reachable := map[string]bool{}
-	lastSeenByIP := map[string]time.Time{}
-	{
-		const q = `
-SELECT IPv6NumToString(exporter), max(ts)
-FROM exporter_health
-WHERE ts >= now() - INTERVAL 1 HOUR
-GROUP BY exporter`
-		hrows, herr := conn.Query(ctx, q)
-		if herr == nil {
-			cutoff := time.Now().Add(-5 * time.Minute)
-			for hrows.Next() {
-				var ipStr string
-				var ts time.Time
-				if err := hrows.Scan(&ipStr, &ts); err == nil {
-					ipStr = unmap4in6(ipStr)
-					lastSeenByIP[ipStr] = ts
-					if ts.After(cutoff) {
-						reachable[ipStr] = true
-					}
-				}
-			}
-			hrows.Close()
-		}
-	}
-
-	// resolveRemote returns the canonical node ID for the remote
-	// end of an edge, plus the node payload to register. Preference
-	// order: (1) management IP matches a known exporter, (2)
-	// sys_name matches a known exporter's hostname, (3) treat as
-	// discovered-only.
-	resolveRemote := func(chassisID, sysName, sysDesc, mgmtIP, caps string) (string, TopologyNode) {
-		// (1) management IP wins.
-		if mgmtIP != "" {
-			if dev, ok := knownByIP[mgmtIP]; ok {
-				return mgmtIP, TopologyNode{
-					ID:           mgmtIP,
-					Label:        firstNonEmpty(dev.sysName, mgmtIP),
-					Address:      mgmtIP,
-					SysDescr:     dev.sysDescr,
-					SysLocation:  dev.sysLocation,
-					Capabilities: splitCaps(caps),
-					Discovered:   false,
-				}
-			}
-		}
-		// (2) sys_name match.
-		if sysName != "" {
-			if ipStr, ok := knownBySysName[strings.ToLower(sysName)]; ok {
-				dev := knownByIP[ipStr]
-				return ipStr, TopologyNode{
-					ID:           ipStr,
-					Label:        firstNonEmpty(dev.sysName, ipStr),
-					Address:      ipStr,
-					SysDescr:     dev.sysDescr,
-					SysLocation:  dev.sysLocation,
-					Capabilities: splitCaps(caps),
-					Discovered:   false,
-				}
-			}
-		}
-		// (3) discovered-only. ID is the chassis ID so multiple
-		// neighbors of the same unknown device collapse correctly.
-		// SysLocation stays empty — we haven't walked the device, so
-		// no inventory row to source it from. The "site" scope filter
-		// on the SPA falls back to device scope when the selected
-		// node has no sys_location.
-		nodeID := "chassis:" + chassisID
-		label := sysName
-		if label == "" {
-			label = chassisID
-		}
-		return nodeID, TopologyNode{
-			ID:           nodeID,
-			Label:        label,
-			Address:      mgmtIP, // possibly empty; helps the UI explain "discovered with mgmt IP X but not walked"
-			SysDescr:     sysDesc,
-			Capabilities: splitCaps(caps),
-			Discovered:   true,
-		}
-	}
-
-	nodes := map[string]TopologyNode{}
-	addNode := func(n TopologyNode) {
-		if existing, ok := nodes[n.ID]; ok {
-			// Prefer the more enriched record. Known beats discovered.
-			if !existing.Discovered {
-				return
-			}
-		}
-		// Fill reachability + last_seen at registration time.
-		if n.Address != "" {
-			n.Reachable = reachable[n.Address]
-			if ts, ok := lastSeenByIP[n.Address]; ok {
-				n.LastSeen = ts.UTC().Format(time.RFC3339)
-			}
-		}
-		nodes[n.ID] = n
-	}
-
-	// Register every local exporter as a known node, even when its
-	// own neighbor walk returned zero rows. This way an isolated
-	// device still appears in the graph as a one-node island, which
-	// is what the operator expects.
-	for ip, dev := range knownByIP {
-		addNode(TopologyNode{
-			ID:          ip,
-			Label:       firstNonEmpty(dev.sysName, ip),
-			Address:     ip,
-			SysDescr:    dev.sysDescr,
-			SysLocation: dev.sysLocation,
-		})
-	}
-
-	type edgeKey struct {
-		a, b           string
-		aPort, bPort   string
-		proto          string
-	}
-	edges := map[edgeKey]TopologyEdge{}
-
-	for _, r := range raw {
-		// Local end: always a known device (we walked it).
-		localDev := knownByIP[r.localExporter]
-		addNode(TopologyNode{
-			ID:          r.localExporter,
-			Label:       firstNonEmpty(localDev.sysName, r.localExporter),
-			Address:     r.localExporter,
-			SysDescr:    localDev.sysDescr,
-			SysLocation: localDev.sysLocation,
-		})
-
-		remoteID, remoteNode := resolveRemote(r.chassisID, r.remoteSysName, r.remoteSysDesc, r.remoteMgmt, r.remoteCaps)
-		addNode(remoteNode)
-
-		// Canonicalise edge direction: smaller ID is "source".
-		src, srcPort := r.localExporter, fmt.Sprintf("%s (ifindex %d)", r.localPortName, r.localIfIndex)
-		dst, dstPort := remoteID, r.remotePortID
-		if src > dst {
-			src, dst = dst, src
-			srcPort, dstPort = dstPort, srcPort
-		}
-		// Strip ifindex annotation when the port name is empty —
-		// don't render "(ifindex 0)" garbage on edge labels.
-		srcPort = cleanPortLabel(srcPort, r.localPortName, r.localIfIndex)
-		dstPort = cleanPortLabel(dstPort, "", 0)
-
-		k := edgeKey{a: src, b: dst, aPort: srcPort, bPort: dstPort, proto: r.proto}
-		// Bidirectional dedup: also collapse the symmetric (a→b vs
-		// b→a) report where both sides ran LLDP. The canonical sort
-		// above already makes the two rows hash to the same a/b,
-		// but the port labels may differ (each side reports the
-		// other's port). To collapse those properly, key only on
-		// (a, b, proto) for the primary dedup, and pick a stable
-		// edge with both ports filled in if either side knows them.
-		stableKey := edgeKey{a: src, b: dst, proto: r.proto}
-		if existing, ok := edges[stableKey]; ok {
-			// Backfill missing ports if the second report fills them.
-			if existing.SourcePort == "" && srcPort != "" {
-				existing.SourcePort = srcPort
-				edges[stableKey] = existing
-			}
-			if existing.TargetPort == "" && dstPort != "" {
-				existing.TargetPort = dstPort
-				edges[stableKey] = existing
-			}
-			// Last-seen → max.
-			if r.lastSeen.After(parseRFC3339OrZero(existing.LastSeen)) {
-				existing.LastSeen = r.lastSeen.UTC().Format(time.RFC3339)
-				edges[stableKey] = existing
-			}
-			continue
-		}
-		_ = k
-		edges[stableKey] = TopologyEdge{
-			ID:             fmt.Sprintf("%s—%s/%s", src, dst, r.proto),
-			Source:         src,
-			Target:         dst,
-			SourcePort:     srcPort,
-			TargetPort:     dstPort,
-			DiscoveryProto: r.proto,
-			LastSeen:       r.lastSeen.UTC().Format(time.RFC3339),
-		}
-	}
-
-	// Flatten and stable-sort outputs so the response is deterministic
-	// across calls — easier for snapshot tests and avoids react-flow
-	// re-running layout on every refresh just because Go map ordering
-	// drifted.
-	out := &TopologyResponse{
-		Nodes: make([]TopologyNode, 0, len(nodes)),
-		Edges: make([]TopologyEdge, 0, len(edges)),
-	}
-	for _, n := range nodes {
-		out.Nodes = append(out.Nodes, n)
-	}
-	sort.Slice(out.Nodes, func(i, j int) bool { return out.Nodes[i].ID < out.Nodes[j].ID })
-	for _, e := range edges {
-		out.Edges = append(out.Edges, e)
-	}
-	sort.Slice(out.Edges, func(i, j int) bool {
-		if out.Edges[i].Source == out.Edges[j].Source {
-			return out.Edges[i].Target < out.Edges[j].Target
-		}
-		return out.Edges[i].Source < out.Edges[j].Source
-	})
 	return out, nil
 }
 
-// cleanPortLabel turns "(ifindex N)" garbage into either the bare
-// port name or just "ifindex N". Keeps edge labels readable when the
-// device hasn't yet been walked for its ifTable.
-func cleanPortLabel(label, name string, idx uint32) string {
-	if name != "" {
-		return name
+func loadTopologyInventory(ctx context.Context, conn driver.Conn, hidden map[string]bool) (map[string]devInfo, error) {
+	const q = `
+SELECT
+    IPv6NumToString(exporter),
+    argMax(sys_name, polled_at)     AS a_name,
+    argMax(sys_descr, polled_at)    AS a_descr,
+    argMax(sys_location, polled_at) AS a_location
+FROM device_inventory
+WHERE polled_at >= now() - INTERVAL 7 DAY
+GROUP BY exporter`
+	rows, err := conn.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: query topology inventory: %w", err)
 	}
-	if idx > 0 {
-		return fmt.Sprintf("ifindex %d", idx)
+	defer func() { _ = rows.Close() }()
+	out := map[string]devInfo{}
+	for rows.Next() {
+		var (
+			ip string
+			d  devInfo
+		)
+		if err := rows.Scan(&ip, &d.sysName, &d.sysDescr, &d.sysLocation); err != nil {
+			return nil, fmt.Errorf("store: scan topology inventory: %w", err)
+		}
+		ip = unmap4in6(ip)
+		if !hidden[ip] {
+			out[ip] = d
+		}
 	}
-	return label
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read topology inventory: %w", err)
+	}
+	return out, nil
+}
+
+func loadTopologyInterfaces(ctx context.Context, conn driver.Conn, hidden map[string]bool) ([]ifaceRow, error) {
+	const q = `
+SELECT
+    IPv6NumToString(exporter),
+    ifindex,
+    argMax(if_descr, polled_at)    AS a_descr,
+    argMax(lag_ifindex, polled_at) AS a_lag
+FROM device_snmp_interfaces_latest
+WHERE polled_at >= now() - INTERVAL 7 DAY
+GROUP BY exporter, ifindex`
+	rows, err := conn.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: query topology interfaces: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ifaceRow
+	for rows.Next() {
+		var r ifaceRow
+		if err := rows.Scan(&r.exporter, &r.ifIndex, &r.descr, &r.lag); err != nil {
+			return nil, fmt.Errorf("store: scan topology interface: %w", err)
+		}
+		r.exporter = unmap4in6(r.exporter)
+		if !hidden[r.exporter] {
+			out = append(out, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read topology interfaces: %w", err)
+	}
+	return out, nil
+}
+
+// loadTopologyLastSeen reads when each sender was last heard from.
+// exporter_last_seen rather than exporter_health: an sFlow device's
+// health rows are stored under the UDP source address, its data under
+// its agent address, so health would read such a device as silent.
+func loadTopologyLastSeen(ctx context.Context, conn driver.Conn, hidden map[string]bool) (map[string]time.Time, error) {
+	const q = `
+SELECT IPv6NumToString(exporter), max(last_seen) AS a_heard
+FROM exporter_last_seen
+GROUP BY exporter`
+	rows, err := conn.Query(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("store: query topology last seen: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var (
+			ip string
+			ts time.Time
+		)
+		if err := rows.Scan(&ip, &ts); err != nil {
+			return nil, fmt.Errorf("store: scan topology last seen: %w", err)
+		}
+		ip = unmap4in6(ip)
+		if !hidden[ip] {
+			out[ip] = ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: read topology last seen: %w", err)
+	}
+	return out, nil
+}
+
+// normPort is the form two port names are compared in.
+func normPort(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// buildTopology turns one read of the tables into the graph. It is
+// pure: the same input gives the same output, in the same order.
+// Hidden senders must already be absent from every argument.
+//
+// Nodes. Every device in devices or seen, and every device that
+// reported a neighbour, is a node whether or not it has a link. A
+// neighbour is tied to a device by the management address it
+// advertises, then by its system name (compared without case; a name
+// two devices share ties to neither). A neighbour tied to no device is
+// a "chassis:<id>" node with Discovered set.
+//
+// Edges. One per pair of ports. The reporting device's port is known by
+// ifindex. The far port is found by name: the far device's interface
+// whose if_descr, or whose own neighbour-walk port name, equals the
+// advertised port ID. Aliases and numbers are not tried, because they
+// are not unique and mean different things per vendor. When no name
+// matches, the far ifindex is 0.
+//
+//   - Both ends reporting the same pair of ports is one edge with
+//     BothEnds set.
+//   - An edge whose far port is unknown is dropped when another edge
+//     between the same two devices already uses its known port: it is
+//     the same cable, seen from the end whose port ID did not resolve.
+//   - When each device reports exactly one such unresolved link to the
+//     other, the two are the same cable and become one edge.
+//   - LLDP and CDP describing the same pair of ports is one edge,
+//     labelled lldp.
+//   - A device that sees itself on a port is not an edge.
+func buildTopology(rows []lldpRow, devices map[string]devInfo, ifaces []ifaceRow, seen map[string]time.Time, now time.Time) *TopologySnapshot {
+	snap := &TopologySnapshot{
+		edgesByPort: map[portKey][]int{},
+		hasEdges:    map[string]bool{},
+		lagOf:       map[portKey]uint32{},
+		membersOf:   map[portKey][]uint32{},
+		ifName:      map[portKey]string{},
+		hasIfaces:   map[string]bool{},
+		nodeByID:    map[string]int{},
+	}
+
+	// Map iteration and the caller's row order must not show in the
+	// result, so the rows are put in one order first.
+	rows = append([]lldpRow(nil), rows...)
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		switch {
+		case a.localExporter != b.localExporter:
+			return a.localExporter < b.localExporter
+		case a.localIfIndex != b.localIfIndex:
+			return a.localIfIndex < b.localIfIndex
+		case a.proto != b.proto:
+			// LLDP is the vendor-neutral one, so its rows lead and name
+			// a node both protocols describe.
+			if (a.proto == "lldp") != (b.proto == "lldp") {
+				return a.proto == "lldp"
+			}
+			return a.proto < b.proto
+		case a.chassisID != b.chassisID:
+			return a.chassisID < b.chassisID
+		default:
+			return a.remotePortID < b.remotePortID
+		}
+	})
+
+	// portByName maps a device's port name to its ifindex. 0 marks a
+	// name two of its ports share: it then identifies neither.
+	portByName := map[string]map[string]uint32{}
+	addPortName := func(exporter, name string, ifIndex uint32) {
+		name = normPort(name)
+		if name == "" || ifIndex == 0 {
+			return
+		}
+		m := portByName[exporter]
+		if m == nil {
+			m = map[string]uint32{}
+			portByName[exporter] = m
+		}
+		if prev, ok := m[name]; ok && prev != ifIndex {
+			m[name] = 0
+			return
+		}
+		m[name] = ifIndex
+	}
+	for _, r := range ifaces {
+		k := portKey{r.exporter, r.ifIndex}
+		snap.ifName[k] = r.descr
+		snap.hasIfaces[r.exporter] = true
+		addPortName(r.exporter, r.descr, r.ifIndex)
+		if r.lag != 0 && r.lag != r.ifIndex {
+			snap.lagOf[k] = r.lag
+			lk := portKey{r.exporter, r.lag}
+			snap.membersOf[lk] = append(snap.membersOf[lk], r.ifIndex)
+		}
+	}
+	for _, members := range snap.membersOf {
+		sort.Slice(members, func(i, j int) bool { return members[i] < members[j] })
+	}
+	for _, r := range rows {
+		addPortName(r.localExporter, r.localPortName, r.localIfIndex)
+	}
+
+	// The devices, and how a neighbour's advertisement leads to one.
+	known := map[string]bool{}
+	for ip := range devices {
+		known[ip] = true
+	}
+	for ip := range seen {
+		known[ip] = true
+	}
+	for _, r := range rows {
+		known[r.localExporter] = true
+	}
+	bySysName := map[string]string{} // "" marks a name two devices share
+	for ip, d := range devices {
+		name := strings.ToLower(strings.TrimSpace(d.sysName))
+		if name == "" {
+			continue
+		}
+		if prev, ok := bySysName[name]; ok && prev != ip {
+			bySysName[name] = ""
+			continue
+		}
+		bySysName[name] = ip
+	}
+
+	type nodeAgg struct {
+		node TopologyNode
+		caps map[string]bool
+	}
+	nodes := map[string]*nodeAgg{}
+	for ip := range known {
+		d := devices[ip]
+		n := TopologyNode{
+			ID:          ip,
+			Label:       firstNonEmpty(d.sysName, ip),
+			Address:     ip,
+			SysDescr:    d.sysDescr,
+			SysLocation: d.sysLocation,
+		}
+		if ts, ok := seen[ip]; ok {
+			n.LastSeen = ts.UTC().Format(time.RFC3339)
+			n.Reachable = now.Sub(ts) < topologyReachableWithin
+		}
+		nodes[ip] = &nodeAgg{node: n, caps: map[string]bool{}}
+	}
+
+	// remoteNode returns the node a row's neighbour is, adding a
+	// chassis node the first time one is named. "" means the row names
+	// nothing a node could be keyed on.
+	remoteNode := func(r lldpRow) string {
+		if r.remoteMgmt != "" && known[r.remoteMgmt] {
+			return r.remoteMgmt
+		}
+		if ip := bySysName[strings.ToLower(strings.TrimSpace(r.remoteSysName))]; ip != "" {
+			return ip
+		}
+		key := firstNonEmpty(r.chassisID, firstNonEmpty(r.remoteSysName, r.remoteMgmt))
+		if key == "" {
+			return ""
+		}
+		id := "chassis:" + key
+		agg := nodes[id]
+		if agg == nil {
+			agg = &nodeAgg{node: TopologyNode{ID: id, Discovered: true}, caps: map[string]bool{}}
+			nodes[id] = agg
+		}
+		// Several ports, or LLDP and CDP, can describe one chassis
+		// with different detail: keep the first of each that is set.
+		agg.node.Label = firstNonEmpty(agg.node.Label, r.remoteSysName)
+		agg.node.Address = firstNonEmpty(agg.node.Address, r.remoteMgmt)
+		agg.node.SysDescr = firstNonEmpty(agg.node.SysDescr, r.remoteSysDesc)
+		return id
+	}
+
+	type edgeKey struct {
+		a   string
+		aIf uint32
+		b   string
+		bIf uint32
+	}
+	type edgeAgg struct {
+		aPort, bPort string
+		// aSaid and bSaid record which end reported the link. A port
+		// name from the port's own device replaces one from the far
+		// end, which only relays what it was told.
+		aSaid, bSaid bool
+		proto        string
+		lastSeen     time.Time
+	}
+	edges := map[edgeKey]*edgeAgg{}
+	for _, r := range rows {
+		remote := remoteNode(r)
+		if remote == "" || remote == r.localExporter {
+			continue
+		}
+		for _, c := range splitCaps(r.remoteCaps) {
+			nodes[remote].caps[c] = true
+		}
+
+		localPort := firstNonEmpty(strings.TrimSpace(r.localPortName), snap.ifName[portKey{r.localExporter, r.localIfIndex}])
+		if localPort == "" && r.localIfIndex != 0 {
+			localPort = fmt.Sprintf("ifindex %d", r.localIfIndex)
+		}
+		var remoteIf uint32
+		if !nodes[remote].node.Discovered {
+			remoteIf = portByName[remote][normPort(r.remotePortID)]
+		}
+		remotePort := strings.TrimSpace(r.remotePortID)
+		if remoteIf != 0 {
+			remotePort = firstNonEmpty(snap.ifName[portKey{remote, remoteIf}], remotePort)
+		}
+
+		k := edgeKey{a: r.localExporter, aIf: r.localIfIndex, b: remote, bIf: remoteIf}
+		aPort, bPort, localIsA := localPort, remotePort, true
+		if k.a > k.b {
+			k = edgeKey{a: k.b, aIf: k.bIf, b: k.a, bIf: k.aIf}
+			aPort, bPort, localIsA = bPort, aPort, false
+		}
+		e := edges[k]
+		if e == nil {
+			e = &edgeAgg{proto: r.proto}
+			edges[k] = e
+		}
+		if localIsA {
+			e.aPort = firstNonEmpty(aPort, e.aPort)
+			e.bPort = firstNonEmpty(e.bPort, bPort)
+			e.aSaid = true
+		} else {
+			e.bPort = firstNonEmpty(bPort, e.bPort)
+			e.aPort = firstNonEmpty(e.aPort, aPort)
+			e.bSaid = true
+		}
+		if r.proto == "lldp" {
+			e.proto = "lldp"
+		}
+		if r.lastSeen.After(e.lastSeen) {
+			e.lastSeen = r.lastSeen
+		}
+	}
+
+	// fold merges a dropped edge's evidence into the one that stays.
+	fold := func(into, from *edgeAgg) {
+		into.aSaid = into.aSaid || from.aSaid
+		into.bSaid = into.bSaid || from.bSaid
+		if from.lastSeen.After(into.lastSeen) {
+			into.lastSeen = from.lastSeen
+		}
+		if from.proto == "lldp" {
+			into.proto = "lldp"
+		}
+	}
+	sortedKeys := func() []edgeKey {
+		keys := make([]edgeKey, 0, len(edges))
+		for k := range edges {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			x, y := keys[i], keys[j]
+			switch {
+			case x.a != y.a:
+				return x.a < y.a
+			case x.b != y.b:
+				return x.b < y.b
+			case x.aIf != y.aIf:
+				return x.aIf < y.aIf
+			default:
+				return x.bIf < y.bIf
+			}
+		})
+		return keys
+	}
+
+	// A half edge (one port unknown) is the same cable as a full edge
+	// between the same devices on its known port.
+	type endKey struct {
+		a, b    string
+		ifIndex uint32
+		onA     bool
+	}
+	fullByEnd := map[endKey][]*edgeAgg{}
+	for _, k := range sortedKeys() {
+		if k.aIf != 0 && k.bIf != 0 {
+			e := edges[k]
+			fullByEnd[endKey{k.a, k.b, k.aIf, true}] = append(fullByEnd[endKey{k.a, k.b, k.aIf, true}], e)
+			fullByEnd[endKey{k.a, k.b, k.bIf, false}] = append(fullByEnd[endKey{k.a, k.b, k.bIf, false}], e)
+		}
+	}
+	type pairKey struct{ a, b string }
+	type halves struct{ onA, onB []edgeKey }
+	halfByPair := map[pairKey]*halves{}
+	for _, k := range sortedKeys() {
+		if (k.aIf == 0) == (k.bIf == 0) {
+			continue
+		}
+		end := endKey{k.a, k.b, k.aIf, true}
+		if k.aIf == 0 {
+			end = endKey{k.a, k.b, k.bIf, false}
+		}
+		if full := fullByEnd[end]; len(full) > 0 {
+			for _, f := range full {
+				fold(f, edges[k])
+			}
+			delete(edges, k)
+			continue
+		}
+		h := halfByPair[pairKey{k.a, k.b}]
+		if h == nil {
+			h = &halves{}
+			halfByPair[pairKey{k.a, k.b}] = h
+		}
+		if k.aIf != 0 {
+			h.onA = append(h.onA, k)
+		} else {
+			h.onB = append(h.onB, k)
+		}
+	}
+	// One unresolved link reported from each side, between monitored
+	// devices, is one cable. With more than one a side there is no
+	// telling which goes with which, so they stay as they are.
+	for pair, h := range halfByPair {
+		if len(h.onA) != 1 || len(h.onB) != 1 {
+			continue
+		}
+		ea, eb := edges[h.onA[0]], edges[h.onB[0]]
+		if !ea.aSaid || !eb.bSaid {
+			continue
+		}
+		k := edgeKey{a: pair.a, aIf: h.onA[0].aIf, b: pair.b, bIf: h.onB[0].bIf}
+		merged := &edgeAgg{aPort: ea.aPort, bPort: eb.bPort, proto: ea.proto}
+		fold(merged, ea)
+		fold(merged, eb)
+		delete(edges, h.onA[0])
+		delete(edges, h.onB[0])
+		edges[k] = merged
+	}
+
+	snap.Response = TopologyResponse{
+		Nodes:       make([]TopologyNode, 0, len(nodes)),
+		Edges:       make([]TopologyEdge, 0, len(edges)),
+		GeneratedAt: now.UTC().Format(time.RFC3339),
+	}
+	for _, agg := range nodes {
+		n := agg.node
+		if n.Discovered {
+			n.Label = firstNonEmpty(n.Label, strings.TrimPrefix(n.ID, "chassis:"))
+		}
+		n.Capabilities = make([]string, 0, len(agg.caps))
+		for c := range agg.caps {
+			n.Capabilities = append(n.Capabilities, c)
+		}
+		sort.Strings(n.Capabilities)
+		snap.Response.Nodes = append(snap.Response.Nodes, n)
+	}
+	sort.Slice(snap.Response.Nodes, func(i, j int) bool { return snap.Response.Nodes[i].ID < snap.Response.Nodes[j].ID })
+	for i, n := range snap.Response.Nodes {
+		snap.nodeByID[n.ID] = i
+	}
+	for _, k := range sortedKeys() {
+		e := edges[k]
+		i := len(snap.Response.Edges)
+		snap.Response.Edges = append(snap.Response.Edges, TopologyEdge{
+			ID:             fmt.Sprintf("%s|%d|%s|%d", k.a, k.aIf, k.b, k.bIf),
+			Source:         k.a,
+			Target:         k.b,
+			SourcePort:     e.aPort,
+			TargetPort:     e.bPort,
+			SourceIfIndex:  k.aIf,
+			TargetIfIndex:  k.bIf,
+			BothEnds:       e.aSaid && e.bSaid,
+			DiscoveryProto: e.proto,
+			LastSeen:       e.lastSeen.UTC().Format(time.RFC3339),
+		})
+		snap.hasEdges[k.a] = true
+		snap.hasEdges[k.b] = true
+		if k.aIf != 0 {
+			snap.edgesByPort[portKey{k.a, k.aIf}] = append(snap.edgesByPort[portKey{k.a, k.aIf}], i)
+		}
+		if k.bIf != 0 {
+			snap.edgesByPort[portKey{k.b, k.bIf}] = append(snap.edgesByPort[portKey{k.b, k.bIf}], i)
+		}
+	}
+	return snap
 }
 
 // splitCaps splits the comma-separated capabilities string the walker
@@ -491,20 +841,6 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
-}
-
-// parseRFC3339OrZero parses s as RFC3339 or returns the zero time.
-// Used to fold last_seen across the two halves of a bidirectional
-// edge.
-func parseRFC3339OrZero(s string) time.Time {
-	if s == "" {
-		return time.Time{}
-	}
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
 }
 
 // unmap4in6 strips ClickHouse's "::ffff:" prefix from a v4-mapped IPv6

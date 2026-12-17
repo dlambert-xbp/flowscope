@@ -50,9 +50,10 @@ type handlers struct {
 	// case the /auth/* endpoints return 503 and the session-source on
 	// the authz middleware is left unwired.
 	auth authDeps
-	// topoCache memoises /api/topology for ~30s so a dashboard with
-	// the Neighbors tab open doesn't re-aggregate the full graph
-	// every poll cycle. The walker cadence is 5 minutes anyway.
+	// topoCache memoises the topology snapshot for ~30s: /api/topology
+	// serves its graph and /api/topology/trace follows its links, so a
+	// page that polls does not rebuild it each time. Guarded by
+	// topoCache.mu; the snapshot it points at is never modified.
 	topoCache topologyCache
 	// scans holds in-flight and completed bulk-discovery scan jobs.
 	// In-memory only: scans are short-lived and survive process

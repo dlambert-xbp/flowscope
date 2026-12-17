@@ -33,8 +33,17 @@ import { useAppChoice } from './ui/appConfirm'
 import { getConfig } from '../config'
 import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
 import { FleetTable } from './FleetTable'
-import { DEVICE_IFACE_PARAM } from '../lib/fleet'
+import { DEVICE_IFACE_PARAM, isPlainClick } from '../lib/fleet'
 import { isSearchArrival } from '../lib/search'
+import { TopologyPanel, TopologyRailEntry } from './Topology'
+import {
+  DEFAULT_TOPO_STATE,
+  readTopoState,
+  topologyHref,
+  withTopoState,
+  type TopoState,
+  type TraceQuery,
+} from '../lib/topology'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
 import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
@@ -161,6 +170,18 @@ function writeDiscoveredToURL(open: boolean) {
   }
 }
 
+// The Topology pane keeps its whole state in the address (lib/topology
+// names the parameters), so a reload or a shared link shows the same
+// map or trace.
+function writeTopoToURL(state: TopoState) {
+  if (typeof window === 'undefined') return
+  const qs = withTopoState(window.location.search, state)
+  const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+  if (window.location.pathname + window.location.search !== next) {
+    window.history.replaceState({}, '', next)
+  }
+}
+
 function useResizableWidth(key: string, def: number, min: number, max: number) {
   const [width, setWidth] = useState<number>(() => {
     try {
@@ -250,11 +271,14 @@ function TwoLine({
 // Devices tab — directory of exporters seen in flows on the left; on
 // the right the fleet table of every device, until one is selected,
 // then the feature view of that exporter with its sub-tabs (Summary /
-// Interfaces / Flows / Neighbors / BGP).
+// Interfaces / Flows / Neighbors / BGP). The Discovered inbox and the
+// Topology pane take the right side when the address asks for them:
+// topology first, then the inbox, then a device, then the fleet table.
 export function Devices({
   range,
   rangeKey,
   onInvestigate,
+  onTrace,
 }: {
   range: TimeRange
   rangeKey: unknown
@@ -263,6 +287,9 @@ export function Devices({
   // surfaces (Interfaces tab, etc.) can launch an investigation
   // without owning tab state.
   onInvestigate?: (chips: Filter[]) => void
+  // onTrace opens Topology → Trace for a flow, from the drill-down
+  // drawer of the per-device Flows sub-tab.
+  onTrace?: (q: TraceQuery) => void
 }) {
   const apiRange = toApi(range)
   const list = useQuery({
@@ -301,10 +328,14 @@ export function Devices({
   // (back/forward, a device forgotten) keeps the object while the
   // interface is the same, and so leaves the list where it is.
   const [ifaceFocus, setIfaceFocus] = useState<IfaceFocus | null>(() => readIfaceFocus())
+  // The Topology pane: showing when topo.view is set, in place of
+  // everything else on the right.
+  const [topo, setTopoState] = useState<TopoState>(() => readTopoState())
   useEffect(() => {
     const onPop = (e: PopStateEvent) => {
       setSelectedState(readDeviceFromURL())
       setDiscoveredOpenState(readDiscoveredFromURL())
+      setTopoState(readTopoState())
       const next = readIfaceFocus()
       const asked = isSearchArrival(e)
       setIfaceFocus((prev) => (!asked && prev && next && prev.ifindex === next.ifindex ? prev : next))
@@ -326,20 +357,58 @@ export function Devices({
     setDiscoveredOpenState(open)
     writeDiscoveredToURL(open)
   }, [])
-  // Clicking a device leaves the inbox.
+  // State first, then the address: the pane redraws in the same paint
+  // as the click.
+  const setTopo = useCallback((next: TopoState) => {
+    setTopoState(next)
+    writeTopoToURL(next)
+  }, [])
+  // Leaving the pane takes all of its parameters out of the address,
+  // the traced flow with them.
+  const closeTopo = useCallback(() => {
+    setTopoState(DEFAULT_TOPO_STATE)
+    writeTopoToURL(DEFAULT_TOPO_STATE)
+  }, [])
+  // Clicking a device leaves the inbox and the topology.
   const selectDevice = useCallback(
     (exporter: string) => {
+      closeTopo()
       setDiscoveredOpen(false)
       setSelected(exporter)
     },
-    [setDiscoveredOpen, setSelected],
+    [closeTopo, setDiscoveredOpen, setSelected],
   )
+  const openDiscovered = useCallback(() => {
+    closeTopo()
+    setDiscoveredOpen(true)
+  }, [closeTopo, setDiscoveredOpen])
+  // openTopology shows the map: centred on focus when one is given (a
+  // device's "Show in topology"), on the best-connected device
+  // otherwise. The device and the inbox leave the address, so it names
+  // one place.
+  const openTopology = useCallback(
+    (focus?: string) => {
+      setDiscoveredOpen(false)
+      setSelected(null)
+      // Already open (the address is its state): keep the reach, the
+      // toggle and the traced flow, and go to the map.
+      const prev = readTopoState()
+      setTopo(
+        prev.view === null
+          ? { ...DEFAULT_TOPO_STATE, view: 'map', focus: focus ?? null }
+          : { ...prev, view: 'map', focus: focus ?? prev.focus },
+      )
+    },
+    [setDiscoveredOpen, setSelected, setTopo],
+  )
+  const topoOpen = topo.view !== null
   // With no device selected and the inbox closed, the tab shows the
   // fleet table: every device, not one picked for the operator.
   const openFleet = useCallback(() => {
+    closeTopo()
     setDiscoveredOpen(false)
     setSelected(null)
-  }, [setDiscoveredOpen, setSelected])
+  }, [closeTopo, setDiscoveredOpen, setSelected])
 
   const rail = useResizableWidth(
     RAIL_WIDTH_KEY,
@@ -362,11 +431,13 @@ export function Devices({
       <Directory
         devices={devices}
         health={healthRows}
-        selected={discoveredOpen ? null : selected}
+        selected={topoOpen || discoveredOpen ? null : selected}
         onSelect={selectDevice}
-        discoveredOpen={discoveredOpen}
-        onOpenDiscovered={() => setDiscoveredOpen(true)}
-        fleetOpen={!discoveredOpen && selected === null}
+        discoveredOpen={!topoOpen && discoveredOpen}
+        onOpenDiscovered={openDiscovered}
+        topologyOpen={topoOpen}
+        onOpenTopology={() => openTopology()}
+        fleetOpen={!topoOpen && !discoveredOpen && selected === null}
         onOpenFleet={openFleet}
         loading={list.isLoading}
         error={list.error}
@@ -377,7 +448,15 @@ export function Devices({
         railCollapsed={railCollapsed}
         onRailCollapsedChange={setRailCollapsed}
       />
-      {discoveredOpen ? (
+      {topoOpen ? (
+        <TopologyPanel
+          state={topo}
+          onChange={setTopo}
+          range={range}
+          rangeKey={rangeKey}
+          onOpenDevice={selectDevice}
+        />
+      ) : discoveredOpen ? (
         <DiscoveredPanel />
       ) : selected === null ? (
         <FleetTable
@@ -398,6 +477,8 @@ export function Devices({
           rangeKey={rangeKey}
           serverNowMs={serverNowMs}
           onInvestigate={onInvestigate}
+          onTrace={onTrace}
+          onShowTopology={openTopology}
           onBack={openFleet}
           ifaceFocus={ifaceFocus}
           onLeaveIface={clearIfaceFocus}
@@ -508,6 +589,8 @@ function Directory({
   onSelect,
   discoveredOpen,
   onOpenDiscovered,
+  topologyOpen,
+  onOpenTopology,
   fleetOpen,
   onOpenFleet,
   loading,
@@ -526,6 +609,9 @@ function Directory({
   // The Discovered inbox entry at the top of the rail.
   discoveredOpen: boolean
   onOpenDiscovered: () => void
+  // The Topology entry beside it.
+  topologyOpen: boolean
+  onOpenTopology: () => void
   // The "All devices" entry: the fleet table, shown when no device is
   // selected.
   fleetOpen: boolean
@@ -730,6 +816,7 @@ function Directory({
             </span>
           </button>
           <DiscoveredRailEntry active={discoveredOpen} onOpen={onOpenDiscovered} />
+          <TopologyRailEntry active={topologyOpen} onOpen={onOpenTopology} />
           <div className="px-3 py-2 text-[10px] uppercase tracking-[0.16em] font-mono text-faint flex justify-between">
             <span>exporters</span>
             <span>
@@ -976,6 +1063,8 @@ function Feature({
   rangeKey,
   serverNowMs,
   onInvestigate,
+  onTrace,
+  onShowTopology,
   onBack,
   ifaceFocus,
   onLeaveIface,
@@ -985,6 +1074,9 @@ function Feature({
   rangeKey: unknown
   serverNowMs: number
   onInvestigate?: (chips: Filter[]) => void
+  onTrace?: (q: TraceQuery) => void
+  // onShowTopology opens the topology map centred on a device.
+  onShowTopology: (exporter: string) => void
   // onBack returns to the fleet table.
   onBack: () => void
   // ifaceFocus is the interface ?iface= asks for; onLeaveIface drops
@@ -1052,9 +1144,10 @@ function Feature({
             exporterLabel={exporterLabel}
             range={range}
             rangeKey={rangeKey}
+            onTrace={onTrace}
           />
         )}
-        {sub === 'neighbors' && <NeighborsTab exporter={exporter} />}
+        {sub === 'neighbors' && <NeighborsTab exporter={exporter} onShowTopology={onShowTopology} />}
         {sub === 'bgp' && <BGPTab exporter={exporter} />}
       </div>
     </article>
@@ -1439,10 +1532,30 @@ function SubTabs({ active, onChange }: { active: SubTab; onChange: (s: SubTab) =
 // adjacency list with one row per LLDP/CDP neighbor. The local
 // "Section" wrapper keeps the panel chrome consistent with the
 // Summary tab's sections.
-function NeighborsTab({ exporter }: { exporter: string }) {
+function NeighborsTab({
+  exporter,
+  onShowTopology,
+}: {
+  exporter: string
+  onShowTopology: (exporter: string) => void
+}) {
   return (
     <div className="px-6 py-5 space-y-5">
       <Section title="Neighbors" sub="per-port adjacency" right="SOURCE · SNMP">
+        {/* A real link, so it opens in a new tab too; a plain click
+            stays in the page. */}
+        <a
+          href={topologyHref({ focus: exporter })}
+          data-testid="neighbors-show-topology"
+          onClick={(e) => {
+            if (!isPlainClick(e)) return
+            e.preventDefault()
+            onShowTopology(exporter)
+          }}
+          className="inline-block mb-2 font-mono text-[11px] px-2 py-1 border border-line text-dim hover:border-accent hover:text-text"
+        >
+          Show in topology →
+        </a>
         <NeighborsTable exporter={exporter} />
       </Section>
     </div>
@@ -2554,11 +2667,13 @@ function FlowsTab({
   exporterLabel,
   range,
   rangeKey,
+  onTrace,
 }: {
   exporter: string
   exporterLabel: string
   range: TimeRange
   rangeKey: unknown
+  onTrace?: (q: TraceQuery) => void
 }) {
   const [sub, setSub] = useState<DeviceFlowsSubTab>('top')
   return (
@@ -2575,6 +2690,7 @@ function FlowsTab({
           rangeKey={rangeKey}
           lockedExporter={exporter}
           lockedExporterLabel={exporterLabel}
+          onTrace={onTrace}
         />
       )}
       {sub === 'investigate' && (
@@ -2583,6 +2699,7 @@ function FlowsTab({
           rangeKey={rangeKey}
           lockedExporter={exporter}
           lockedExporterLabel={exporterLabel}
+          onTrace={onTrace}
         />
       )}
     </div>

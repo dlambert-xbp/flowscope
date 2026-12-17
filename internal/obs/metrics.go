@@ -432,6 +432,31 @@ var (
 		},
 	)
 
+	// TopologyFailuresTotal counts /api/topology ("graph") and
+	// /api/topology/trace ("trace") requests the api could not answer:
+	// "query" is a ClickHouse read that failed (answered 500), "timeout"
+	// a trace that ran past its time limit (answered 504). The operator
+	// sees the error text on the Topology page; this is what says how
+	// often.
+	TopologyFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_topology_failures_total",
+			Help: "Topology requests that failed, by op (graph, trace) and reason (query: a ClickHouse read failed; timeout: the trace ran past its time limit).",
+		},
+		[]string{"op", "reason"},
+	)
+
+	// TopologyTraceTruncatedTotal counts traces whose conversation had
+	// more (device, direction, interface pair) groups than the cap, so
+	// the smallest were left out. The response says so (truncated) and
+	// the trace view shows it.
+	TopologyTraceTruncatedTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_topology_trace_truncated_total",
+			Help: "Flow-path traces that returned only the largest groups because the conversation had more than the cap.",
+		},
+	)
+
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",
