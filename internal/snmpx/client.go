@@ -238,6 +238,26 @@ func (rc *RealClient) Probe(ctx context.Context, target string) (*Inventory, err
 	return rc.walk(ctx, target, false)
 }
 
+// Reach asks the device one question (sysObjectID) and reports whether
+// it answered. A device stays silent for a community or a user it does
+// not know, so an error means "not with this credential", not "down".
+// Auto-bind uses it to pick a discovery profile without walking.
+func (rc *RealClient) Reach(ctx context.Context, target string) error {
+	s, err := openSession(ctx, target, rc.cfg)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	res, err := s.g.Get([]string{OIDSysObjectID})
+	if err != nil {
+		return fmt.Errorf("snmp get %s: %w", target, err)
+	}
+	if res.Error != gosnmp.NoError {
+		return fmt.Errorf("snmp get %s: %s", target, res.Error)
+	}
+	return nil
+}
+
 func (rc *RealClient) walk(ctx context.Context, target string, resources bool) (*Inventory, error) {
 	start := time.Now()
 

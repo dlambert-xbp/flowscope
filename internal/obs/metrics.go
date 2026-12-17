@@ -529,6 +529,17 @@ var (
 		},
 	)
 
+	// SNMPAutoBindFailuresTotal counts auto-bind passes in which a
+	// device with no SNMP credential answered none of the discovery
+	// profiles. The device is tried again after the backoff, when the
+	// profiles change, or on "walk now".
+	SNMPAutoBindFailuresTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_snmp_auto_bind_failures_total",
+			Help: "Auto-bind passes in which a device with no SNMP credential answered none of the discovery profiles.",
+		},
+	)
+
 	SNMPDiscoveryReadFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_snmp_discovery_read_failures_total",

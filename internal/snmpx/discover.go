@@ -230,3 +230,12 @@ func ParseRange(input string) ([]string, error) {
 	}
 	return []string{addr.Unmap().String()}, nil
 }
+
+func containsAny(s string, needles ...string) bool {
+	for _, n := range needles {
+		if n != "" && strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}

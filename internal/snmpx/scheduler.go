@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,6 +61,12 @@ type Scheduler struct {
 	// flow-discovered-but-uncredentialed exporter burns N SNMP probes
 	// (N = discovery profiles) every dispatch tick forever.
 	autoBindNextAttempt map[string]time.Time
+	// autoBindTried is the fingerprint of the discovery profiles the
+	// failed pass tried, per exporter. Guarded by mu.
+	autoBindTried map[string]string
+	// autoBindProbeTimeout is how long one profile's probe waits for a
+	// reply; 0 means autoBindProbeTimeout (the constant). Set by tests.
+	autoBindProbeTimeout time.Duration
 
 	// flowExporters caches the exporters discovery found in flows (see
 	// flowExportersCached); flowExportersExpires is when that list must
@@ -95,12 +102,10 @@ const flowExportersFallbackTTL = 15 * time.Minute
 // uncredentialed device doesn't cost a probe storm.
 const autoBindRetryAfter = 10 * time.Minute
 
-// autoBindTightTimeout is the timeout used on the FIRST probe of an
-// auto-bind sequence — a deliberate "is this IP even alive?" check.
-// On timeout we abort the whole sequence for this exporter; on any
-// non-timeout SNMP response (including auth failures) we continue to
-// the next profile.
-const autoBindTightTimeout = 1 * time.Second
+// autoBindProbeTimeout is how long one discovery profile's probe waits
+// for the device's reply, sent twice. Every profile is probed: silence
+// is how a device answers a credential it does not know.
+const autoBindProbeTimeout = 2 * time.Second
 
 // NewScheduler returns a Scheduler. creds may be nil; in that case
 // every walk uses fallback. fallback may also be nil; without it the
@@ -131,6 +136,7 @@ func NewScheduler(conn driver.Conn, creds CredentialStore, fallback Client, inte
 		lastNeighborsWalked: make(map[string]time.Time),
 		lastBGPWalked:       make(map[string]time.Time),
 		autoBindNextAttempt: make(map[string]time.Time),
+		autoBindTried:       make(map[string]string),
 	}
 }
 
@@ -205,7 +211,11 @@ func (s *Scheduler) dispatch(ctx context.Context, jobs chan<- string) {
 			continue
 		}
 		last := s.lastWalked[exp]
-		if !s.isForced(exp, last, forced) {
+		if s.isForced(exp, last, forced) {
+			// "Walk now" is the operator asking: try the discovery
+			// profiles again whatever the backoff says.
+			delete(s.autoBindNextAttempt, exp)
+		} else {
 			eff := s.effectiveInterval(exp, intervals)
 			if !last.IsZero() && now.Sub(last) < eff {
 				s.mu.Unlock()
@@ -512,9 +522,9 @@ func (s *Scheduler) shouldWalkNeighbors(target string) bool {
 //                         The binding's Port still wins when non-zero,
 //                         so per-device port overrides keep working.
 //  2. Auto-bind: try each discovery-flagged Profile in priority order.
-//     The first attempt uses a 1s tight timeout — a timeout means the
-//     IP is unresponsive and we abort the whole sequence. Subsequent
-//     profiles use the profile's normal timeout/retries. On success we
+//     Each is probed with one small GET (RealClient.Reach); a profile
+//     the device does not answer is skipped, never taken to mean the
+//     device is down. On success we
 //     persist a new binding row so this work happens once per exporter,
 //     not every walk, and the operator sees the auto-bound profile in
 //     the UI.
@@ -556,8 +566,8 @@ func (s *Scheduler) clientFor(ctx context.Context, target string) (Client, error
 // priority order. On the first successful probe (sysDescr Get) it
 // persists a Credential binding pointing at the winning profile and
 // returns a fresh Client. Returns nil if no profile matched, no
-// profiles are flagged for discovery, or the first-attempt tight probe
-// times out (i.e. the IP is unresponsive).
+// profiles are flagged for discovery, or the device answered none of
+// them (counted in flowscope_snmp_auto_bind_failures_total).
 //
 // Backoff: after a full failed pass, target gets pinned in
 // autoBindNextAttempt so we don't re-probe every dispatch tick.
@@ -583,13 +593,6 @@ func (s *Scheduler) autoBind(ctx context.Context, target string) Client {
 	if slices.Contains(hidden, target) {
 		return nil
 	}
-	s.mu.Lock()
-	if next, ok := s.autoBindNextAttempt[target]; ok && time.Now().Before(next) {
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
 	profiles, err := s.creds.DiscoveryProfiles(ctx)
 	if err != nil {
 		slog.Warn("snmp: discovery profile list failed", "err", err)
@@ -598,98 +601,75 @@ func (s *Scheduler) autoBind(ctx context.Context, target string) Client {
 	if len(profiles) == 0 {
 		return nil
 	}
+	// The backoff holds only for the profiles that were tried: a
+	// profile added or edited since is a reason to try again now.
+	tried := profilesFingerprint(profiles)
+	s.mu.Lock()
+	next, waiting := s.autoBindNextAttempt[target]
+	sameProfiles := s.autoBindTried[target] == tried
+	s.mu.Unlock()
+	if waiting && sameProfiles && time.Now().Before(next) {
+		return nil
+	}
 
+	timeout := s.autoBindProbeTimeout
+	if timeout <= 0 {
+		timeout = autoBindProbeTimeout
+	}
+	// Every profile is tried. A device does not answer a community or
+	// a user it does not know, so a profile that gets no reply says
+	// nothing about whether the next one will.
 	for i := range profiles {
 		p := &profiles[i]
 		cfg := FromProfile(p, 0, 0)
-		if i == 0 {
-			cfg.Timeout = autoBindTightTimeout
-			cfg.Retries = 0
-		}
-		client := NewClient(cfg)
-		// Use a per-probe context so a slow profile doesn't eat the
-		// whole walk budget. The first attempt's tight context is what
-		// distinguishes "IP is dead" from "wrong credentials."
-		probeCtx, cancel := context.WithTimeout(ctx, cfg.Timeout+500*time.Millisecond)
-		ok, timedOut := probe(probeCtx, client, target)
+		cfg.Timeout = timeout
+		cfg.Retries = 1
+		probeCtx, cancel := context.WithTimeout(ctx, 2*timeout+500*time.Millisecond)
+		err := NewClient(cfg).Reach(probeCtx, target)
 		cancel()
-		if ok {
-			// Persist the binding and log so the operator sees it.
-			binding := Credential{
-				Exporter:    target,
-				ProfileID:   p.ID,
-				Port:        p.Port,
-				IntervalSec: p.IntervalSec,
-			}
-			if perr := s.creds.Set(ctx, binding, "auto-discovery"); perr != nil {
-				slog.Warn("snmp: auto-bind set failed", "exporter", target, "profile_id", p.ID, "err", perr)
-			} else {
-				slog.Info("snmp: auto-bound exporter", "exporter", target, "profile_id", p.ID, "profile_name", p.Name)
-			}
-			s.mu.Lock()
-			delete(s.autoBindNextAttempt, target)
-			s.mu.Unlock()
-			return client
+		if err != nil {
+			slog.Debug("snmp: auto-bind profile did not answer", "exporter", target, "profile_name", p.Name, "err", err)
+			continue
 		}
-		if i == 0 && timedOut {
-			// Tight first attempt timed out → IP is dead. Skip the rest
-			// of the sequence and back off.
-			slog.Debug("snmp: auto-bind tight probe timed out, IP appears dead", "exporter", target)
-			break
+		// Persist the binding and log so the operator sees it.
+		binding := Credential{
+			Exporter:    target,
+			ProfileID:   p.ID,
+			Port:        p.Port,
+			IntervalSec: p.IntervalSec,
 		}
+		if perr := s.creds.Set(ctx, binding, "auto-discovery"); perr != nil {
+			slog.Warn("snmp: auto-bind set failed", "exporter", target, "profile_id", p.ID, "err", perr)
+		} else {
+			slog.Info("snmp: auto-bound exporter", "exporter", target, "profile_id", p.ID, "profile_name", p.Name)
+		}
+		s.mu.Lock()
+		delete(s.autoBindNextAttempt, target)
+		delete(s.autoBindTried, target)
+		s.mu.Unlock()
+		// The walk itself runs with the profile's own timeout.
+		return NewClient(FromProfile(p, 0, 0))
 	}
 
+	obs.SNMPAutoBindFailuresTotal.Inc()
+	slog.Info("snmp: auto-bind found no discovery profile the device answers; trying again later or when the profiles change",
+		"exporter", target, "profiles_tried", len(profiles), "retry_after", autoBindRetryAfter.String())
 	s.mu.Lock()
 	s.autoBindNextAttempt[target] = time.Now().Add(autoBindRetryAfter)
+	s.autoBindTried[target] = tried
 	s.mu.Unlock()
 	return nil
 }
 
-// probe attempts a single sysDescr Get against target. Returns
-// (ok=true) on any successful response; (ok=false, timedOut=true) when
-// the SNMP exchange timed out (IP unresponsive); (ok=false,
-// timedOut=false) when the probe failed for other reasons (auth, decrypt).
-//
-// We use Walk rather than a bespoke single-OID Get so behavior matches
-// the scheduler's real walk path: if a credential can produce a
-// sysDescr, it will produce a full walk too.
-func probe(ctx context.Context, client Client, target string) (ok bool, timedOut bool) {
-	_, err := client.Walk(ctx, target)
-	if err == nil {
-		return true, false
+// profilesFingerprint identifies a set of discovery profiles and their
+// versions: it changes when one is added, removed or edited.
+func profilesFingerprint(profiles []Profile) string {
+	parts := make([]string, 0, len(profiles))
+	for i := range profiles {
+		parts = append(parts, profiles[i].ID+"@"+profiles[i].UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
-	// Best-effort timeout detection by message. gosnmp wraps i/o
-	// timeouts as "request timeout" — anything else (auth, decrypt,
-	// protocol parse) is a non-timeout failure that should keep the
-	// auto-bind sequence going.
-	msg := err.Error()
-	if containsAny(msg, "timeout", "i/o timeout", "request timeout") {
-		return false, true
-	}
-	return false, false
-}
-
-func containsAny(s string, needles ...string) bool {
-	for _, n := range needles {
-		if n != "" && stringsContains(s, n) {
-			return true
-		}
-	}
-	return false
-}
-
-// stringsContains is a tiny local copy to avoid importing strings just
-// for one Contains call. Saves one import block churn.
-func stringsContains(s, substr string) bool {
-	if len(substr) == 0 {
-		return true
-	}
-	for i := 0; i+len(substr) <= len(s); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+	slices.Sort(parts)
+	return strings.Join(parts, ",")
 }
 
 // discoverExporters returns the union of:

@@ -524,9 +524,9 @@ export function Devices({
 /* --------------------------- Source badges --------------------------- */
 
 // SourceKind enumerates the data-collection sources we badge in the
-// directory. Multiple flow protocols collapse into NETFLOW because the
-// operator cares about the family, not the wire version.
-type SourceKind = 'snmp' | 'sflow' | 'gnmi' | 'netflow'
+// directory. NetFlow v5 and v9 share the NETFLOW badge; IPFIX has its
+// own, because that is the name the operator configured on the device.
+type SourceKind = 'snmp' | 'sflow' | 'gnmi' | 'netflow' | 'ipfix'
 
 // freshSeconds is the window in which a source is considered "active"
 // for badge + green-dot purposes. Flow sources stream every few
@@ -543,8 +543,9 @@ function sourceKindFor(s: string): SourceKind | null {
       return 'gnmi'
     case 'netflow_v5':
     case 'netflow_v9':
-    case 'ipfix':
       return 'netflow'
+    case 'ipfix':
+      return 'ipfix'
     default:
       return null
   }
@@ -575,7 +576,7 @@ function activeSourcesFor(
   return out
 }
 
-const BADGE_ORDER: SourceKind[] = ['snmp', 'sflow', 'gnmi', 'netflow']
+const BADGE_ORDER: SourceKind[] = ['snmp', 'sflow', 'gnmi', 'netflow', 'ipfix']
 
 const BADGE_TONE: Record<SourceKind, string> = {
   // SNMP is enrichment, not data — accent tone to differentiate it from
@@ -587,6 +588,7 @@ const BADGE_TONE: Record<SourceKind, string> = {
   gnmi: 'bg-ok-wash text-ok border-ok/40',
   // NetFlow is flow-derived — dim tone so it sits behind counter sources.
   netflow: 'bg-raise text-dim border-line',
+  ipfix: 'bg-raise text-dim border-line',
 }
 
 const BADGE_LABEL: Record<SourceKind, string> = {
@@ -594,6 +596,7 @@ const BADGE_LABEL: Record<SourceKind, string> = {
   sflow: 'SFLOW',
   gnmi: 'GNMI',
   netflow: 'NETFLOW',
+  ipfix: 'IPFIX',
 }
 
 function SourceBadges({ sources }: { sources: Set<SourceKind> }) {
@@ -605,6 +608,7 @@ function SourceBadges({ sources }: { sources: Set<SourceKind> }) {
         <span
           key={k}
           className={`font-mono text-[9.5px] leading-none uppercase tracking-[0.06em] px-1 py-px border ${BADGE_TONE[k]}`}
+          data-testid={`source-badge-${k}`}
         >
           {BADGE_LABEL[k]}
         </span>
