@@ -188,7 +188,7 @@ LIMIT ?`, args...)
 	if err != nil {
 		return DeviceLogsPage{}, fmt.Errorf("store: query device logs: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	// Never nil: the API answers "logs": [] for a device with none.
 	page := DeviceLogsPage{Logs: make([]DeviceLog, 0, 64)}

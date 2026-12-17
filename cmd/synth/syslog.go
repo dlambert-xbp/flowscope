@@ -33,7 +33,7 @@ func runSyslog(target string, rate int, deadline time.Time) {
 	if err != nil {
 		log.Fatalf("synth.syslog: dial %s: %v", target, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	if rate < 1 {
 		rate = 1
@@ -60,11 +60,11 @@ func runSyslog(target string, rate int, deadline time.Time) {
 func syslogLine(n int, now time.Time) string {
 	bsd := now.Format(time.Stamp) // "Jan _2 15:04:05", the RFC 3164 stamp
 	iface := fmt.Sprintf("Ethernet%d", 1+n%8)
-	switch {
-	case n%50 == 49:
+	switch n % 50 {
+	case 49:
 		// Not syslog: no priority field. Counted as malformed.
 		return "synth: this datagram has no priority field"
-	case n%50 == 24:
+	case 24:
 		// Over the receiver's 2048-byte cap: stored cut and marked.
 		return "<190>" + bsd + " " + synthSyslogHost + " Synth: long message " + strings.Repeat("0123456789", 300)
 	}

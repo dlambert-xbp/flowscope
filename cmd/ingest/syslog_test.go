@@ -146,6 +146,11 @@ func (h *syslogHarness) settle() syslogCounts {
 	for {
 		d := readSyslogCounts().since(h.before)
 		if int(d.accounted()) >= h.sent {
+			// The counters are read one after another while the listener
+			// runs, so the first reading that shows every datagram at an
+			// outcome can hold a received count from before the last one
+			// arrived. Every datagram is finished now: read again.
+			d = readSyslogCounts().since(h.before)
 			if d.received != d.accounted() || int(d.received) != h.sent {
 				h.t.Fatalf("sent %d: received %v, accounted for %v (parsed %v, malformed %v, dropped %v)",
 					h.sent, d.received, d.accounted(), d.parsed, d.malformed, d.dropped)
