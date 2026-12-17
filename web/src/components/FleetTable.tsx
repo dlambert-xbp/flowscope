@@ -206,16 +206,24 @@ export function FleetTable({
     setViewState(next)
     writeFleetView(next)
   }
+  // With no column chosen the table is by name, A to Z, and the name
+  // header says so; narrowed to the devices that need attention it is
+  // worst first, which is no column's order.
+  const shownSort: FleetSortKey | null = view.sort ?? (view.attention ? null : 'name')
+  const shownDir = view.sort ? view.dir : 'asc'
   const toggleSort = (key: string) => {
     const k = key as FleetSortKey
     setView({
       sort: k,
-      dir: view.sort === k ? (view.dir === 'asc' ? 'desc' : 'asc') : FLEET_COLUMNS[k].first,
+      dir: shownSort === k ? (shownDir === 'asc' ? 'desc' : 'asc') : FLEET_COLUMNS[k].first,
     })
   }
 
   const filtered = useMemo(() => filterFleet(rows, view), [rows, view])
-  const sorted = useMemo(() => sortFleet(filtered, view.sort, view.dir), [filtered, view.sort, view.dir])
+  const sorted = useMemo(
+    () => sortFleet(filtered, view.sort, view.dir, view.attention),
+    [filtered, view.sort, view.dir, view.attention],
+  )
   const pages = pageCount(sorted.length)
   // A page past the end (a filter narrowed the list, or the link is
   // old) shows the last page there is.
@@ -257,8 +265,8 @@ export function FleetTable({
 
   const th = (key: FleetSortKey) => ({
     sortKey: key,
-    active: view.sort === key,
-    dir: view.dir,
+    active: shownSort === key,
+    dir: shownDir,
     onToggle: toggleSort,
   })
 

@@ -268,8 +268,15 @@ describe('fleetVendors', () => {
 })
 
 describe('sortFleet', () => {
-  it('by default lists devices that need attention first: down, then alerting, then the rest', () => {
-    expect(addresses(sortFleet(rows, null, 'desc'))).toEqual(['192.0.2.2', '192.0.2.1', '192.0.2.3'])
+  it('by default lists devices by name, whatever order they came in', () => {
+    const byName = addresses(sortFleet(rows, 'name', 'asc'))
+    expect(addresses(sortFleet(rows, null, 'desc'))).toEqual(byName)
+    expect(addresses(sortFleet([...rows].reverse(), null, 'desc'))).toEqual(byName)
+    expect(addresses(sortFleet(rows, null, 'asc'))).toEqual(byName)
+  })
+
+  it('narrowed to the devices that need attention it is worst first: down, then alerting, then the rest', () => {
+    expect(addresses(sortFleet(rows, null, 'desc', true))).toEqual(['192.0.2.2', '192.0.2.1', '192.0.2.3'])
     expect(addresses(attentionOrder(rows))).toEqual(['192.0.2.2', '192.0.2.1'])
   })
 

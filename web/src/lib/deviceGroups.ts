@@ -59,9 +59,25 @@ export type DeviceGroup = {
   // isUncategorized flags the catch-all bucket so callers can sort it
   // to the bottom independent of its display name.
   isUncategorized: boolean
-  // devices are the exporters in this group, preserving the input
-  // order from /api/devices (which already orders by trailing bytes).
+  // devices are the exporters in this group, by name (compareDeviceName).
   devices: Device[]
+}
+
+// compareDeviceName is the order devices are listed in wherever nothing
+// else was asked for: by name, ignoring case, numbers by value (sw-2
+// before sw-10). Devices with no name come after the named ones, by
+// address, as a column sort puts rows with no value last. Two devices
+// with one name are told apart by address, so the order never depends
+// on the order the api answered in.
+export function compareDeviceName(
+  a: { sys_name?: string; exporter: string },
+  b: { sys_name?: string; exporter: string },
+): number {
+  const opts = { numeric: true, sensitivity: 'base' } as const
+  const an = a.sys_name ?? ''
+  const bn = b.sys_name ?? ''
+  if ((an === '') !== (bn === '')) return an === '' ? 1 : -1
+  return an.localeCompare(bn, undefined, opts) || a.exporter.localeCompare(b.exporter, undefined, opts)
 }
 
 // slugify produces a stable, lowercase, ASCII-only identifier from
@@ -81,8 +97,8 @@ export function slugify(name: string): string {
 
 // groupDevices bins the supplied device list by sys_location. Returns
 // groups sorted alphabetically by name, with Uncategorized last
-// regardless of name. Within a group, devices keep their input order
-// — callers rely on the upstream sort (bytes desc).
+// regardless of name. Within a group devices are by name, so a device
+// keeps its place in the list whatever its traffic does.
 export function groupDevices(devices: Device[]): DeviceGroup[] {
   const buckets = new Map<string, Device[]>()
   let uncategorized: Device[] | undefined
@@ -110,6 +126,8 @@ export function groupDevices(devices: Device[]): DeviceGroup[] {
     })
   }
   named.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+  for (const g of named) g.devices.sort(compareDeviceName)
+  uncategorized?.sort(compareDeviceName)
   if (uncategorized && uncategorized.length > 0) {
     named.push({
       name: UNCATEGORIZED_LABEL,

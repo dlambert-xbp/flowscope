@@ -501,7 +501,7 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   const rows = page.getByTestId('fleet-row')
 
   // No device is picked for the operator: the tab opens on the table,
-  // 50 rows of 120, devices that need attention first.
+  // 50 rows of 120, by name.
   await expect(page).not.toHaveURL(/[?&]device=/)
   await expect(page.getByTestId('devices-rail-fleet')).toHaveAttribute('aria-pressed', 'true')
   await expect(rows).toHaveCount(50)
@@ -509,20 +509,22 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await expect(page.getByTestId('fleet-filtered-count')).toHaveText('120')
   await expect(page.getByTestId('fleet-page')).toHaveText('page 1 of 3')
   await expect(page.getByTestId('fleet-prev')).toBeDisabled()
-  // Down, longest silent first; then alerting; then losing; then bytes.
-  await expect(name(page, 0)).toHaveText('sw-120')
-  await expect(rows.nth(0).getByTestId('fleet-state')).toContainText('down · 5d ago')
-  await expect(name(page, 11)).toHaveText('sw-010')
-  await expect(rows.nth(11).getByTestId('fleet-alerts')).toHaveText('1')
-  await expect(name(page, 12)).toHaveText('sw-007')
-  await expect(name(page, 13)).toHaveText('sw-015')
-  await expect(rows.nth(13).getByTestId('fleet-loss')).toHaveText('10.00%')
-  await expect(rows.nth(13).getByTestId('fleet-seq-gaps')).toHaveText('100')
-  await expect(name(page, 14)).toHaveText('sw-005')
-  await expect(name(page, 15)).toHaveText('sw-119')
-  await expect(rows.nth(15).getByTestId('fleet-state')).toHaveText('SNMP only')
-  await expect(rows.nth(15).getByTestId('fleet-bytes')).toHaveText('116 KiB')
-  await expect(rows.nth(15).getByTestId('fleet-loss')).toHaveText('—')
+  // By name, A to Z, whatever a device's state or traffic: the api
+  // lists the busiest first (sw-120) and the table does not follow it.
+  // The name header shows the order, and nothing is added to the URL.
+  await expect(table.getByTestId('sort-name')).toContainText('▲')
+  await expect(page).not.toHaveURL(/dsort=/)
+  await expect(name(page, 0)).toHaveText('=cmd|x')
+  await expect(name(page, 1)).toHaveText('sw-001')
+  await expect(name(page, 2)).toHaveText('sw-002')
+  await expect(name(page, 10)).toHaveText('sw-010')
+  await expect(rows.nth(10).getByTestId('fleet-state')).toContainText('down')
+  await expect(rows.nth(10).getByTestId('fleet-alerts')).toHaveText('1')
+  await expect(name(page, 15)).toHaveText('sw-015')
+  await expect(rows.nth(15).getByTestId('fleet-loss')).toHaveText('10.00%')
+  await expect(rows.nth(15).getByTestId('fleet-seq-gaps')).toHaveText('100')
+  await expect(name(page, 19)).toHaveText('sw-019')
+  await expect(name(page, 20)).toHaveText('sw-021')
 
   // Paging: 50, 50, 20; the page is in the URL.
   await page.getByTestId('fleet-next').click()
@@ -534,7 +536,8 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await expect(rows).toHaveCount(20)
   await expect(page.getByTestId('fleet-range')).toHaveText('101–120')
   await expect(page.getByTestId('fleet-next')).toBeDisabled()
-  await expect(name(page, 19)).toHaveText('sw-001')
+  await expect(name(page, 19)).toHaveText('sw-120')
+  await expect(rows.nth(19).getByTestId('fleet-state')).toContainText('down · 5d ago')
 
   // Sorting covers every row, not the page on screen, and goes back to
   // the first page: fewest bytes first brings sw-001 up from the last.
@@ -599,9 +602,9 @@ test('fleet table: pages of 50 over 120 devices, sort and filters over all of th
   await page.getByTestId('fleet-toggle-loss').click()
   await expect(page).toHaveURL(/dloss=1/)
   await expect(rows).toHaveCount(2)
-  await expect(name(page, 0)).toHaveText('sw-015')
-  await expect(name(page, 1)).toHaveText('sw-005')
-  await expect(rows.nth(1).getByTestId('fleet-loss')).toHaveText('1.00%')
+  await expect(name(page, 0)).toHaveText('sw-005')
+  await expect(name(page, 1)).toHaveText('sw-015')
+  await expect(rows.nth(0).getByTestId('fleet-loss')).toHaveText('1.00%')
 
   // Each "show only" refinement says how many devices of the whole
   // fleet it matches on its own, whatever is filtered now: two
@@ -885,9 +888,9 @@ test('devices rail: a group lists 50 devices until asked for all, and its filter
   const showAll = page.getByTestId('devices-group-show-all-uncategorized')
   await expect(showAll).toContainText('120')
 
-  // The filter narrows across all 120, not the 50 listed: sw-001
-  // carries the least and is far past the cut.
-  await page.getByTestId('devices-rail-filter').fill('sw-001')
+  // The filter narrows across all 120, not the 50 listed: by name
+  // sw-120 is the last and far past the cut.
+  await page.getByTestId('devices-rail-filter').fill('sw-120')
   await expect(railRows).toHaveCount(1)
   await page.getByTestId('devices-rail-filter').fill('sw-11')
   await expect(railRows).toHaveCount(10)
@@ -896,7 +899,7 @@ test('devices rail: a group lists 50 devices until asked for all, and its filter
   await expect(railRows).toHaveCount(50)
 
   // A selected device past the cut is still listed.
-  await page.goto('/?tab=devices&device=198.51.100.1')
+  await page.goto('/?tab=devices&device=198.51.100.120')
   await expect(page.getByTestId('walk-now-button')).toBeVisible()
   await expect(railRows).toHaveCount(51)
 

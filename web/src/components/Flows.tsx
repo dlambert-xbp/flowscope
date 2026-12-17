@@ -1,8 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
+import { compareDeviceName } from '../lib/deviceGroups'
 import {
   Fragment,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -599,7 +601,9 @@ function DeviceInput({
     refetchInterval: false,
     staleTime: 60_000,
   })
-  const rows = devices.data?.devices ?? []
+  // By name, not in the api's order (busiest first), so a device is
+  // where the operator looks for it.
+  const rows = useMemo(() => [...(devices.data?.devices ?? [])].sort(compareDeviceName), [devices.data])
   const t = text.trim().toLowerCase()
   // Every match is listed and the list scrolls: a cap here hides
   // devices the operator can only reach by already knowing their name.

@@ -657,6 +657,17 @@ describe('searchNodes', () => {
     expect(searchNodes(many, 'sw')).toHaveLength(20)
     expect(searchNodes(many, 'sw', 5)).toHaveLength(5)
   })
+
+  it('lists each part by name, numbers by value, whatever order the nodes came in', () => {
+    const mixed = [
+      node('198.51.100.10', { label: 'sw-10' }),
+      node('198.51.100.2', { label: 'sw-2' }),
+      node('198.51.100.3', { label: 'Sw-1' }),
+      node('198.51.100.4', { label: 'lab-sw-b' }),
+      node('198.51.100.5', { label: 'lab-sw-a' }),
+    ]
+    expect(searchNodes(mixed, 'sw').map((n) => n.label)).toEqual(['Sw-1', 'sw-2', 'sw-10', 'lab-sw-a', 'lab-sw-b'])
+  })
 })
 
 describe('isStale', () => {
