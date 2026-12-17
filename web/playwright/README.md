@@ -290,7 +290,7 @@ notice immediately if broken:
     never converted, and Settings → General saves the chosen unit as
     `temperature_unit`; the power tile counts the power supplies, and
     an optic's own sensors are left out of every tile and counted in
-    a note.
+    a note; a device that sends IPFIX is badged IPFIX.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

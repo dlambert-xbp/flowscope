@@ -105,7 +105,25 @@ async function stubAll(page: Page, unit: string | null): Promise<Stub> {
   )
   await page.route(
     (url) => url.pathname === '/api/health/exporters',
-    (route) => route.fulfill({ json: { count: 0, rows: [], window: '5m0s' } }),
+    (route) =>
+      route.fulfill({
+        json: {
+          count: 1,
+          // The device sends IPFIX, heard from just now.
+          rows: [
+            {
+              exporter: EXPORTER,
+              sys_name: 'edge-01',
+              source: 'ipfix',
+              datagrams: 100,
+              seq_gaps: 0,
+              loss_pct: 0,
+              last_seen: new Date().toISOString(),
+            },
+          ],
+          window: '5m0s',
+        },
+      }),
   )
   await page.route(
     (url) => url.pathname === '/api/interfaces',
@@ -196,6 +214,15 @@ test('the power tile counts the power supplies, and optics are left out of devic
   await expect(legend).toHaveCount(2)
   await expect(legend.nth(0)).toContainText('PowerSupply1')
   await expect(legend.nth(0)).toContainText('OK')
+  expectNoErrors(errors)
+})
+
+test('a device that sends IPFIX is badged IPFIX, not NetFlow', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stubAll(page, null)
+  await page.goto('/?tab=devices')
+  await expect(page.getByTestId('source-badge-ipfix').first()).toHaveText('IPFIX')
+  await expect(page.getByTestId('source-badge-netflow')).toHaveCount(0)
   expectNoErrors(errors)
 })
 
