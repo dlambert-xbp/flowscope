@@ -116,6 +116,9 @@ type ResourceSample struct {
 // elsewhere by diffing successive snapshots.
 type Interface struct {
 	IfIndex      uint32
+	// IfDescr is the name the interface is shown and matched by. It is
+	// ifDescr, except where that is not a usable name and the device
+	// gave an ifName (see nameInterfaces).
 	IfDescr      string
 	IfAlias      string
 	IfType       uint32
@@ -1080,6 +1083,8 @@ func walkCiscoMemory(s *session) ([]ResourceSample, error) {
 // column cannot be walked to its end, nil and an error naming that
 // column.
 func walkInterfaces(s *session) ([]Interface, error) {
+	byIndex := make(map[uint32]*Interface)
+	ifNames := make(map[uint32]string)
 	cols := []struct {
 		name string
 		oid  string
@@ -1099,6 +1104,7 @@ func walkInterfaces(s *session) ([]Interface, error) {
 			ensure(m, i).IfSpeedBps = uint64(integerValue(p)) * 1_000_000
 		}},
 		{"ifAlias", OIDIfAlias, func(m map[uint32]*Interface, i uint32, p gosnmp.SnmpPDU) { ensure(m, i).IfAlias = octetString(p) }},
+		{"ifName", OIDIfName, func(_ map[uint32]*Interface, i uint32, p gosnmp.SnmpPDU) { ifNames[i] = octetString(p) }},
 		{"ifAdminStatus", OIDIfAdminStatus, func(m map[uint32]*Interface, i uint32, p gosnmp.SnmpPDU) {
 			ensure(m, i).AdminStatus = IfAdminStatusName(integerValue(p))
 		}},
@@ -1111,7 +1117,6 @@ func walkInterfaces(s *session) ([]Interface, error) {
 		{"ifOutDiscards", OIDIfOutDiscards, func(m map[uint32]*Interface, i uint32, p gosnmp.SnmpPDU) { ensure(m, i).OutDiscards = uint64(integerValue(p)) }},
 	}
 
-	byIndex := make(map[uint32]*Interface)
 	for _, c := range cols {
 		err := s.walk(c.oid, func(pdu gosnmp.SnmpPDU) error {
 			idx, ok := indexFromOID(pdu.Name, c.oid)
@@ -1125,7 +1130,35 @@ func walkInterfaces(s *session) ([]Interface, error) {
 			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
 	}
+	nameInterfaces(byIndex, ifNames)
 	return interfacesSorted(byIndex), nil
+}
+
+// nameInterfaces replaces an interface's ifDescr with its ifName where
+// ifDescr is not a usable name: it is empty, it has a space in it, or
+// another interface of the device has the same one. Some agents put
+// the hardware's product name there (Check Point Gaia gives every port
+// of one card the card's model), and a name shared by four ports
+// names none of them.
+//
+// ifDescr stays wherever it is usable, so a device whose ifName is a
+// short form of it (Cisco IOS: Gi1/0/1 for GigabitEthernet1/0/1) keeps
+// the name its flows, alert rules and neighbours already use. An
+// ifName that is empty or has a space in it is not taken.
+func nameInterfaces(byIndex map[uint32]*Interface, ifNames map[uint32]string) {
+	seen := make(map[string]int, len(byIndex))
+	for _, e := range byIndex {
+		seen[e.IfDescr]++
+	}
+	for idx, e := range byIndex {
+		name := strings.TrimSpace(ifNames[idx])
+		if name == "" || strings.ContainsAny(name, " \t") {
+			continue
+		}
+		if e.IfDescr == "" || strings.ContainsAny(e.IfDescr, " \t") || seen[e.IfDescr] > 1 {
+			e.IfDescr = name
+		}
+	}
 }
 
 // ifTypeIEEE8023adLag is the IANAifType of a link aggregate: a

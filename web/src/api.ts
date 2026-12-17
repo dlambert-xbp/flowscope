@@ -98,6 +98,10 @@ export type Device = {
   // last_walked is the most recent SNMP poll timestamp from
   // device_inventory; epoch when SNMP has not walked yet.
   last_walked: string
+  // snmp_interval_sec is the walk interval of the SNMP credential bound
+  // to the device; 0 or absent when none is bound. lib/snmpFresh.ts
+  // turns it into how old last_walked may be.
+  snmp_interval_sec?: number
 }
 
 // One device matched by /api/search (store.SearchDevice): the fields of
@@ -276,10 +280,28 @@ export type Neighbor = {
   remote_management_addr: string
 }
 
+// SeenByNeighbor is one port of another device on which this device
+// was reported as the neighbour: the far end's account of a link.
+// port is this device's own port as the reporter was told it (ifindex
+// 0 when it matched none of this device's interfaces). reported_here
+// says the device's own walk lists the reporter too.
+export type SeenByNeighbor = {
+  reporter: string
+  reporter_name: string
+  reporter_port: string
+  reporter_ifindex: number
+  port: string
+  ifindex: number
+  discovery_proto: string
+  last_seen: string
+  reported_here: boolean
+}
+
 export type NeighborsResponse = {
   exporter: string
   count: number
   neighbors: Neighbor[]
+  seen_by: SeenByNeighbor[]
 }
 
 // TopologyNode is one node of GET /api/topology: a monitored device

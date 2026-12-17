@@ -171,6 +171,40 @@ type TopologySnapshot struct {
 	hasIfaces map[string]bool
 	// nodeByID indexes Response.Nodes.
 	nodeByID map[string]int
+	// seenBy lists, per device, where other devices reported it.
+	seenBy map[string][]SeenByNeighbor
+}
+
+// SeenByNeighbor is one port of another device on which a device was
+// reported as the neighbour: the far end's account of a link. A device
+// whose own LLDP/CDP table is empty or not served over SNMP (a
+// firewall, often) still has neighbours this way.
+type SeenByNeighbor struct {
+	// Reporter is the device that reported it, and the port it was on.
+	Reporter        string `json:"reporter"`
+	ReporterName    string `json:"reporter_name"` // its sysName; empty when SNMP has not walked it
+	ReporterPort    string `json:"reporter_port"`
+	ReporterIfIndex uint32 `json:"reporter_ifindex"`
+	// Port is this device's own port as the reporter was told it: the
+	// name of the walked interface when the advertised port ID matched
+	// one (IfIndex is then set), else the advertised port ID as it is.
+	Port           string    `json:"port"`
+	IfIndex        uint32    `json:"ifindex"`
+	DiscoveryProto string    `json:"discovery_proto"`
+	LastSeen       time.Time `json:"last_seen"`
+	// ReportedHere is true when the device's own newest neighbour walk
+	// lists the reporter too: on this port when it is known, on any
+	// port otherwise.
+	ReportedHere bool `json:"reported_here"`
+}
+
+// SeenBy returns where other devices reported exporter as their
+// neighbour, in the reporter's address and port order. Never nil.
+func (s *TopologySnapshot) SeenBy(exporter netip.Addr) []SeenByNeighbor {
+	rows := s.seenBy[exporter.Unmap().String()]
+	out := make([]SeenByNeighbor, len(rows))
+	copy(out, rows)
+	return out
 }
 
 // lldpRow is one lldp_neighbors row of a device's newest walk.
@@ -471,6 +505,7 @@ func buildTopology(rows []lldpRow, devices map[string]devInfo, ifaces []ifaceRow
 		ifName:      map[portKey]string{},
 		hasIfaces:   map[string]bool{},
 		nodeByID:    map[string]int{},
+		seenBy:      map[string][]SeenByNeighbor{},
 	}
 
 	// Map iteration and the caller's row order must not show in the
@@ -623,6 +658,19 @@ func buildTopology(rows []lldpRow, devices map[string]devInfo, ifaces []ifaceRow
 		lastSeen     time.Time
 	}
 	edges := map[edgeKey]*edgeAgg{}
+	// said holds, per device and neighbour device, the device's own
+	// ports it reported that neighbour on.
+	type saidKey struct{ local, remote string }
+	said := map[saidKey]map[uint32]bool{}
+	// LLDP and CDP rows of one port describing one neighbour port are
+	// one sighting; the LLDP row comes first and is the one kept.
+	type sightKey struct {
+		reporter   string
+		reporterIf uint32
+		device     string
+		port       string
+	}
+	sighted := map[sightKey]bool{}
 	for _, r := range rows {
 		remote := remoteNode(r)
 		if remote == "" || remote == r.localExporter {
@@ -643,6 +691,28 @@ func buildTopology(rows []lldpRow, devices map[string]devInfo, ifaces []ifaceRow
 		remotePort := strings.TrimSpace(r.remotePortID)
 		if remoteIf != 0 {
 			remotePort = firstNonEmpty(snap.ifName[portKey{remote, remoteIf}], remotePort)
+		}
+
+		if !nodes[remote].node.Discovered {
+			sk := saidKey{r.localExporter, remote}
+			if said[sk] == nil {
+				said[sk] = map[uint32]bool{}
+			}
+			said[sk][r.localIfIndex] = true
+			sight := sightKey{r.localExporter, r.localIfIndex, remote, normPort(remotePort)}
+			if !sighted[sight] {
+				sighted[sight] = true
+				snap.seenBy[remote] = append(snap.seenBy[remote], SeenByNeighbor{
+					Reporter:        r.localExporter,
+					ReporterName:    devices[r.localExporter].sysName,
+					ReporterPort:    localPort,
+					ReporterIfIndex: r.localIfIndex,
+					Port:            remotePort,
+					IfIndex:         remoteIf,
+					DiscoveryProto:  r.proto,
+					LastSeen:        r.lastSeen,
+				})
+			}
 		}
 
 		k := edgeKey{a: r.localExporter, aIf: r.localIfIndex, b: remote, bIf: remoteIf}
@@ -670,6 +740,17 @@ func buildTopology(rows []lldpRow, devices map[string]devInfo, ifaces []ifaceRow
 		}
 		if r.lastSeen.After(e.lastSeen) {
 			e.lastSeen = r.lastSeen
+		}
+	}
+
+	for device, sightings := range snap.seenBy {
+		for i := range sightings {
+			own := said[saidKey{device, sightings[i].Reporter}]
+			if sightings[i].IfIndex != 0 {
+				sightings[i].ReportedHere = own[sightings[i].IfIndex]
+			} else {
+				sightings[i].ReportedHere = len(own) > 0
+			}
 		}
 	}
 

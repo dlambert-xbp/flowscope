@@ -42,6 +42,7 @@ const (
 	OIDIfOutDiscards  = "1.3.6.1.2.1.2.2.1.19"
 
 	// IF-MIB ifXTable extensions (use these where available).
+	OIDIfName      = "1.3.6.1.2.1.31.1.1.1.1"  // the name the device's own CLI uses
 	OIDIfHighSpeed = "1.3.6.1.2.1.31.1.1.1.15" // Mbps; preferred over ifSpeed
 	OIDIfAlias     = "1.3.6.1.2.1.31.1.1.1.18" // operator description
 

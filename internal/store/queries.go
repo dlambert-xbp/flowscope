@@ -641,6 +641,11 @@ type Device struct {
 	LastSeen    time.Time `json:"last_seen"`   // epoch when SNMP knows the device but no flow records in window
 	IfaceCount  uint64    `json:"iface_count"`
 	LastWalked  time.Time `json:"last_walked"` // latest polled_at from device_inventory; epoch when never walked
+	// SNMPIntervalSec is the walk interval of the SNMP credential bound
+	// to the device, 0 when none is bound (the snmp service then uses
+	// its own default). It says how old last_walked may be before SNMP
+	// has stopped answering.
+	SNMPIntervalSec uint32 `json:"snmp_interval_sec"`
 	// LastHeard is when anything was last received from the exporter
 	// (flow records, counter samples, NetFlow v9 / IPFIX datagrams), per
 	// exporter_last_seen. Unlike LastSeen it does not depend on the
@@ -724,6 +729,11 @@ WITH
     FROM exporter_last_seen
     GROUP BY exporter
   ),
+  cred AS (
+    SELECT exporter, argMax(interval_sec, updated_at) AS a_interval_sec
+    FROM snmp_credentials
+    GROUP BY exporter
+  ),
   all_exporters AS (
     SELECT exporter FROM (
         SELECT exporter FROM flow_agg
@@ -748,6 +758,7 @@ SELECT
     ifNull(f.last_seen,  toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS last_seen,
     ifNull(i.iface_count, toUInt64(0)) AS iface_count,
     ifNull(inv.last_polled, toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) AS last_walked,
+    ifNull(c.a_interval_sec, toUInt32(0)) AS a_snmp_interval_sec,
     if(h.a_last_heard > toDateTime64(0, 3, 'UTC'), h.a_last_heard,
        least(ifNull(f.last_seen, toDateTime64(0, 3, 'UTC')), now64(3, 'UTC'))) AS last_heard
 FROM all_exporters AS a
@@ -755,6 +766,7 @@ LEFT JOIN flow_agg  AS f ON a.exporter = f.exporter
 LEFT JOIN iface_agg AS i ON a.exporter = i.exporter
 LEFT JOIN inv             ON a.exporter = inv.exporter
 LEFT JOIN heard     AS h ON a.exporter = h.exporter
+LEFT JOIN cred      AS c ON a.exporter = c.exporter
 ORDER BY bytes DESC, sys_name, a.exporter`
 	args := append([]any{}, obsArgs...)
 	args = append(args, tsArgs...)
@@ -778,6 +790,7 @@ ORDER BY bytes DESC, sys_name, a.exporter`
 			&d.FirstSeen, &d.LastSeen,
 			&d.IfaceCount,
 			&d.LastWalked,
+			&d.SNMPIntervalSec,
 			&lastHeard,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan device: %w", err)
@@ -879,6 +892,13 @@ GROUP BY exporter`
 	// this exporter — 404.
 	if !hasFlowRow && !hasInvRow && !hasHeardRow {
 		return nil, ErrNotFound
+	}
+
+	// The bound SNMP credential's walk interval; none bound leaves 0.
+	if err := conn.QueryRow(ctx,
+		`SELECT argMax(interval_sec, updated_at) FROM snmp_credentials WHERE exporter = ? GROUP BY exporter`,
+		expIP).Scan(&d.SNMPIntervalSec); err != nil && !isNoRows(err) {
+		return nil, fmt.Errorf("store: query device snmp interval: %w", err)
 	}
 
 	// Interface count for this exporter.

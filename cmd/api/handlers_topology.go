@@ -247,9 +247,17 @@ func (h *handlers) deviceNeighbors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// What the other devices say about this one comes from the same
+	// graph the map draws, so the two cannot disagree about a link.
+	snap, err := h.topologySnapshot(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"exporter":  exporter.Unmap().String(),
 		"count":     len(rows),
 		"neighbors": rows,
+		"seen_by":   snap.SeenBy(exporter),
 	})
 }
