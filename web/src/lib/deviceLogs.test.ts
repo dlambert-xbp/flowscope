@@ -262,4 +262,26 @@ describe('deviceClockDiffers', () => {
     expect(deviceClockDiffers(at, '2026-12-17T10:15:04.981Z')).toBe(true)
     expect(deviceClockDiffers(at, '2000-03-01T00:00:36Z')).toBe(true)
   })
+
+  it('takes a zone-less stamp a whole zone offset away for local time, not a wrong clock', () => {
+    // Eastern standard time, read as UTC: five hours behind.
+    expect(deviceClockDiffers(at, '2026-12-17T05:15:02Z', 'rfc3164')).toBe(false)
+    expect(deviceClockDiffers(at, '2026-12-17T05:15:04Z', 'rfc3164')).toBe(false)
+    // Ahead of UTC, and zones on the half and quarter hour.
+    expect(deviceClockDiffers(at, '2026-12-17T15:45:02Z', 'rfc3164')).toBe(false)
+    expect(deviceClockDiffers(at, '2026-12-18T00:15:02Z', 'rfc3164')).toBe(false)
+  })
+
+  it('still shows a zone-less stamp that is off by something else', () => {
+    expect(deviceClockDiffers(at, '2026-12-17T05:10:02Z', 'rfc3164')).toBe(true)
+    expect(deviceClockDiffers(at, '2026-12-17T10:14:02Z', 'rfc3164')).toBe(true)
+    // Further than any zone is from UTC.
+    expect(deviceClockDiffers(at, '2026-12-16T10:15:02Z', 'rfc3164')).toBe(true)
+    expect(deviceClockDiffers(at, '2026-03-01T00:00:36Z', 'rfc3164')).toBe(true)
+  })
+
+  it('never excuses a stamp that carries its zone', () => {
+    expect(deviceClockDiffers(at, '2026-12-17T05:15:02Z', 'rfc5424')).toBe(true)
+    expect(deviceClockDiffers(at, '2026-12-17T05:15:02Z')).toBe(true)
+  })
 })

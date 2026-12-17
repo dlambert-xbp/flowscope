@@ -413,7 +413,7 @@ function LogRow({ log, open, onToggle }: { log: DeviceLog; open: boolean; onTogg
   const host = displayText(log.hostname)
   const procid = displayText(log.procid)
   const long = isLongMessage(message)
-  const deviceClock = deviceClockDiffers(log.received_at, log.device_time)
+  const deviceClock = deviceClockDiffers(log.received_at, log.device_time, log.format)
     ? `device clock: ${fmt.time(log.device_time)}`
     : ''
   const under = [deviceClock, host].filter((s) => s !== '').join(' · ')
@@ -428,7 +428,7 @@ function LogRow({ log, open, onToggle }: { log: DeviceLog; open: boolean; onTogg
             className="text-[10.5px] text-faint truncate"
             title={
               deviceClock
-                ? `${under}\nthe device's own timestamp, more than 2 s from when the message arrived; one sent without a zone is read as UTC`
+                ? `${under}\nthe device's own timestamp, more than 2 s from when the message arrived; one sent without a zone is read as UTC, and is not shown when it is a whole zone offset away`
                 : under
             }
             data-testid="device-logs-row-detail"

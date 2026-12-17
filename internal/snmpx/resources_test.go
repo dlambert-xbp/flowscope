@@ -213,3 +213,163 @@ func contains(list []string, s string) bool {
 	}
 	return false
 }
+
+// supplyMIB is a device with two power supplies, as an Arista reports
+// them: each supply is an entity of class powerSupply holding sensors
+// that carry the same names in both supplies, one level down (a sensor
+// sits in a container inside the supply). There is also a board
+// temperature sensor outside any supply. volts2 is the second supply's
+// output voltage; status2 the operational status of its current sensor.
+func supplyMIB(volts2, status2 int) []gosnmp.SnmpPDU {
+	mib := []gosnmp.SnmpPDU{pduInt("1.3.6.1.6.3.10.2.1.3.0", 86400)}
+	entity := func(idx int, name, descr string, class, parent int) {
+		i := fmt.Sprint(idx)
+		if name != "" {
+			mib = append(mib, pduStr(OIDEntPhysicalName+"."+i, name))
+		}
+		mib = append(mib,
+			pduStr(OIDEntPhysicalDescr+"."+i, descr),
+			pduInt(OIDEntPhysicalClass+"."+i, class),
+			pduInt(OIDEntPhysicalContainedIn+"."+i, parent),
+		)
+	}
+	sensor := func(idx, typ, value, status int, units string) {
+		i := fmt.Sprint(idx)
+		mib = append(mib,
+			pduInt(OIDEntPhySensorType+"."+i, typ),
+			pduInt(OIDEntPhySensorScale+"."+i, 9),
+			pduInt(OIDEntPhySensorPrecision+"."+i, 1),
+			pduInt(OIDEntPhySensorValue+"."+i, value),
+			pduInt(OIDEntPhySensorOperStatus+"."+i, status),
+			pduStr(OIDEntPhySensorUnitsDisplay+"."+i, units),
+		)
+	}
+	entity(1, "Chassis", "chassis", 3, 0)
+	entity(10, "Board sensor", "board", 8, 1)
+	sensor(10, 8, 400, 1, "Celsius")
+	for n, supply := range []int{100, 200} {
+		entity(supply, fmt.Sprintf("PowerSupply%d", n+1), "power supply", 6, 1)
+		entity(supply+1, "", "sensor container", 5, supply)
+		entity(supply+11, "", "Output voltage sensor", 8, supply+1)
+		entity(supply+12, "", "Output current sensor", 8, supply+1)
+		// Already carries the supply's name: not prefixed again.
+		entity(supply+13, fmt.Sprintf("PowerSupply%d Fan 1 Sensor 1", n+1), "fan", 8, supply+1)
+		volts, status := 120, 1
+		if n == 1 {
+			volts, status = volts2, status2
+		}
+		sensor(supply+11, 4, volts, 1, "Volts")
+		sensor(supply+12, 5, 85, status, "Amperes")
+		sensor(supply+13, 10, 90000, 1, "RPM")
+	}
+	return mib
+}
+
+// supplyKeys renders the samples that matter for power supplies.
+func supplyKeys(samples []ResourceSample) []string {
+	var out []string
+	for _, r := range samples {
+		v := fmt.Sprintf("%g%s", r.ValueNumeric, r.Unit)
+		if r.Unit == supplyStateUnit {
+			v = fmt.Sprintf("%g%%/%g", r.ValuePercent, r.ValueNumeric)
+		}
+		out = append(out, string(r.Kind)+"/"+r.Component+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestWalkResourcesPowerSupplies(t *testing.T) {
+	walk := func(t *testing.T, mib []gosnmp.SnmpPDU) []string {
+		t.Helper()
+		agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mib})
+		got, err := walkResources(openAgentSession(t, agent, "public"))
+		if err != nil {
+			t.Fatalf("walkResources: %v", err)
+		}
+		return supplyKeys(got)
+	}
+
+	// Each supply's sensors are stored under the supply's name, so the
+	// two supplies do not share a component, and each supply has a state.
+	t.Run("two healthy supplies", func(t *testing.T) {
+		want := []string{
+			"current/PowerSupply1 Output current sensor=8.5Amperes",
+			"current/PowerSupply2 Output current sensor=8.5Amperes",
+			"fan/PowerSupply1 Fan 1 Sensor 1=9000RPM",
+			"fan/PowerSupply2 Fan 1 Sensor 1=9000RPM",
+			"power/PowerSupply1=0%/1",
+			"power/PowerSupply2=0%/1",
+			"temperature/Board sensor=40Celsius",
+			"voltage/PowerSupply1 Output voltage sensor=12Volts",
+			"voltage/PowerSupply2 Output voltage sensor=12Volts",
+		}
+		if got := walk(t, supplyMIB(120, 1)); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("samples = %v\nwant %v", got, want)
+		}
+	})
+
+	t.Run("a supply with no output voltage is a fault", func(t *testing.T) {
+		got := walk(t, supplyMIB(0, 1))
+		for _, k := range []string{"power/PowerSupply1=0%/1", "power/PowerSupply2=100%/0"} {
+			if !contains(got, k) {
+				t.Errorf("no sample %s in %v", k, got)
+			}
+		}
+	})
+
+	// The sensor's reading is left out, as any sensor's that is not
+	// operational is; the supply it belongs to is a fault.
+	t.Run("a supply with a sensor that is not operational is a fault", func(t *testing.T) {
+		got := walk(t, supplyMIB(120, 3))
+		for _, k := range []string{"power/PowerSupply1=0%/1", "power/PowerSupply2=100%/0"} {
+			if !contains(got, k) {
+				t.Errorf("no sample %s in %v", k, got)
+			}
+		}
+		if contains(got, "current/PowerSupply2 Output current sensor=8.5Amperes") {
+			t.Errorf("the reading of a sensor that is not operational was kept: %v", got)
+		}
+	})
+
+	// A device that says how its supplies are (Cisco FRU control) is
+	// taken at its word; the supply is not listed a second time.
+	t.Run("the device's own supply status wins", func(t *testing.T) {
+		mib := append(supplyMIB(0, 1),
+			pduInt(OIDCefcFRUPowerOperStatus+".100", 2),
+			pduInt(OIDCefcFRUPowerOperStatus+".200", 2),
+		)
+		var states []string
+		for _, k := range walk(t, mib) {
+			if strings.HasPrefix(k, "power/") {
+				states = append(states, k)
+			}
+		}
+		want := []string{"power/PowerSupply1=0%/2", "power/PowerSupply2=0%/2"}
+		if fmt.Sprint(states) != fmt.Sprint(want) {
+			t.Errorf("supply states = %v, want %v", states, want)
+		}
+	})
+}
+
+// A device with sensors but no entPhysicalClass or
+// entPhysicalContainedIn keeps its sensors as they were, with no
+// supply states.
+func TestWalkResourcesSensorsWithoutAnEntityTree(t *testing.T) {
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": resourceMIB(2)})
+	got, err := walkResources(openAgentSession(t, agent, "public"))
+	if err != nil {
+		t.Fatalf("walkResources: %v", err)
+	}
+	keys := sampleKeys(got)
+	for _, k := range []string{"temperature/Temp 1=40.1C", "temperature/Temp 2=40.2C"} {
+		if !contains(keys, k) {
+			t.Errorf("no sample %s in %v", k, keys)
+		}
+	}
+	for _, r := range got {
+		if r.Kind == ResourceKindPower {
+			t.Errorf("a power sample with no power supply: %+v", r)
+		}
+	}
+}

@@ -54,6 +54,14 @@ const RESOURCES = [
   sensor('temperature', 'Hotspot', 'Celsius', 45),
   sensor('temperature', 'Inlet', 'Celsius', 30),
   sensor('fan', 'Fan 1', 'RPM', 8400),
+  // An optic's own sensors: hotter than the device, and "power" that
+  // is light, not a power supply. None of it is device health.
+  sensor('temperature', 'DOM Temperature Sensor for Ethernet1', 'Celsius', 70),
+  sensor('power', 'DOM RX Power Sensor for Ethernet1', 'mW', 0.04),
+  sensor('power', 'DOM TX Power Sensor for Ethernet1', 'mW', 0.5),
+  // The two power supplies, as the walker reports their state.
+  { ...sensor('power', 'PowerSupply1', 'state', 1), latest_percent: 0 },
+  { ...sensor('power', 'PowerSupply2', 'state', 1), latest_percent: 0 },
 ]
 
 type Stub = { unit: string | null; puts: { name: string; value: unknown }[] }
@@ -168,6 +176,26 @@ test('temperatures read in Fahrenheit when no unit was chosen', async ({ page })
   await expect(legend.nth(0)).toContainText('113.0 °F')
   await expect(legend.nth(1)).toContainText('Inlet')
   await expect(legend.nth(1)).toContainText('86.0 °F')
+  expectNoErrors(errors)
+})
+
+test('the power tile counts the power supplies, and optics are left out of device health', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stubAll(page, 'C')
+  await page.goto(`/?tab=devices&device=${EXPORTER}`)
+
+  const power = page.getByTestId('resource-tile-power')
+  await expect(power.getByTestId('resource-tile-value')).toHaveText('ALL OK')
+  await expect(power.getByTestId('resource-tile-context')).toHaveText('2 supplies')
+  // The optic at 70 °C does not become the device's temperature.
+  await expect(tileValue(page, 'temperature')).toHaveText('45.0 °C')
+  await expect(page.getByTestId('resources-optics-note')).toContainText('3 optic readings')
+
+  await power.click()
+  const legend = page.getByTestId('resource-legend-row')
+  await expect(legend).toHaveCount(2)
+  await expect(legend.nth(0)).toContainText('PowerSupply1')
+  await expect(legend.nth(0)).toContainText('OK')
   expectNoErrors(errors)
 })
 

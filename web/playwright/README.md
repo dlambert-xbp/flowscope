@@ -288,7 +288,9 @@ notice immediately if broken:
     temperature tile and its expanded chart legend read in Fahrenheit
     by default and in Celsius when the site setting says so, a fan is
     never converted, and Settings → General saves the chosen unit as
-    `temperature_unit`.
+    `temperature_unit`; the power tile counts the power supplies, and
+    an optic's own sensors are left out of every tile and counted in
+    a note.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

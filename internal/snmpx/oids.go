@@ -107,6 +107,7 @@ const (
 	// when entPhysicalClass = 6 (powerSupply).
 	OIDEntPhysicalName        = "1.3.6.1.2.1.47.1.1.1.1.7"
 	OIDEntPhysicalClass       = "1.3.6.1.2.1.47.1.1.1.1.5"
+	OIDEntPhysicalContainedIn = "1.3.6.1.2.1.47.1.1.1.1.4" // entPhysicalIndex of the parent; 0 at the top
 	OIDEntPhysicalDescr       = "1.3.6.1.2.1.47.1.1.1.1.2"
 
 	// ENTITY-SENSOR-MIB (RFC 3433) — standardised per-sensor readings
