@@ -5,6 +5,7 @@ import {
   contextList,
   contextRatio,
   contextSubject,
+  contextView,
   countText,
   investigateLookup,
   matchesInvestigate,
@@ -210,6 +211,31 @@ describe('countText', () => {
     expect(countText(1)).toBe('1 anomaly')
     expect(countText(0)).toBe('0 anomalies')
     expect(countText(14)).toBe('14 anomalies')
+  })
+})
+
+describe('contextView', () => {
+  const none = { count: 0 }
+  const some = { count: 3 }
+
+  it('follows the lookup before its first answer', () => {
+    expect(contextView(null, true, false)).toBe('loading')
+    expect(contextView(null, false, true)).toBe('error')
+    expect(contextView(null, false, false)).toBe('hidden')
+  })
+
+  it('says none only when the lookup said so', () => {
+    expect(contextView(none, false, false)).toBe('empty')
+  })
+
+  it('does not go on saying none when a refresh fails after an empty answer', () => {
+    // The query keeps its last data, the empty page, next to the error.
+    expect(contextView(none, false, true)).toBe('error')
+  })
+
+  it('keeps rows that loaded before a failed refresh, marked', () => {
+    expect(contextView(some, false, false)).toBe('rows')
+    expect(contextView(some, false, true)).toBe('stale')
   })
 })
 

@@ -442,7 +442,7 @@ paths:
       operationId: listAnomalies
       tags: [alerts]
       summary: "Anomalies of a window, newest opened first, open or closed."
-      description: "An anomaly is an alert whose rule instance has the class anomaly, by its own choice or by its template's default. Anomalies are left out of /api/alerts and /api/alerts/summary and are not sent to notification channels; /api/alerts/{id} and its ack and close still take an anomaly's id. The window is the trailing hours, or from..to when both are given; an anomaly is in it when the time from its opened_at to its last_active_at overlaps it. exporter and addr narrow the list."
+      description: "An anomaly is an alert whose rule instance has the class anomaly, by its own choice or by its template's default. Anomalies are left out of /api/alerts and /api/alerts/summary and are not sent to notification channels; /api/alerts/{id} and its ack and close still take an anomaly's id. The window is the trailing hours, or from..to when both are given; an anomaly is in it when the time from its opened_at to its last_active_at overlaps it. An anomaly keeps one id however often its condition comes back. With hours it is listed as it is now, its newest occurrence. With from and to it is listed once, as the newest of its occurrences that overlap the window: opened_at, first_opened_at, last_active_at, state, active, ended_at, severity, title, body and labels (so exporter too) are that occurrence's, read up to the window's end, and may differ from what hours or /api/alerts/{id} give for the same id. exporter and addr narrow the list, by the labels of the occurrence listed."
       x-flowscope-scope: read
       parameters:
         - name: hours

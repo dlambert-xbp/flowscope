@@ -27,6 +27,7 @@ import (
 
 	"github.com/dlambert-xbp/flowscope/internal/alertclass"
 	"github.com/dlambert-xbp/flowscope/internal/obs"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 /* ----------------------- InterfaceOperStatusChange ----------------------- */
@@ -689,6 +690,14 @@ type flowPair struct{ src, dst string }
 // way. A pair with no rows left in the hour (the hour turned between
 // the two queries) is not in it.
 //
+// Only senders that are devices right now are candidates
+// (store.SQLHiddenExporters): a pending or ignored sender's flows are
+// stored, or were until it was ignored, and it could otherwise be
+// named, an address with no device page that the burst rule and the
+// device filter leave out. The top reporter among the listed devices
+// is named instead; a pair only hidden senders reported is not in the
+// map.
+//
 // The pairs are matched one by one with OR, at most the 25 the rule
 // keeps, and only the current hour is read.
 func baselineTopExporters(ctx context.Context, conn driver.Conn, pairs []flowPair) (map[flowPair]string, error) {
@@ -708,6 +717,7 @@ FROM (
     SELECT src_addr, dst_addr, exporter, sum(bytes) AS pair_bytes
     FROM flows
     WHERE observed >= toStartOfHour(now())
+      AND exporter NOT IN (` + store.SQLHiddenExporters + `)
       AND (` + pairsWhere(len(pairs)) + `)
     GROUP BY src_addr, dst_addr, exporter
 )

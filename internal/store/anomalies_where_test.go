@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -31,7 +32,9 @@ func TestAnomalyWhere_TrailingHours(t *testing.T) {
 }
 
 // An explicit window is an overlap test: opened before it ends, still
-// active after it starts. Both ends are bound in milliseconds.
+// active after it starts. Its end is in the episodes it reads, which
+// hold only what had opened by then; its start is bound here, in
+// milliseconds.
 func TestAnomalyWhere_ExplicitWindow(t *testing.T) {
 	from := time.Date(2026, 12, 1, 10, 0, 0, 250_000_000, time.UTC)
 	to := from.Add(2 * time.Hour)
@@ -39,13 +42,32 @@ func TestAnomalyWhere_ExplicitWindow(t *testing.T) {
 	if strings.Contains(cond, "now()") {
 		t.Errorf("an explicit window still reads the trailing hours: %q", cond)
 	}
-	iOpened := strings.Index(cond, "opened_at <=")
-	iActive := strings.Index(cond, "last_active_at >=")
-	if iOpened < 0 || iActive < 0 || iOpened > iActive {
-		t.Fatalf("not the overlap test in the order its arguments are bound: %q", cond)
+	if !strings.Contains(cond, "last_active_at >=") {
+		t.Fatalf("not the comparison with the window's start: %q", cond)
 	}
-	if want := []any{to.UnixMilli(), from.UnixMilli()}; !reflect.DeepEqual(args, want) {
-		t.Errorf("binds %v, want %v (to, then from)", args, want)
+	if want := []any{from.UnixMilli()}; !reflect.DeepEqual(args, want) {
+		t.Errorf("binds %v, want %v (from)", args, want)
+	}
+	cte := anomalyEpisodesCTE(to)
+	if !strings.HasPrefix(cte, "anomaly_episodes AS (") {
+		t.Errorf("the episodes are not defined as anomaly_episodes: %.40q", cte)
+	}
+	// The end is written as a number, to the millisecond, and nothing
+	// in the text is left for the driver to bind.
+	if !strings.Contains(cte, fmt.Sprintf("toInt64(%d)", to.UnixMilli())) || strings.Contains(cte, "?") {
+		t.Errorf("the window's end is not in the episodes as %d, or a placeholder is: %s", to.UnixMilli(), cte)
+	}
+	// Episodes are read from anomalies' rows only, and give every
+	// column the alert reader scans.
+	if !strings.Contains(cte, SQLAnomalyOwner(AlertOwnerExpr, "rule_id")) {
+		t.Error("the episodes are not limited to anomalies by SQLAnomalyOwner")
+	}
+	for _, col := range strings.Split(alertColumns, ",") {
+		col = strings.TrimSpace(col)
+		if !strings.Contains(cte, " AS "+col+",") && !strings.Contains(cte, " AS "+col+"\n") &&
+			!strings.Contains(cte, "\n        "+col+",\n") {
+			t.Errorf("the episodes have no column %q", col)
+		}
 	}
 	// One end alone is not a window.
 	cond, args = anomalyWhere(AnomalyQuery{Hours: 6, From: from})
@@ -78,7 +100,7 @@ func TestAnomalyWhere_AddressFilters(t *testing.T) {
 	// Everything at once: the arguments come in the order of the text.
 	from := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	cond, args = anomalyWhere(AnomalyQuery{From: from, To: from.Add(time.Hour), Exporter: exporter, Addr: addr})
-	want := []any{from.Add(time.Hour).UnixMilli(), from.UnixMilli(), "192.0.2.10", "198.51.100.7", "198.51.100.7"}
+	want := []any{from.UnixMilli(), "192.0.2.10", "198.51.100.7", "198.51.100.7"}
 	if !reflect.DeepEqual(args, want) {
 		t.Errorf("binds %v, want %v", args, want)
 	}
@@ -107,5 +129,25 @@ func TestAnomalyWhere_UnspecifiedMatchesNothing(t *testing.T) {
 	cond, args := anomalyWhere(AnomalyQuery{Addr: netip.MustParseAddr("0.0.0.0")})
 	if strings.Contains(cond, "AND 0") || len(args) != 2 {
 		t.Errorf("0.0.0.0: %q with %v", cond, args)
+	}
+}
+
+// The names of a page's devices are read in one query: every label
+// once, grouped by the address it names in the form the column holds.
+func TestSysNameLookup(t *testing.T) {
+	got := sysNameLookup([]string{
+		"192.0.2.1", "::ffff:192.0.2.1", "192.0.2.1", // one device, two spellings, one repeated
+		"2001:db8::10",
+		"edge-01", "", // not addresses
+	})
+	want := map[netip.Addr][]string{
+		netip.MustParseAddr("::ffff:192.0.2.1"): {"192.0.2.1", "::ffff:192.0.2.1"},
+		netip.MustParseAddr("2001:db8::10"):     {"2001:db8::10"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("lookup = %v, want %v", got, want)
+	}
+	if got := sysNameLookup(nil); len(got) != 0 {
+		t.Errorf("no labels: %v, want nothing", got)
 	}
 }

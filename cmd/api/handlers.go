@@ -842,7 +842,9 @@ func (h *handlers) forgetDevice(w http.ResponseWriter, r *http.Request) {
 //
 // They are the alerts /api/alerts leaves out (store.SQLAnomalyOwner).
 // The window is the trailing hours, or from..to when both are given;
-// an anomaly is in it when the time it was active overlaps it.
+// an anomaly is in it when the time it was active overlaps it. With
+// from..to an anomaly that has come back since is still found, and is
+// described as it was in that window (see store.QueryAnomalies).
 // exporter keeps the anomalies about one device and addr those whose
 // source or destination is that address. server_time is ClickHouse's
 // clock, the one opened_at and ended_at were stamped against, so the

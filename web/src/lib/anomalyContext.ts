@@ -129,6 +129,27 @@ export function contextList<T extends { id: string }>(
   return { rows, more: count - rows.length, count }
 }
 
+// ContextView is what a section shows for the state of its lookup:
+//
+//   - 'error': nothing to show and the lookup failing.
+//   - 'loading': the first answer is on its way.
+//   - 'hidden': nothing asked yet.
+//   - 'empty': the lookup answered that there are none.
+//   - 'rows': the rows. 'stale' is 'rows' whose refresh failed.
+export type ContextView = 'error' | 'loading' | 'hidden' | 'empty' | 'rows' | 'stale'
+
+// contextView decides that. A failed lookup is never shown as "none":
+// that would read as all clear when nothing was checked. It holds for
+// a refresh that failed after an empty answer too, since the query
+// keeps its last data and "none" may no longer be true. Rows that
+// loaded before a failed refresh stay, marked as not refreshed: they
+// did happen.
+export function contextView(list: { count: number } | null, loading: boolean, failed: boolean): ContextView {
+  if (!list) return failed ? 'error' : loading ? 'loading' : 'hidden'
+  if (list.count === 0) return failed ? 'error' : 'empty'
+  return failed ? 'stale' : 'rows'
+}
+
 // contextSubject is what an anomaly is about, as a section's row says
 // it: the pair, or its scope when it is not about a pair.
 export function contextSubject(a: ContextAnomaly): string {

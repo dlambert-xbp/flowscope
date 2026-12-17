@@ -290,7 +290,10 @@ export type Anomaly = Alert & {
 // window, newest opened first. total counts the whole window; from and
 // to are the window that was read (absent from an api older than the
 // fields); server_time is the clock opened_at and ended_at were
-// stamped against.
+// stamped against. Asked with hours, an anomaly is given as it is now.
+// Asked with from and to, it is given as it was in that window (its
+// times, state, title and labels then), under the same id: the same
+// condition can come back, and a past window is about the earlier time.
 export type AnomaliesResponse = {
   anomalies: Anomaly[]
   total: number

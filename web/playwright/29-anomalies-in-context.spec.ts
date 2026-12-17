@@ -94,6 +94,16 @@ async function stubAnomalies(page: Page): Promise<Asked[]> {
   return asked
 }
 
+// The stubbed alerts are open, so the window the app asks for around
+// one ends an hour from now and is held to the 90 days the api takes.
+// Their times are therefore set against the clock of the run, in whole
+// seconds: fixed dates would fall out of that span as they age, and
+// the window would no longer start an hour before the alert opened.
+const HOUR_MS = 3_600_000
+const ALERT_OPENED_MS = Math.floor(Date.now() / 1000) * 1000 - 2 * HOUR_MS
+const ALERT_OPENED_AT = new Date(ALERT_OPENED_MS).toISOString()
+const ALERT_LAST_ACTIVE_AT = new Date(ALERT_OPENED_MS + 2 * HOUR_MS - 60_000).toISOString()
+
 function alert(id: string, exporter: string, title: string) {
   return {
     id,
@@ -108,9 +118,9 @@ function alert(id: string, exporter: string, title: string) {
     body: 'stubbed for the anomalies-in-context spec',
     runbook: '',
     actor: 'engine',
-    opened_at: '2026-12-15T10:00:00Z',
-    first_opened_at: '2026-12-15T10:00:00Z',
-    last_active_at: '2026-12-15T12:29:00Z',
+    opened_at: ALERT_OPENED_AT,
+    first_opened_at: ALERT_OPENED_AT,
+    last_active_at: ALERT_LAST_ACTIVE_AT,
     labels: exporter ? { exporter } : {},
     exporter,
   }
@@ -221,7 +231,7 @@ test("an alert's detail lists the anomalies on its device around its time and li
   // Asked for that device, from an hour before the alert opened.
   const around = asked.filter((a) => a.from !== null && a.exporter === EDGE)
   expect(around.length).toBeGreaterThan(0)
-  expect(around[0].from).toBe('2026-12-15T09:00:00.000Z')
+  expect(around[0].from).toBe(new Date(ALERT_OPENED_MS - HOUR_MS).toISOString())
   expect(around[0].hours).toBeNull()
 
   // The link lands on the list narrowed to the device, and the Alerts

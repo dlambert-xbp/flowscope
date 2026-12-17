@@ -39,6 +39,7 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 		edge            = "192.0.2.1"
 		core            = "192.0.2.2"
 		v6Device        = "2001:db8::10"
+		ignored         = "192.0.2.3" // a sender an operator ignored within the hour
 	)
 	rows := []fixtureFlow{
 		// Both devices saw the pair this hour; the core saw four times
@@ -50,6 +51,12 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 		// The reverse direction is another pair, seen mostly on the
 		// edge; it must not decide the forward one.
 		{Observed: now, Exporter: edge, SrcAddr: "203.0.113.9", DstAddr: "198.51.100.7", Bytes: 9 * gb, Packets: 100},
+		// A sender that was ignored during the hour reported more of the
+		// pair than either device before it was. It is not a device, so
+		// it is not the one named.
+		{Observed: now, Exporter: ignored, SrcAddr: "198.51.100.7", DstAddr: "203.0.113.9", Bytes: 9 * gb, Packets: 100},
+		// And a pair only that sender reported.
+		{Observed: now, Exporter: ignored, SrcAddr: "198.51.100.30", DstAddr: "203.0.113.30", Bytes: 9 * gb, Packets: 100},
 		// An IPv6 pair on an IPv6 exporter.
 		{Observed: now, Exporter: v6Device, SrcAddr: "2001:db8::1", DstAddr: "2001:db8::2", Bytes: 6 * gb, Packets: 100},
 	}
@@ -63,6 +70,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 		)
 	}
 	insertFlows(ctx, t, h.Conn, rows)
+	insertOne(ctx, t, h.Conn, `INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
+		toIPv6Bytes(ignored), "ignored", now.Add(-time.Second), "tester")
 
 	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: gb}
 	violations, err := rule.Evaluate(ctx, h.Conn)
@@ -87,10 +96,12 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 	}
 
 	// The lookup by itself: a pair with no rows this hour is simply not
-	// in the answer, next to one that is.
+	// in the answer, next to one that is. Neither is a pair that only
+	// a hidden sender reported.
 	top, err := baselineTopExporters(ctx, h.Conn, []flowPair{
 		{src: "::ffff:198.51.100.7", dst: "::ffff:203.0.113.9"},
 		{src: "::ffff:198.51.100.99", dst: "::ffff:203.0.113.99"},
+		{src: "::ffff:198.51.100.30", dst: "::ffff:203.0.113.30"},
 	})
 	if err != nil {
 		t.Fatalf("baselineTopExporters: %v", err)

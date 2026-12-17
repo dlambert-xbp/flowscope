@@ -8,6 +8,7 @@ import {
   contextList,
   contextRatio,
   contextSubject,
+  contextView,
   countText,
   investigateLookup,
   matchesInvestigate,
@@ -31,9 +32,8 @@ const KEY = ['alerts', 'anomalies'] as const
 /* ----------------------------- shared rows ----------------------------- */
 
 // ContextBody is the inside of a section: its rows and the link, or
-// why there are none. A lookup that failed says so, because "none"
-// would read as all clear when nothing was checked. Rows that loaded
-// before a failed refresh stay.
+// why there are none. Which of those it is, a failed lookup included,
+// is contextView's decision.
 function ContextBody({
   testid,
   list,
@@ -51,30 +51,29 @@ function ContextBody({
   linkLabel: string
   onOpen: () => void
 }) {
-  if (!list) {
-    if (error) {
-      return (
-        <div data-testid={`${testid}-error`} role="alert" className="px-6 py-4 text-crit font-mono text-[12px]">
-          anomalies could not be looked up · {error.message}
-        </div>
-      )
-    }
-    if (loading) {
-      return (
-        <div data-testid={`${testid}-loading`} className="px-6 py-4 text-faint font-mono text-[12px]">
-          loading…
-        </div>
-      )
-    }
-    return null
+  const view = contextView(list, loading, error !== null)
+  if (view === 'error') {
+    return (
+      <div data-testid={`${testid}-error`} role="alert" className="px-6 py-4 text-crit font-mono text-[12px]">
+        anomalies could not be looked up · {error?.message}
+      </div>
+    )
   }
-  if (list.count === 0) {
+  if (view === 'loading') {
+    return (
+      <div data-testid={`${testid}-loading`} className="px-6 py-4 text-faint font-mono text-[12px]">
+        loading…
+      </div>
+    )
+  }
+  if (view === 'empty') {
     return (
       <div data-testid={`${testid}-empty`} className="px-6 py-4 text-faint font-mono text-[12px]">
         {empty}
       </div>
     )
   }
+  if (view === 'hidden' || !list) return null
   return (
     <div data-testid={`${testid}-list`}>
       <div className="flex items-baseline gap-3 px-6 pt-3 font-mono text-[12px]">
@@ -118,9 +117,9 @@ function ContextBody({
           +{fmt.num(list.more)} more
         </div>
       )}
-      {error && (
+      {view === 'stale' && (
         <div data-testid={`${testid}-stale`} role="alert" className="px-6 pb-3 text-crit font-mono text-[11.5px]">
-          could not refresh · {error.message}
+          could not refresh · {error?.message}
         </div>
       )}
     </div>

@@ -14,6 +14,7 @@ import (
 	"context"
 	"net/netip"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -378,5 +379,144 @@ func TestAnomalies_Filters(t *testing.T) {
 	}
 	if len(page) != 1 || page[0].Scope != "p1" || total != 4 {
 		t.Errorf("second row of the device's list = %+v (total %d), want p1 of 4", page, total)
+	}
+}
+
+// A window in the past finds what was anomalous then, also when the
+// same anomaly has come back since: a baseline anomaly keeps one
+// identity per address pair, and alert_state holds only its newest
+// occurrence. The row describes the occurrence in the window.
+func TestAnomalies_PastOccurrence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	integration.MustExec(ctx, t, h.Conn, "TRUNCATE TABLE alert_rule_instances")
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	at := func(minutesAgo int) time.Time { return now.Add(-time.Duration(minutesAgo) * time.Minute) }
+	insertInstanceVersion(ctx, t, h.Conn,
+		instanceVersion{id: "seed_" + baselineRule, template: baselineRule, updatedAt: now.Add(-30 * 24 * time.Hour)},
+	)
+	const (
+		deviceA = "192.0.2.1"
+		deviceB = "192.0.2.2"
+	)
+	on := func(exporter string) map[string]string {
+		return map[string]string{"exporter": exporter, "src_addr": "198.51.100.7", "dst_addr": "203.0.113.9"}
+	}
+	row := func(minutesAgo int, state, scope, title string, labels map[string]string) alertRow {
+		return alertRow{ts: at(minutesAgo), ruleID: baselineRule, instanceID: "seed_" + baselineRule, state: state, severity: "warning", scope: scope, groupKey: "g", title: title, labels: labels}
+	}
+	insertAlertRows(ctx, t, h.Conn,
+		// One pair, anomalous twice: this morning on device B, ended;
+		// and again now, on device A.
+		row(500, "opened", "pair", "first", on(deviceB)),
+		row(480, "heartbeat", "pair", "first, later", on(deviceB)),
+		row(460, "closed", "pair", "first, closed", on(deviceB)),
+		row(50, "opened", "pair", "second", on(deviceA)),
+		row(5, "heartbeat", "pair", "second, later", on(deviceA)),
+		// Opened twice with no close between, then closed.
+		row(400, "opened", "twice", "twice", on(deviceA)),
+		row(380, "opened", "twice", "twice, again", on(deviceA)),
+		row(300, "closed", "twice", "twice, closed", on(deviceA)),
+		// An alert in the same ledger is not an anomaly in any window.
+		alertRow{ts: at(480), ruleID: heavyRule, instanceID: "seed_" + heavyRule, state: "opened", severity: "warning", scope: "heavy", groupKey: "g", title: "heavy", labels: on(deviceB)},
+	)
+
+	addr := netip.MustParseAddr
+	query := func(what string, q store.AnomalyQuery) map[string]store.Anomaly {
+		t.Helper()
+		q.Limit = 100
+		rows, total, err := store.QueryAnomalies(ctx, h.Conn, q)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		out := make(map[string]store.Anomaly, len(rows))
+		for _, r := range rows {
+			out[r.Scope] = r
+		}
+		if len(out) != len(rows) || total != uint64(len(rows)) {
+			t.Fatalf("%s: %d rows for %d anomalies, total %d; want each once", what, len(rows), len(out), total)
+		}
+		return out
+	}
+	scopes := func(m map[string]store.Anomaly) []string {
+		out := make([]string, 0, len(m))
+		for s := range m {
+			out = append(out, s)
+		}
+		sort.Strings(out)
+		return out
+	}
+	wantScopes := func(what string, got map[string]store.Anomaly, want ...string) {
+		t.Helper()
+		if g := scopes(got); !reflect.DeepEqual(g, append([]string{}, want...)) {
+			t.Fatalf("%s: %v, want %v", what, g, want)
+		}
+	}
+
+	// Inside the first occurrence: found, and described as it was.
+	morning := query("the morning", store.AnomalyQuery{From: at(490), To: at(470)})
+	wantScopes("the morning", morning, "pair")
+	first := morning["pair"]
+	if !first.OpenedAt.Equal(at(500)) || !first.FirstOpenedAt.Equal(at(500)) || first.Active ||
+		first.EndedAt == nil || !first.EndedAt.Equal(at(460)) || !first.LastActiveAt.Equal(at(460)) ||
+		first.State != "closed" {
+		t.Errorf("the first occurrence: opened %s (first %s), active %v, ended %v, last active %s, state %q; want %s, ended %s, closed",
+			first.OpenedAt, first.FirstOpenedAt, first.Active, first.EndedAt, first.LastActiveAt, first.State, at(500), at(460))
+	}
+	// What the engine last said while it held, up to the window's end,
+	// and the device it was on then.
+	if first.Title != "first, later" || first.Exporter != deviceB {
+		t.Errorf("the first occurrence reads %q on %q, want %q on %q", first.Title, first.Exporter, "first, later", deviceB)
+	}
+	// The same anomaly under the same id as the list gives it now.
+	today := query("the last day", store.AnomalyQuery{Hours: 24})
+	wantScopes("the last day", today, "pair", "twice")
+	if cur := today["pair"]; cur.ID != first.ID || !cur.OpenedAt.Equal(at(50)) || !cur.Active || cur.Exporter != deviceA {
+		t.Errorf("now: id %s opened %s active %v on %q; want id %s, %s, active, %q", cur.ID, cur.OpenedAt, cur.Active, cur.Exporter, first.ID, at(50), deviceA)
+	}
+
+	// The device filter is on the occurrence's device, not today's.
+	wantScopes("the morning on device B", query("the morning on device B", store.AnomalyQuery{From: at(490), To: at(470), Exporter: addr(deviceB)}), "pair")
+	wantScopes("the morning on device A", query("the morning on device A", store.AnomalyQuery{From: at(490), To: at(470), Exporter: addr(deviceA)}))
+
+	// Between the two occurrences the pair was quiet.
+	wantScopes("between the two", query("between the two", store.AnomalyQuery{From: at(455), To: at(60)}), "twice")
+	// A window that ends as the first one opens, and one that starts
+	// as it closes, both touch it.
+	wantScopes("ends as it opens", query("ends as it opens", store.AnomalyQuery{From: at(600), To: at(500)}), "pair")
+	wantScopes("starts as it closes", query("starts as it closes", store.AnomalyQuery{From: at(460), To: at(450)}), "pair")
+	wantScopes("before either", query("before either", store.AnomalyQuery{From: at(600), To: at(501)}))
+
+	// The second occurrence, still going.
+	lately := query("lately", store.AnomalyQuery{From: at(40), To: now})
+	wantScopes("lately", lately, "pair")
+	if second := lately["pair"]; !second.OpenedAt.Equal(at(50)) || !second.Active || second.EndedAt != nil ||
+		second.Title != "second, later" || second.Exporter != deviceA || second.State != "opened" {
+		t.Errorf("the second occurrence: opened %s, active %v, ended %v, %q on %q, state %q", second.OpenedAt, second.Active, second.EndedAt, second.Title, second.Exporter, second.State)
+	}
+	// A window over both lists the anomaly once, as its newest
+	// occurrence inside.
+	both := query("over both", store.AnomalyQuery{From: at(490), To: at(40)})
+	wantScopes("over both", both, "pair", "twice")
+	if got := both["pair"]; !got.OpenedAt.Equal(at(50)) || got.Title != "second" {
+		t.Errorf("over both: opened %s reading %q; want %s reading %q", got.OpenedAt, got.Title, at(50), "second")
+	}
+
+	// Opened twice with no close between: one occurrence from its
+	// first open, found by a window between the two opens too.
+	early := query("between its opens", store.AnomalyQuery{From: at(395), To: at(385)})
+	wantScopes("between its opens", early, "twice")
+	if got := early["twice"]; !got.OpenedAt.Equal(at(400)) || !got.FirstOpenedAt.Equal(at(400)) ||
+		got.EndedAt == nil || !got.EndedAt.Equal(at(300)) || got.Title != "twice" {
+		t.Errorf("between its opens: opened %s (first %s), ended %v, %q", got.OpenedAt, got.FirstOpenedAt, got.EndedAt, got.Title)
+	}
+	late := query("after its second open", store.AnomalyQuery{From: at(370), To: at(360)})
+	wantScopes("after its second open", late, "twice")
+	if got := late["twice"]; !got.OpenedAt.Equal(at(380)) || !got.FirstOpenedAt.Equal(at(400)) || got.Title != "twice, again" {
+		t.Errorf("after its second open: opened %s (first %s), %q", got.OpenedAt, got.FirstOpenedAt, got.Title)
 	}
 }
