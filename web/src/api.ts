@@ -221,6 +221,43 @@ export type DeviceResourcesResponse = {
   window: string
 }
 
+// DeviceLog is one syslog message a device sent, as
+// GET /api/devices/{exporter}/logs lists it. received_at is the ingest
+// clock and is what the list is ordered by; device_time is the device's
+// own stamp, null when it sent none or it could not be read. severity
+// is the syslog number, 0 (emergency) to 7 (debug). hostname, app,
+// procid, msgid and message are text the device supplied: show them as
+// text, never as markup. truncated marks a message cut at ingest's
+// length cap. id is opaque and unique within the device.
+export type DeviceLog = {
+  id: string
+  received_at: string
+  device_time: string | null
+  facility: number
+  severity: number
+  hostname: string
+  app: string
+  procid: string
+  msgid: string
+  message: string
+  truncated: boolean
+  format: string
+}
+
+// DeviceLogsResponse is one page, newest first. window is the range
+// the api used, which is the most recent 168h of a longer one.
+// next_before is the cursor of the next older page ("" when has_more
+// is false).
+export type DeviceLogsResponse = {
+  exporter: string
+  window: string
+  server_time: string
+  count: number
+  has_more: boolean
+  next_before: string
+  logs: DeviceLog[]
+}
+
 // Neighbor mirrors a row of GET /api/devices/{exporter}/neighbors: one
 // LLDP/CDP neighbour as the device reported it. GET /api/topology has
 // its own shape (TopologyEdge), one row per physical link.
@@ -548,6 +585,22 @@ export type IngestHealth = {
   // label: 'ok' | 'error'
   batch_flushes_total?: { protocol: string; label: string; value: number }[]
   batch_buffered_rows?: Record<string, number>
+  // The device syslog listener's own counters; an older ingest omits
+  // it. They are apart from the flow counters above on purpose:
+  // udp_received_total and parse_errors_total never count a syslog
+  // datagram. received = parsed + malformed + dropped. malformed_total
+  // is keyed by reason (empty, no_pri, bad_pri, other), dropped_total
+  // by reason (ignored, unauthorized, rate_limited, sender_table_full).
+  // Datagrams dropped as ignored or unauthorized are also in
+  // dropped_ignored_total / dropped_unauthorized_total above. Whether
+  // the listener is on is listener_up having a "syslog" key.
+  syslog?: {
+    received_total: number
+    parsed_total: number
+    malformed_total: Record<string, number>
+    dropped_total: Record<string, number>
+    truncated_total: number
+  }
 }
 
 export type ExporterHealthRow = {
@@ -1611,6 +1664,25 @@ export const api = {
     getJSON<DeviceResourcesResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/resources?${timeQuery(range, 86400)}`,
     ),
+  // One page of a device's syslog messages, newest first. severity N
+  // asks for that severity or worse (numbers 0..N); q is a substring
+  // of the message or the app, any case; before is the next_before of
+  // the page this one continues. A hidden device answers 404.
+  deviceLogs: (
+    exporter: string,
+    range: TimeRangeArg | undefined,
+    opts: { severity?: number; q?: string; limit?: number; before?: string } = {},
+  ) => {
+    const q = new URLSearchParams()
+    if (opts.severity !== undefined) q.set('severity', String(opts.severity))
+    if (opts.q) q.set('q', opts.q)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.before) q.set('before', opts.before)
+    const tail = q.toString()
+    return getJSON<DeviceLogsResponse>(
+      `/api/devices/${encodeURIComponent(exporter)}/logs?${timeQuery(range, 3600)}${tail ? `&${tail}` : ''}`,
+    )
+  },
   deviceNeighbors: (exporter: string) =>
     getJSON<NeighborsResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/neighbors`,
