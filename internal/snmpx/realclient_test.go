@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gosnmp/gosnmp"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
 // bgpPeerRows returns BGP4-MIB bgpPeerTable rows for one peer.
@@ -204,5 +208,112 @@ func TestWalkNeighborsFailsWhenATableCannotFinish(t *testing.T) {
 	}
 	if got != nil {
 		t.Errorf("neighbors = %+v; want none", got)
+	}
+}
+
+// lldpRow is one neighbor on local port number port.
+func lldpRow(port int, chassisLast byte) []gosnmp.SnmpPDU {
+	idx := fmt.Sprintf("0.%d.1", port)
+	return []gosnmp.SnmpPDU{
+		pduInt(OIDLldpRemChassisIdSubtype+"."+idx, 4),
+		pduBytes(OIDLldpRemChassisID+"."+idx, []byte{0x02, 0x00, 0x00, 0x00, 0x00, chassisLast}),
+		pduInt(OIDLldpRemPortIDSubtype+"."+idx, 5),
+		pduStr(OIDLldpRemPortID+"."+idx, "Ethernet1"),
+		pduStr(OIDLldpRemSysName+"."+idx, fmt.Sprintf("peer-%d", port)),
+	}
+}
+
+// sortedMIB puts rows from several tables in OID order, as an agent
+// serves them.
+func sortedMIB(parts ...[]gosnmp.SnmpPDU) []gosnmp.SnmpPDU {
+	out := mibOf(parts...)
+	sort.Slice(out, func(i, j int) bool { return oidLess(out[i].Name, out[j].Name) })
+	return out
+}
+
+func oidLess(a, b string) bool {
+	as, bs := strings.Split(strings.TrimPrefix(a, "."), "."), strings.Split(strings.TrimPrefix(b, "."), ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		x, _ := strconv.Atoi(as[i])
+		y, _ := strconv.Atoi(bs[i])
+		if x != y {
+			return x < y
+		}
+	}
+	return len(as) < len(bs)
+}
+
+func localPorts(got []Neighbor) string {
+	parts := make([]string, 0, len(got))
+	for _, n := range got {
+		parts = append(parts, fmt.Sprintf("%s=%d/%s", n.RemoteSysName, n.LocalIfIndex, n.LocalPortName))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, " ")
+}
+
+// A switch with slot/port numbering gives LLDP port numbers that are
+// not ifIndexes (Ethernet33/1 is port 133, ifIndex 33001). The neighbor
+// row must carry the ifIndex flows and the interface table use.
+func TestWalkNeighborsResolvesLocalPortNumbersToIfIndexes(t *testing.T) {
+	ifTable := map[uint32]string{
+		5:     "Ethernet5",
+		7:     "Ethernet7",
+		33001: "Ethernet33/1",
+		34001: "Ethernet34/1",
+		50:    "Twin",
+		51:    "Twin",
+		133:   "Ethernet2/5", // an interface that happens to have the port number as its ifIndex
+	}
+	mib := sortedMIB(
+		lldpRow(5, 1), lldpRow(133, 2), lldpRow(137, 3), lldpRow(60, 4), lldpRow(61, 5), lldpRow(7, 6),
+		[]gosnmp.SnmpPDU{
+			// Port 5 is ifIndex 5 and says so.
+			pduStr(OIDLldpLocPortID+".5", "Ethernet5"),
+			// Port 133 is Ethernet33/1, not the interface with ifIndex 133.
+			pduStr(OIDLldpLocPortID+".133", "Ethernet33/1"),
+			// Port 137's ID is a MAC address; its description names it.
+			pduBytes(OIDLldpLocPortID+".137", []byte{0x02, 0x00, 0x00, 0x00, 0x01, 0x37}),
+			pduStr(OIDLldpLocPortDesc+".137", "Ethernet34/1"),
+			// Port 60 names two interfaces, port 61 none: both are left.
+			pduStr(OIDLldpLocPortID+".60", "Twin"),
+			pduStr(OIDLldpLocPortID+".61", "Management9"),
+			pduStr(OIDLldpLocPortDesc+".61", "uplink to core"),
+			// Port 7 has no row in the local port table.
+			// A port with no neighbor is not looked at.
+			pduStr(OIDLldpLocPortID+".33001", "Ethernet5"),
+		},
+	)
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mib})
+	got, err := NewClient(agent.config("public", lossTimeout)).WalkNeighbors(context.Background(), agentAddr, ifTable)
+	if err != nil {
+		t.Fatalf("WalkNeighbors: %v", err)
+	}
+	want := "peer-133=33001/Ethernet33/1 peer-137=34001/Ethernet34/1 peer-5=5/Ethernet5 peer-60=60/ peer-61=61/ peer-7=7/Ethernet7"
+	if s := localPorts(got); s != want {
+		t.Errorf("local ports:\n got %s\nwant %s", s, want)
+	}
+}
+
+// The local port table is read last and is not needed for the rows to
+// be worth keeping: when it cannot be read the neighbors come back as
+// they were before this lookup existed, and the failure is counted.
+func TestWalkNeighborsKeepsRowsWhenLocalPortsCannotBeRead(t *testing.T) {
+	mib := sortedMIB(lldpRow(133, 2), []gosnmp.SnmpPDU{pduStr(OIDLldpLocPortID+".133", "Ethernet33/1")})
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": mib})
+	agent.set(func(a *fakeAgent) {
+		a.lose = func(oid string) bool { return strings.HasPrefix(strings.TrimPrefix(oid, "."), OIDLldpLocPortID) }
+	})
+	failures := obs.SNMPWalkFailuresTotal.WithLabelValues(agentAddr, "lldp_local_port")
+	before := testutil.ToFloat64(failures)
+	got, err := NewClient(agent.config("public", lossTimeout)).WalkNeighbors(context.Background(), agentAddr, map[uint32]string{33001: "Ethernet33/1"})
+	if err != nil {
+		t.Fatalf("WalkNeighbors: %v", err)
+	}
+	if s := localPorts(got); s != "peer-133=133/" {
+		t.Errorf("local ports = %s; want the row kept with the device's port number", s)
+	}
+	if rose := testutil.ToFloat64(failures) - before; rose != 1 {
+		t.Errorf("lldp_local_port failure counter rose by %v, want 1", rose)
 	}
 }

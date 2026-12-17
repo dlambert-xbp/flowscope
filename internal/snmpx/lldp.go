@@ -5,11 +5,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
+
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
 // Neighbor is one entry on the lldp_neighbors table. The walker
@@ -34,9 +38,10 @@ type Neighbor struct {
 	RemoteManagementAddr string // empty when the TLV didn't carry one
 }
 
-// walkLLDPNeighbors returns the LLDP-MIB lldpRemTable rows. portName
-// resolves lldpRemLocalPortNum (which is the ifIndex) to a human
-// name from the ifTable snapshot we already walked.
+// walkLLDPNeighbors returns the LLDP-MIB lldpRemTable rows. Each row's
+// LocalIfIndex is lldpRemLocalPortNum as the device gave it, named from
+// portName as if it were an ifIndex. It often is, but not always:
+// WalkNeighbors corrects the rows afterwards (resolveLLDPLocalPorts).
 //
 // The walker is forgiving about content: vendors disagree on which
 // TLVs they populate, embedded nulls show up in sys_desc, and a device
@@ -671,9 +676,107 @@ func (rc *RealClient) WalkNeighbors(ctx context.Context, target string, ifTable 
 	if err != nil {
 		return nil, fmt.Errorf("cdp: %w", err)
 	}
+	// Last, so a device that does not answer it has cost the neighbor
+	// tables nothing: the rows are already read.
+	if len(lldp) > 0 && len(ifTable) > 0 {
+		if err := resolveLLDPLocalPorts(s, lldp, ifTable); err != nil {
+			obs.SNMPWalkFailuresTotal.WithLabelValues(target, "lldp_local_port").Inc()
+			slog.Warn("snmp: LLDP local ports not read; neighbors keep the port number the device gave",
+				"exporter", target, "err", err)
+		}
+	}
 	out := make([]Neighbor, 0, len(lldp)+len(cdp))
 	out = append(out, lldp...)
 	return append(out, cdp...), nil
+}
+
+// resolveLLDPLocalPorts replaces each row's local port number with the
+// interface's ifIndex and name.
+//
+// lldpRemTable names the local port by lldpLocPortNum. The standard
+// does not make that the ifIndex, and on an Arista switch with
+// slot/port numbering it is not: Ethernet33/1 is port number 133 and
+// ifIndex 33001. Flows and the interface table use the ifIndex, so a
+// neighbor row left on the port number names no interface, or the
+// wrong one. lldpLocPortTable gives each port number's own ID, which
+// on such devices is the interface name; a name found exactly once in
+// ifTable decides the ifIndex. lldpLocPortDesc is asked only when the
+// ID settled nothing for some row (a device whose port ID is a MAC
+// address or a bare number).
+//
+// A row whose port matches no interface name is left as it was: where
+// the port number is the ifIndex that was already right. On an error
+// rows resolved before it stay resolved and the rest are left alone.
+func resolveLLDPLocalPorts(s *session, rows []Neighbor, ifTable map[uint32]string) error {
+	byName := make(map[string]uint32, len(ifTable))
+	for idx, name := range ifTable {
+		if name == "" {
+			continue
+		}
+		if _, twice := byName[name]; twice {
+			byName[name] = 0 // two interfaces share the name: it decides nothing
+			continue
+		}
+		byName[name] = idx
+	}
+	wanted := map[uint32]bool{}
+	for _, r := range rows {
+		wanted[r.LocalIfIndex] = true
+	}
+	resolved := map[uint32]uint32{} // port number -> ifIndex
+	column := func(oid string) error {
+		return s.walk(oid, func(pdu gosnmp.SnmpPDU) error {
+			n := strings.TrimPrefix(pdu.Name, ".")
+			if !strings.HasPrefix(n, oid+".") {
+				return nil
+			}
+			port, err := strconv.ParseUint(strings.TrimPrefix(n, oid+"."), 10, 32)
+			if err != nil || !wanted[uint32(port)] {
+				return nil
+			}
+			if _, seen := resolved[uint32(port)]; seen {
+				return nil
+			}
+			raw, _ := pdu.Value.([]byte)
+			if idx := byName[sanitize(string(raw))]; idx != 0 {
+				resolved[uint32(port)] = idx
+			}
+			return nil
+		})
+	}
+	// done marks the rows already given an ifIndex, so a later pass
+	// cannot read that ifIndex as a port number.
+	done := make([]bool, len(rows))
+	apply := func() {
+		for i := range rows {
+			if done[i] {
+				continue
+			}
+			if idx, ok := resolved[rows[i].LocalIfIndex]; ok {
+				rows[i].LocalIfIndex = idx
+				rows[i].LocalPortName = ifTable[idx]
+				done[i] = true
+			}
+		}
+		for port := range resolved {
+			delete(wanted, port)
+		}
+		resolved = map[uint32]uint32{}
+	}
+	if err := column(OIDLldpLocPortID); err != nil {
+		apply()
+		return fmt.Errorf("lldpLocPortId: %w", err)
+	}
+	apply()
+	if len(wanted) == 0 {
+		return nil
+	}
+	err := column(OIDLldpLocPortDesc)
+	apply()
+	if err != nil {
+		return fmt.Errorf("lldpLocPortDesc: %w", err)
+	}
+	return nil
 }
 
 // WalkNeighbors is the Client interface extension. The MockClient

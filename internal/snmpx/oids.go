@@ -137,6 +137,12 @@ const (
 	//   5=networkAddress   (1-byte AF + N raw bytes → IP string)
 	//   6=interfaceName    (string)
 	//   7=local            (string)
+	// lldpLocPortTable, indexed by lldpLocPortNum: the same number the
+	// second part of an lldpRemTable index is. It is not the ifIndex on
+	// every device (see resolveLLDPLocalPorts).
+	OIDLldpLocPortID   = "1.0.8802.1.1.2.1.3.7.1.3"
+	OIDLldpLocPortDesc = "1.0.8802.1.1.2.1.3.7.1.4"
+
 	OIDLldpRemChassisIdSubtype = "1.0.8802.1.1.2.1.4.1.1.4"
 	OIDLldpRemChassisID        = "1.0.8802.1.1.2.1.4.1.1.5"
 	OIDLldpRemPortIDSubtype    = "1.0.8802.1.1.2.1.4.1.1.6"
