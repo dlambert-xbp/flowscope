@@ -317,3 +317,56 @@ func TestWalkNeighborsKeepsRowsWhenLocalPortsCannotBeRead(t *testing.T) {
 		t.Errorf("lldp_local_port failure counter rose by %v, want 1", rose)
 	}
 }
+
+// sysMIB is the system group with the uptime clocks a test names.
+func sysMIB(clocks ...gosnmp.SnmpPDU) []gosnmp.SnmpPDU {
+	return sortedMIB([]gosnmp.SnmpPDU{pduStr(OIDSysDescr, "fake"), pduStr(OIDSysName, "fake-sw01")}, clocks)
+}
+
+// The device's uptime is the largest of the clocks it reports: sysUpTime
+// goes back to zero when the SNMP agent restarts and every 497 days.
+func TestWalkTakesTheLongestUptimeTheDeviceReports(t *testing.T) {
+	const day = 24 * 3600
+	cases := []struct {
+		name   string
+		clocks []gosnmp.SnmpPDU
+		wantMs uint64
+	}{
+		{"sysUpTime alone", []gosnmp.SnmpPDU{pduUint(OIDSysUpTime, gosnmp.TimeTicks, 25*day*100)}, 25 * day * 1000},
+		{"the agent restarted: the host clock is longer", []gosnmp.SnmpPDU{
+			pduUint(OIDSysUpTime, gosnmp.TimeTicks, 25*day*100),
+			pduUint(OIDHrSystemUptime, gosnmp.TimeTicks, 126*day*100),
+			pduInt(OIDSnmpEngineTime, 25*day),
+		}, 126 * day * 1000},
+		{"both tick clocks wrapped at 497 days: the engine clock is longer", []gosnmp.SnmpPDU{
+			pduUint(OIDSysUpTime, gosnmp.TimeTicks, 25*day*100),
+			pduUint(OIDHrSystemUptime, gosnmp.TimeTicks, 25*day*100),
+			pduInt(OIDSnmpEngineTime, 522*day),
+		}, 522 * day * 1000},
+		{"sysUpTime is the longest", []gosnmp.SnmpPDU{
+			pduUint(OIDSysUpTime, gosnmp.TimeTicks, 300*day*100),
+			pduUint(OIDHrSystemUptime, gosnmp.TimeTicks, 200*day*100),
+			pduInt(OIDSnmpEngineTime, 100*day),
+		}, 300 * day * 1000},
+		{"a clock of the wrong type is not read", []gosnmp.SnmpPDU{
+			pduUint(OIDSysUpTime, gosnmp.TimeTicks, 25*day*100),
+			pduStr(OIDHrSystemUptime, "999999999999"),
+			pduStr(OIDSnmpEngineTime, "999999999999"),
+		}, 25 * day * 1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": sysMIB(tc.clocks...)})
+			inv, err := NewClient(agent.config("public", lossTimeout)).Walk(context.Background(), agentAddr)
+			if err != nil {
+				t.Fatalf("Walk: %v", err)
+			}
+			if inv.SysUpTimeMs != tc.wantMs {
+				t.Errorf("uptime = %d ms (%.1f days), want %d ms", inv.SysUpTimeMs, float64(inv.SysUpTimeMs)/86400000, tc.wantMs)
+			}
+			if inv.SysName != "fake-sw01" {
+				t.Errorf("sys_name = %q: the extra clocks must not cost the rest of the reply", inv.SysName)
+			}
+		})
+	}
+}
