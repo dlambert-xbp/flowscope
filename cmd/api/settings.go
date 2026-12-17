@@ -441,6 +441,7 @@ func validGeneralKey(name string) bool {
 		"timezone",
 		"flow_retention_days",
 		"counter_retention_days",
+		"log_retention_days",
 		store.NewDevicesSettingKey:
 		return true
 	}
@@ -1079,8 +1080,16 @@ func advancedFields() []AdvancedField {
 			Description: "UDP listen address for IPFIX on its standard port. 'off' disables it.", Reload: "restart", DefaultText: ":4739",
 		},
 		{
+			Name: "FLOWSCOPE_SYSLOG_ADDR", Service: "ingest", EnvVar: "FLOWSCOPE_SYSLOG_ADDR",
+			Description: "UDP listen address for device syslog. Devices send to 514; the deployment maps that port to this one. 'off' disables it.", Reload: "restart", DefaultText: ":5514",
+		},
+		{
+			Name: "FLOWSCOPE_SYSLOG_RATE_PER_SENDER", Service: "ingest", EnvVar: "FLOWSCOPE_SYSLOG_RATE_PER_SENDER",
+			Description: "Syslog messages per second accepted from one sender (bursts of ten times that); the rest are dropped and counted. 0 = no limit.", Reload: "restart", DefaultText: "20",
+		},
+		{
 			Name: "FLOWSCOPE_UDP_RCVBUF_BYTES", Service: "ingest", EnvVar: "FLOWSCOPE_UDP_RCVBUF_BYTES",
-			Description: "Kernel receive buffer requested per flow listener; absorbs bursts. Capped by the host's net.core.rmem_max.", Reload: "restart", DefaultText: "8388608",
+			Description: "Kernel receive buffer requested per listener (flows and syslog); absorbs bursts. Capped by the host's net.core.rmem_max.", Reload: "restart", DefaultText: "8388608",
 		},
 		{
 			Name: "FLOWSCOPE_FLOW_BUFFER_MAX_ROWS", Service: "ingest", EnvVar: "FLOWSCOPE_FLOW_BUFFER_MAX_ROWS",
@@ -1112,6 +1121,11 @@ func advancedFields() []AdvancedField {
 			Name: "Counter retention", Service: "store",
 			Description: "Days iface_counter_samples are kept.",
 			Reload:      "restart", DefaultText: "30",
+		},
+		{
+			Name: "Device log retention", Service: "store",
+			Description: "Days device_logs (syslog) are kept. Adjust via app_settings.log_retention_days; applied when the init container next runs.",
+			Reload:      "restart", DefaultText: "14",
 		},
 	}
 }

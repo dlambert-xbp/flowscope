@@ -55,6 +55,7 @@ FlowScope collects **NetFlow v5/v9, IPFIX and sFlow v5** from your switches and 
 | **Flow ingest** | NetFlow v5, NetFlow v9, IPFIX (UDP 2055 and 4739) and sFlow v5 flow and counter samples (UDP 6343). Per-exporter template cache. Optional exporter allowlist. |
 | **Authoritative rates** | Interface bytes/sec come from sFlow counter-sample diffs and fall back to flow buckets only when no counters exist. Every response says which it used (`"source": "counters" \| "flows"`). |
 | **Device monitoring** | On-demand and scheduled SNMP v2c/v3 walks: inventory, interfaces and which port-channel each is a member of, BGP peers (per VRF), LLDP neighbors, and CPU, memory and storage. Subnet scan and discovery. Reusable credential profiles. |
+| **Device syslog** | RFC 3164 and RFC 5424 syslog over UDP 514, shown on each device's Logs tab beside its flows and counters: link flaps, BGP changes, config commits, reloads. Kept 14 days by default, rate-limited per sender. It is event context for a device, not a log search product. |
 | **Credential security** | SNMP and webhook secrets are encrypted at rest with AES-256-GCM under an HKDF-SHA256 key. The master key is resolved from `env:`, `file:` or Azure Key Vault (`kv:`). |
 | **Alerting** | 11 built-in rules (below) with per-instance scoping and parameters, preview before saving, dedup and grouping, ack/close, and Slack, Microsoft Teams, PagerDuty and generic HTTP webhooks with retry. A single active evaluator is chosen by a ClickHouse-backed leader lease. |
 | **Dashboard** | React 19 SPA with Overview, Flows, Devices, Alerts and Settings tabs; filters are kept in the URL; light and dark themes. |
@@ -92,7 +93,7 @@ flowchart LR
     end
 
     subgraph FlowScope
-        ING["ingest<br/>UDP 2055 · 4739 · 6343"]
+        ING["ingest<br/>UDP 2055 · 4739 · 6343 · 514"]
         SNMP["snmp<br/>walk scheduler"]
         ALERT["alert<br/>rules + notifier<br/>(leader-elected)"]
         API["api<br/>REST · OIDC · :8080"]
@@ -114,13 +115,13 @@ flowchart LR
 
 | Service | Source | Ports | Role |
 |---|---|---|---|
-| `ingest` | [`cmd/ingest`](cmd/ingest) | 2055/udp, 4739/udp, 6343/udp, 9100/tcp | UDP receivers. Parsers call `record.Emit`, the single fan-out point, which feeds the in-memory hot ring and the ClickHouse batchers. |
+| `ingest` | [`cmd/ingest`](cmd/ingest) | 2055/udp, 4739/udp, 6343/udp, 514/udp (syslog; the container listens on 5514), 9100/tcp | UDP receivers. Parsers call `record.Emit`, the single fan-out point, which feeds the in-memory hot ring and the ClickHouse batchers. Device syslog has its own fan-out point and batcher. |
 | `snmp` | [`cmd/snmp`](cmd/snmp) | 9102/tcp | Worker pool for scheduled and on-demand walks. |
 | `alert` | [`cmd/alert`](cmd/alert) | 9101/tcp | Rule evaluation loop and webhook dispatcher. Runs on one replica at a time via [`internal/leaderlease`](internal/leaderlease). |
 | `api` | [`cmd/api`](cmd/api) | 8080/tcp | Stateless REST API (chi), authentication and settings. |
 | `web` | [`web/`](web) | 80/tcp | React SPA served by nginx; `/api/*` is proxied to `api`. |
 | `init` | [`cmd/init`](cmd/init) | — | Forward-only, idempotent schema migrations and retention TTLs; runs before the other services start. |
-| `synth` | [`cmd/synth`](cmd/synth) | — | Synthetic NetFlow v5/v9 and sFlow generator for testing. |
+| `synth` | [`cmd/synth`](cmd/synth) | — | Synthetic NetFlow v5/v9, sFlow and syslog generator for testing. |
 
 The design rationale is in [VISION.md](VISION.md). The code layout and engineering rules are in [CLAUDE.md](CLAUDE.md).
 
@@ -149,6 +150,8 @@ To fill the views without a real network, send synthetic traffic from a second t
 ```bash
 go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 5000 --duration 60s
 ```
+
+Add `--syslog-target 127.0.0.1:514 --syslog-rate 5` to send device syslog messages as well. They are stored under the address they are sent from (this machine's, as the stack sees it), so they appear on the Logs tab of the device with that address; NetFlow from the same command is stored under the same address.
 
 | Open | URL |
 |---|---|
@@ -225,6 +228,33 @@ interface GigabitEthernet0/1
 </details>
 
 <details>
+<summary><b>Arista EOS: syslog</b></summary>
+
+```
+configure
+logging host <collector-ip>
+logging source-interface Management1
+logging trap informational
+end
+```
+
+Use the same source interface as `sflow source-interface` (or the flow exporter's). See the note on source addresses below.
+
+</details>
+
+<details>
+<summary><b>Cisco IOS / IOS-XE: syslog</b></summary>
+
+```
+logging host <collector-ip> transport udp port 514
+logging source-interface GigabitEthernet0/0
+logging trap informational
+service timestamps log datetime msec show-timezone year
+```
+
+</details>
+
+<details>
 <summary><b>Linux test source</b></summary>
 
 ```bash
@@ -233,6 +263,9 @@ sudo softflowd -i eth0 -n <collector-ip>:2055 -v 9
 ```
 
 </details>
+
+> [!NOTE]
+> **Syslog source address.** A message is stored under the UDP source address it arrives from, and a device's Logs tab shows the messages stored under the device's own address: the UDP source for NetFlow and IPFIX, the sFlow agent address for sFlow. Point `logging source-interface` at the interface that owns that address. If syslog leaves from another address, the messages are still stored but sit under that address and do not appear on the device's Logs tab; ignoring the device does not stop them; and with a non-empty exporter allowlist they are refused (and counted) unless that address is on the list too. Syslog is UDP only (devices send to port 514), and each sender is limited to `FLOWSCOPE_SYSLOG_RATE_PER_SENDER` messages a second.
 
 > [!TIP]
 > At high flow rates, raise the host's `net.core.rmem_max` to at least 8 MiB so UDP bursts are not dropped by the kernel. `ingest` logs a warning when its requested buffer is capped. See [BUILD.md → Common issues](BUILD.md#common-issues).
@@ -248,6 +281,8 @@ All services are configured with environment variables. Secret-bearing variables
 | `FLOWSCOPE_NETFLOW_ADDR` | ingest | `:2055` | NetFlow v5/v9/IPFIX listener |
 | `FLOWSCOPE_IPFIX_ADDR` | ingest | `:4739` | IPFIX listener (`off` disables) |
 | `FLOWSCOPE_SFLOW_ADDR` | ingest | `:6343` | sFlow v5 listener |
+| `FLOWSCOPE_SYSLOG_ADDR` | ingest | `:5514` | Device syslog listener, UDP (`off` disables). Devices send to 514; `docker-compose.yml` and the Helm Service map 514 to this port, because the image runs as a non-root user. On compose, `FLOWSCOPE_SYSLOG_HOST_PORT` moves the host side if 514 is taken |
+| `FLOWSCOPE_SYSLOG_RATE_PER_SENDER` | ingest | `20` | Syslog messages per second accepted from one sender, with bursts of ten times that; the rest are dropped and counted. `0` = no limit. Per ingest replica |
 | `FLOWSCOPE_METRICS_ADDR` | ingest | `:9100` | `/metrics` and `/health/ingest` |
 | `FLOWSCOPE_UDP_RCVBUF_BYTES` | ingest | 8 MiB | Socket receive buffer per listener (`0` = kernel default) |
 | `FLOWSCOPE_FLOW_BUFFER_MAX_ROWS` | ingest | `250000` | Rows held while ClickHouse is slow before new rows are dropped and counted |

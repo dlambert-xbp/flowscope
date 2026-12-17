@@ -306,6 +306,7 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 		r.Get("/api/devices/{exporter}/resources", h.deviceResources)
 		r.Get("/api/devices/{exporter}/neighbors", h.deviceNeighbors)
 		r.Get("/api/devices/{exporter}/bgp", h.deviceBGP)
+		r.Get("/api/devices/{exporter}/logs", h.deviceLogs)
 		r.Get("/api/topology", h.topology)
 		r.Get("/api/topology/trace", h.topologyTrace)
 		r.Get("/api/interfaces", h.interfaces)

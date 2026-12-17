@@ -53,6 +53,68 @@ func TestServeHealth_ExposesLossCounters(t *testing.T) {
 	}
 }
 
+// The Overview's syslog block reads these keys. The two by-reason maps
+// must be objects even when nothing was ever malformed or dropped, so
+// the UI can tell "none" from "an ingest that does not report syslog".
+func TestServeHealth_ExposesSyslogCounters(t *testing.T) {
+	read := func() (map[string]json.RawMessage, IngestSyslog) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ServeHealth().ServeHTTP(rec, httptest.NewRequest("GET", "/health/ingest", nil))
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+			t.Fatalf("decode: %v\n%s", err, rec.Body.String())
+		}
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal(top["syslog"], &keys); err != nil {
+			t.Fatalf("syslog block missing or not an object: %s", rec.Body.String())
+		}
+		var s IngestSyslog
+		if err := json.Unmarshal(top["syslog"], &s); err != nil {
+			t.Fatalf("decode syslog: %v", err)
+		}
+		return keys, s
+	}
+	keys, before := read()
+	for _, k := range []string{"received_total", "parsed_total", "malformed_total", "dropped_total", "truncated_total"} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("syslog.%s missing", k)
+		}
+	}
+	for _, k := range []string{"malformed_total", "dropped_total"} {
+		if raw := string(keys[k]); len(raw) == 0 || raw[0] != '{' {
+			t.Errorf("syslog.%s = %s, want a JSON object (never null)", k, raw)
+		}
+	}
+
+	SyslogReceived.Add(10)
+	SyslogParsed.Add(4)
+	SyslogMalformed.WithLabelValues("no_pri").Add(1)
+	SyslogDropped.WithLabelValues("rate_limited").Add(3)
+	SyslogDropped.WithLabelValues("ignored").Add(2)
+	SyslogTruncated.Add(1)
+
+	_, after := read()
+	if got := after.Received - before.Received; got != 10 {
+		t.Errorf("received_total rose by %d, want 10", got)
+	}
+	if got := after.Parsed - before.Parsed; got != 4 {
+		t.Errorf("parsed_total rose by %d, want 4", got)
+	}
+	if got := after.Malformed["no_pri"] - before.Malformed["no_pri"]; got != 1 {
+		t.Errorf("malformed_total.no_pri rose by %d, want 1", got)
+	}
+	if got := after.Dropped["rate_limited"] - before.Dropped["rate_limited"]; got != 3 {
+		t.Errorf("dropped_total.rate_limited rose by %d, want 3", got)
+	}
+	if got := after.Dropped["ignored"] - before.Dropped["ignored"]; got != 2 {
+		t.Errorf("dropped_total.ignored rose by %d, want 2", got)
+	}
+	if got := after.Truncated - before.Truncated; got != 1 {
+		t.Errorf("truncated_total rose by %d, want 1", got)
+	}
+}
+
 // dropped_unauthorized_total is the allowlist's refusals summed over
 // every source address.
 func TestServeHealth_SumsUnauthorizedDrops(t *testing.T) {

@@ -14,7 +14,7 @@ example the VM from [`deploy/infra/`](../../infra)).
 | Component | Workload | Services | Notes |
 |---|---|---|---|
 | `init` | pre-install / pre-upgrade Job, and an init container on every Go service | none | Schema migrations and retention TTLs |
-| `ingest` | Deployment, 2 replicas, PodDisruptionBudget | `-ingest` (UDP `LoadBalancer`: 2055, 6343, 4739), `-ingest-metrics` (ClusterIP 9100) | See [Flow ingest and the load balancer](#flow-ingest-and-the-load-balancer) |
+| `ingest` | Deployment, 2 replicas, PodDisruptionBudget | `-ingest` (UDP `LoadBalancer`: 2055, 6343, 4739, and 514 for device syslog), `-ingest-metrics` (ClusterIP 9100) | See [Flow ingest and the load balancer](#flow-ingest-and-the-load-balancer) |
 | `api` | Deployment, HorizontalPodAutoscaler (2 to 6 replicas on CPU), PodDisruptionBudget | `-api` (ClusterIP 8080, also serves `/metrics`) | |
 | `alert` | Deployment, 1 replica | `-alert-metrics` (ClusterIP 9101) | Leader-elected through a ClickHouse lease; no HPA |
 | `snmp` | Deployment, 1 replica | `-snmp-metrics` (ClusterIP 9102) | Must stay at 1 replica, see below |
@@ -76,9 +76,32 @@ packets need to keep arriving at the same pod.
   This is why ingest has a PodDisruptionBudget but no autoscaler.
 - `ingest.service.sessionAffinity: ClientIP` asks kube-proxy to pin by exporter
   address instead. It is off by default and untested with this chart.
-- `ingest.service.loadBalancerSourceRanges` restricts who may send flows.
+- `ingest.service.loadBalancerSourceRanges` restricts who may send flows, and
+  syslog: both arrive through this Service.
 - Ingest asks for an 8 MiB UDP receive buffer per listener; the limit
   (`net.core.rmem_max`) is a node setting, not something the chart can raise.
+
+### Device syslog
+
+Devices send syslog to UDP 514 on the same load balancer address they send
+flows to. The Service maps 514 (`ingest.syslog.servicePort`) to the port the
+container listens on, 5514 (`ingest.syslog.containerPort`): the ingest image
+runs as a non-root user and cannot bind a port below 1024, and a listener that
+cannot bind stops the whole pod, flows included. Leave the container port
+above 1024.
+
+- Messages are stored under their UDP source address, so `externalTrafficPolicy:
+  Local` matters here for the same reason it does for flows. A device must send
+  syslog from the address its flows are stored under (for sFlow, its agent
+  address), or its messages sit under another address and do not show on its
+  Logs tab.
+- `ingest.syslog.ratePerSender` (default 20) is the messages per second accepted
+  from one sender, per ingest replica, with bursts of ten times that. The rest
+  are dropped and counted in `flowscope_syslog_dropped_total`. `0` turns the
+  limit off.
+- `ingest.syslog.enabled: false` sets `FLOWSCOPE_SYSLOG_ADDR=off` and removes
+  the port from the pod and the Service.
+- UDP only. A device that can only send syslog over TCP or TLS is not supported.
 
 ### snmp runs as one replica
 

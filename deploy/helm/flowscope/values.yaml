@@ -182,7 +182,8 @@ ingest:
     # Local keeps exporter source IPs (required: NetFlow identifies the
     # exporter by UDP source). Only applied for LoadBalancer/NodePort.
     externalTrafficPolicy: Local
-    # Restrict which networks may send flows, e.g. ["10.0.0.0/8"].
+    # Restrict which networks may send flows and syslog (they share
+    # this Service), e.g. ["10.0.0.0/8"].
     # Empty = no restriction at the LB (rely on NSG / allowlist).
     loadBalancerSourceRanges: []
     # None | ClientIP. ClientIP asks kube-proxy to keep each exporter
@@ -194,6 +195,22 @@ ingest:
     sflowPort: 6343
     # IPFIX on its standard port. The netflow port accepts IPFIX too.
     ipfixPort: 4739
+  # Device syslog (UDP), shown on each device's Logs tab. It shares the
+  # flow Service, so the source ranges and externalTrafficPolicy above
+  # apply to it too: messages are keyed by their UDP source address.
+  syslog:
+    # false sets FLOWSCOPE_SYSLOG_ADDR=off and publishes no port.
+    enabled: true
+    # Port devices send to (the Service port).
+    servicePort: 514
+    # Port the container listens on. Unprivileged on purpose: the image
+    # runs as nonroot without NET_BIND_SERVICE, and a listener that
+    # cannot bind stops the whole ingest pod.
+    containerPort: 5514
+    # Messages per second accepted from one sender, per ingest replica,
+    # before the rest are dropped and counted (bursts of ten times
+    # this pass). 0 = no limit.
+    ratePerSender: 20
   resources:
     requests:
       cpu: 500m

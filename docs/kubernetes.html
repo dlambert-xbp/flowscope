@@ -185,7 +185,7 @@
           <g class="node azure">
             <rect x="80" y="190" width="520" height="72" rx="6" />
             <text x="340" y="216" text-anchor="middle" font-size="13">Standard Load Balancer · UDP</text>
-            <text x="340" y="237" text-anchor="middle" font-size="11" class="sub">ports 2055 · 6343 · 4739</text>
+            <text x="340" y="237" text-anchor="middle" font-size="11" class="sub">ports 2055 · 6343 · 4739 · 514 (syslog)</text>
             <text x="340" y="254" text-anchor="middle" font-size="11" class="sub">provisioned by ingest Service (separate from AGIC)</text>
           </g>
 
@@ -253,7 +253,7 @@
           <g class="node ns">
             <rect x="80" y="580" width="240" height="80" rx="6" />
             <text x="200" y="603" text-anchor="middle" font-size="12.5">Deployment · ingest</text>
-            <text x="200" y="622" text-anchor="middle" font-size="10.5" class="sub">replicas 2 · UDP 2055/6343/4739</text>
+            <text x="200" y="622" text-anchor="middle" font-size="10.5" class="sub">replicas 2 · UDP 2055/6343/4739/514</text>
             <text x="200" y="638" text-anchor="middle" font-size="10.5" class="sub">Svc type=LoadBalancer</text>
             <text x="200" y="653" text-anchor="middle" font-size="10.5" class="sub">metrics :9100 (TCP)</text>
           </g>
@@ -444,7 +444,7 @@
       <table class="table">
         <thead><tr><th>workload</th><th>kind</th><th>replicas</th><th>resources</th><th>exposure</th><th>notes</th></tr></thead>
         <tbody>
-          <tr><td>ingest</td><td>Deployment + Service</td><td>2</td><td>500m / 512Mi → 2 / 1Gi</td><td><code>type: LoadBalancer</code> · UDP 2055/6343/4739</td><td>Creates a <strong>separate Standard LB</strong> from AGIC. Add <code>service.beta.kubernetes.io/azure-load-balancer-internal: "true"</code> if exporters live inside the VNet.</td></tr>
+          <tr><td>ingest</td><td>Deployment + Service</td><td>2</td><td>500m / 512Mi → 2 / 1Gi</td><td><code>type: LoadBalancer</code> · UDP 2055/6343/4739, and 514 for device syslog (mapped to container port 5514)</td><td>Creates a <strong>separate Standard LB</strong> from AGIC. Add <code>service.beta.kubernetes.io/azure-load-balancer-internal: "true"</code> if exporters live inside the VNet.</td></tr>
           <tr><td>api</td><td>Deployment + Service + Ingress</td><td>2</td><td>200m / 256Mi → 1 / 512Mi</td><td>ClusterIP :8080 · Ingress class <code>azure</code></td><td>Behind AGIC + WAF. Probes <code>/healthz</code>. WebSocket <code>/api/stream</code> needs connection-draining annotation.</td></tr>
           <tr><td>alert</td><td>Deployment</td><td>1 (or 2 with leader lease)</td><td>100m / 128Mi → 500m / 256Mi</td><td>none — internal only</td><td>ClickHouse-backed lease, TTL 30s / renew 10s. Failover bounded by TTL.</td></tr>
           <tr><td>init</td><td>initContainer (api + ingest), optional Job</td><td>—</td><td>50m / 64Mi → 250m / 128Mi</td><td>—</td><td>Runs schema migrations + retention TTL before the data plane starts.</td></tr>

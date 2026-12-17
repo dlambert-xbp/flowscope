@@ -38,6 +38,13 @@ spec:
             - name: ipfix
               containerPort: {{ .Values.ingest.service.ipfixPort }}
               protocol: UDP
+            {{- if .Values.ingest.syslog.enabled }}
+            # Not 514: the image runs as nonroot and cannot bind a port
+            # below 1024. The Service maps 514 to this one.
+            - name: syslog
+              containerPort: {{ .Values.ingest.syslog.containerPort }}
+              protocol: UDP
+            {{- end }}
             - name: metrics
               containerPort: 9100
               protocol: TCP
@@ -54,6 +61,17 @@ spec:
               value: ":{{ .Values.ingest.service.sflowPort }}"
             - name: FLOWSCOPE_IPFIX_ADDR
               value: ":{{ .Values.ingest.service.ipfixPort }}"
+            # Device syslog listens on its container port, not on the
+            # Service port devices send to (see ingest.syslog in values).
+            {{- if .Values.ingest.syslog.enabled }}
+            - name: FLOWSCOPE_SYSLOG_ADDR
+              value: ":{{ .Values.ingest.syslog.containerPort }}"
+            - name: FLOWSCOPE_SYSLOG_RATE_PER_SENDER
+              value: "{{ .Values.ingest.syslog.ratePerSender }}"
+            {{- else }}
+            - name: FLOWSCOPE_SYSLOG_ADDR
+              value: "off"
+            {{- end }}
             {{- range $k, $v := .Values.ingest.env }}
             - name: {{ $k }}
               value: {{ include "flowscope.envValue" $v }}
@@ -84,6 +102,13 @@ spec:
   # template misses until the exporter next resends its templates.
   # ingest.service.sessionAffinity=ClientIP asks kube-proxy to pin by
   # exporter address instead.
+  #
+  # Device syslog (UDP) is published here too, on the port devices send
+  # to (514 by default), mapped to the unprivileged port the container
+  # listens on. It needs the same thing flows do from this Service: the
+  # sender's real source address, which externalTrafficPolicy: Local
+  # keeps. Each message stands alone, so which replica it lands on does
+  # not matter.
   type: {{ .Values.ingest.service.type }}
   {{- if eq (.Values.ingest.service.sessionAffinity | default "None") "ClientIP" }}
   sessionAffinity: ClientIP
@@ -111,6 +136,12 @@ spec:
       port: {{ .Values.ingest.service.ipfixPort }}
       targetPort: ipfix
       protocol: UDP
+    {{- if .Values.ingest.syslog.enabled }}
+    - name: syslog
+      port: {{ .Values.ingest.syslog.servicePort }}
+      targetPort: syslog
+      protocol: UDP
+    {{- end }}
   selector:
     {{- include "flowscope.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: ingest

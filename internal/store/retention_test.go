@@ -33,6 +33,32 @@ func TestBuildAlterTTLStatement_Counters(t *testing.T) {
 	}
 }
 
+// device_logs is in the set cmd/init manages, with the statement its
+// migration's TTL line must stay compatible with.
+func TestBuildAlterTTLStatement_DeviceLogs(t *testing.T) {
+	var target RetentionTarget
+	for _, rt := range RetentionTargets {
+		if rt.Table == "device_logs" {
+			target = rt
+		}
+	}
+	if target.SettingKey != "log_retention_days" || target.DefaultDays != 14 {
+		t.Fatalf("device_logs retention target = %+v; want key log_retention_days, default 14", target)
+	}
+	got, err := BuildAlterTTLStatement(target, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ALTER TABLE device_logs MODIFY TTL toDateTime(received_at) + INTERVAL 30 DAY"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// The migration's own TTL line parses to the default.
+	if days, ok := ttlDays("MergeTree PARTITION BY toYYYYMMDD(received_at) ORDER BY (exporter, received_at, seq) TTL toDateTime(received_at) + toIntervalDay(14) SETTINGS index_granularity = 8192"); !ok || days != 14 {
+		t.Errorf("ttlDays = %d, %v; want 14, true", days, ok)
+	}
+}
+
 func TestBuildAlterTTLStatement_RejectsZero(t *testing.T) {
 	if _, err := BuildAlterTTLStatement(
 		RetentionTarget{Table: "flows", TSColumn: "observed"}, 0,
