@@ -49,6 +49,23 @@ type IngestHealth struct {
 	BatchRowsDropped []IngestPair       `json:"batch_rows_dropped_total"`
 	BatchFlushes     []IngestPair       `json:"batch_flushes_total"`
 	BatchBuffered    map[string]float64 `json:"batch_buffered_rows"`
+
+	// Syslog is the device syslog listener's own counters. They are
+	// apart from the flow counters above so that junk on the syslog
+	// port never counts against the flow pipeline. Whether the
+	// listener is on shows in ListenerUp having a "syslog" entry.
+	Syslog IngestSyslog `json:"syslog"`
+}
+
+// IngestSyslog is what happened to the datagrams read from the syslog
+// socket: received = parsed + sum(malformed) + sum(dropped). Truncated
+// messages are among the parsed (and stored) ones.
+type IngestSyslog struct {
+	Received  uint64            `json:"received_total"`
+	Parsed    uint64            `json:"parsed_total"`
+	Malformed map[string]uint64 `json:"malformed_total"` // by reason
+	Dropped   map[string]uint64 `json:"dropped_total"`   // by reason
+	Truncated uint64            `json:"truncated_total"`
 }
 
 // IngestPair is one row in a per-pair counter dump. Sorted
@@ -108,6 +125,14 @@ func SnapshotIngestHealth() IngestHealth {
 		BatchRowsDropped: counterVecToPairs(BatchRowsDropped, "table", "reason"),
 		BatchFlushes:     counterVecToPairs(BatchFlushesTotal, "table", "result"),
 		BatchBuffered:    gaugeVecToMap(BatchBufferedRows, "table"),
+
+		Syslog: IngestSyslog{
+			Received:  counterValue(SyslogReceived),
+			Parsed:    counterValue(SyslogParsed),
+			Malformed: counterVecToMap(SyslogMalformed, "reason"),
+			Dropped:   counterVecToMap(SyslogDropped, "reason"),
+			Truncated: counterValue(SyslogTruncated),
+		},
 	}
 }
 

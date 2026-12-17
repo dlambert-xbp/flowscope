@@ -9,6 +9,10 @@
 // Today: NetFlow v5, NetFlow v9, IPFIX (v10), and sFlow v5 are wired.
 // gNMI subscriptions are Phase 3. See VISION.md and CLAUDE.md for the
 // full architecture.
+//
+// It also receives device syslog on UDP (syslog.go): messages are
+// parsed by internal/syslogx and go through their own emitter to the
+// ClickHouse `device_logs` batcher.
 package main
 
 import (
@@ -35,6 +39,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 	"github.com/dlambert-xbp/flowscope/internal/sflow"
 	"github.com/dlambert-xbp/flowscope/internal/store"
+	"github.com/dlambert-xbp/flowscope/internal/syslogx"
 )
 
 // allowlistRefreshInterval is how often the gate re-reads the
@@ -56,11 +61,28 @@ const defaultUDPRcvBuf = 8 << 20
 // are sampled into Prometheus.
 const udpStatsInterval = 5 * time.Second
 
-// listenerOff disables an optional listener (FLOWSCOPE_IPFIX_ADDR=off).
+// listenerOff disables an optional listener (FLOWSCOPE_IPFIX_ADDR=off,
+// FLOWSCOPE_SYSLOG_ADDR=off).
 const listenerOff = "off"
 
+// defaultSyslogAddr is where the device syslog listener binds unless
+// FLOWSCOPE_SYSLOG_ADDR says otherwise. Devices send to UDP 514, but
+// the binary listens on an unprivileged port and the deployment maps
+// 514 to it (the compose port mapping, the Helm Service): the image
+// runs as a non-root user with no NET_BIND_SERVICE capability, so a
+// bind to 514 could be refused, and a listener that cannot bind stops
+// the whole process, flows included.
+const defaultSyslogAddr = ":5514"
+
+// defaultSyslogRatePerSender is the messages per second accepted from
+// one sender (FLOWSCOPE_SYSLOG_RATE_PER_SENDER) once its burst is
+// spent. A healthy switch logs well under one line a second; 20 a
+// second sustained is a device in debug, held to about 1.7 million
+// rows a day.
+const defaultSyslogRatePerSender = 20
+
 // batcherCloseTimeout bounds writing out the batchers' buffers at
-// shutdown (both close in parallel). Past it they abort, counting what
+// shutdown (all close in parallel). Past it they abort, counting what
 // they could not write; see store.FlowBatcher.Close.
 const batcherCloseTimeout = 5 * time.Second
 
@@ -93,6 +115,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Device syslog. "off" disables the listener; see defaultSyslogAddr
+	// for why the default is not :514.
+	syslogAddr := envOr("FLOWSCOPE_SYSLOG_ADDR", defaultSyslogAddr)
+	// 0 = no per-sender limit.
+	syslogRate, err := envInt("FLOWSCOPE_SYSLOG_RATE_PER_SENDER", defaultSyslogRatePerSender)
+	if err != nil {
+		return err
+	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -122,10 +152,12 @@ func run() error {
 	ring := record.NewRing(ringCapacity)
 	flowSinks := []record.Sink{}
 	counterSinks := []record.CounterSink{}
+	logSinks := []syslogx.Sink{}
 
 	var (
 		flowBatcher    *store.FlowBatcher
 		counterBatcher *store.CounterBatcher
+		logBatcher     *store.LogBatcher
 		chConn         driver.Conn
 	)
 	if chDSN != "" {
@@ -159,12 +191,30 @@ func run() error {
 			"flow_buffer_max_rows", flowBatcher.MaxBuffered(),
 			"counter_max_size", 500, "counter_max_interval", "1s",
 		)
+
+		// Only with the listener on, so a disabled feature leaves no
+		// device_logs series in /metrics or the health snapshot.
+		if syslogAddr != listenerOff {
+			logBatcher = store.NewLogBatcher(conn, store.LogBatcherOptions{
+				MaxSize:     2000,
+				MaxInterval: time.Second,
+				MaxBuffered: 20000,
+			})
+			logSinks = append(logSinks, logBatcher)
+			slog.Info("clickhouse log batcher started",
+				"log_max_size", 2000, "log_max_interval", "1s",
+				"log_buffer_max_rows", logBatcher.MaxBuffered(),
+			)
+		}
 	} else {
 		slog.Warn("FLOWSCOPE_CLICKHOUSE_DSN not set — running without persistence (ring only)")
 	}
 
 	flowEmitter := record.NewEmitter(ring, flowSinks...)
 	counterEmitter := record.NewCounterEmitter(counterSinks...)
+	// Without ClickHouse there are no log sinks: messages are parsed
+	// and counted, then let go.
+	logEmitter := syslogx.NewEmitter(logSinks...)
 	templateCache := netflow.NewTemplateCache()
 	tracker := seqtrack.New()
 
@@ -213,6 +263,14 @@ func run() error {
 	startListener("sflow", sflowAddr, func(ctx context.Context, conn *net.UDPConn) error {
 		return serveSFlow(ctx, conn, flowEmitter, counterEmitter, tracker, gate)
 	})
+	if syslogAddr != listenerOff {
+		// Started like the flow listeners, so it gets the same receive
+		// buffer, the same kernel-drop sampling and the same rule that
+		// a dead listener stops the process.
+		startListener("syslog", syslogAddr, func(ctx context.Context, conn *net.UDPConn) error {
+			return serveSyslog(ctx, conn, logEmitter, gate, newSyslogLimiter(syslogRate))
+		})
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -230,6 +288,8 @@ func run() error {
 		"netflow", netflowAddr,
 		"ipfix", ipfixAddr,
 		"sflow", sflowAddr,
+		"syslog", syslogAddr,
+		"syslog_rate_per_sender", syslogRate,
 		"metrics", metricsAddr,
 		"udp_rcvbuf_bytes", rcvBuf,
 		"ring_capacity", ringCapacity,
@@ -262,6 +322,15 @@ func run() error {
 			defer closing.Done()
 			if err := counterBatcher.Close(closeCtx); err != nil {
 				slog.Warn("counter batcher close", "err", err)
+			}
+		}()
+	}
+	if logBatcher != nil {
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			if err := logBatcher.Close(closeCtx); err != nil {
+				slog.Warn("log batcher close", "err", err)
 			}
 		}()
 	}

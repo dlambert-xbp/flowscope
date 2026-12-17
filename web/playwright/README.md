@@ -99,7 +99,12 @@ notice immediately if broken:
     history kept, acknowledged alerts count as unresolved and "all
     clear" needs none, alert age is since the first open, the loss
     header names exporters with sequence gaps, and ingest drops are the
-    change between polls.
+    change between polls. An ingest that reports nothing about syslog
+    shows "n/a" for it; with only `/api/health/ingest` stubbed, the
+    syslog figures (received, malformed, dropped) are the change
+    between polls with every reason listed and do not move the flow
+    parse verdict, and a switched-off syslog listener is said to be
+    off.
 16. Devices → Discovered (every request stubbed): in approval mode the
     rail entry counts the senders waiting; a sender is added or ignored
     from its row, several from a selection, a refused address is named
@@ -260,6 +265,23 @@ notice immediately if broken:
     mistyped address is refused in the page; a failed trace shows the
     server's reason; a flow's drawer lands on the trace with the
     5-tuple and the time range filled in.
+31. A device's Logs sub-tab (`31-device-logs.spec.ts`), with every
+    answer the Devices tab reads for the two stubbed devices stubbed,
+    `/api/devices/{exporter}/logs` included: the sub-tab lists the
+    messages newest first with the receive time, the severity as a
+    word, the app and the message, and shows the device's own clock
+    when it is far from the receive time; the sub-tab, the severity
+    filter and the text filter are in the address, go to the api as
+    `severity` and `q` (the text once typing pauses, not per key),
+    survive a reload, and leave the address with the sub-tab and with
+    the tab; another device keeps the sub-tab and drops the filter;
+    "load older" sends the cursor, lists no row twice and ends with
+    "end of range"; an empty range says what to configure on the
+    device, and an empty filter says the filter matched nothing; a
+    500 and a 404 are shown as failures and never as "no logs"; markup
+    and control characters in a message are drawn as text and a
+    1500-character token does not widen the page; no other sub-tab
+    asks for logs.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

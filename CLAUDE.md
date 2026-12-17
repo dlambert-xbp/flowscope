@@ -22,11 +22,12 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 │   ├── alert/
 │   ├── snmp/
 │   ├── init/                     # One-shot job: schema migrations + retention TTLs
-│   └── synth/                    # Synthetic NetFlow v5 / sFlow v5 generator (dev only, no image)
+│   └── synth/                    # Synthetic NetFlow v5 / sFlow v5 / syslog generator (dev only, no image)
 ├── internal/                     # Shared Go packages, not importable externally
 │   ├── record/                   # Canonical flow record + Emit fan-out, hot ring
 │   ├── netflow/                  # v5/v9/IPFIX parsers, template cache
 │   ├── sflow/                    # sFlow v5 parser (flow + counter samples)
+│   ├── syslogx/                  # Device syslog: RFC 3164 / 5424 parsers, per-sender rate limiter, log Emit fan-out
 │   ├── seqtrack/                 # Per-exporter datagram sequence tracking (ingest loss)
 │   ├── store/                    # ClickHouse client, schema migrations, batchers, queries
 │   ├── settings/                 # Typed accessors for the settings tables
@@ -95,6 +96,8 @@ helm template deploy/helm/flowscope > /tmp/rendered.yaml
 
 # Synthetic traffic (no `--` before the flags: Go's flag parsing stops at it and synth runs on its defaults)
 go run ./cmd/synth --target 127.0.0.1:2055 --rate 50000 --duration 60s
+# Device syslog as well (stored under the sending machine's address; 5514 is ingest's own port, 514 through compose)
+go run ./cmd/synth --rate 0 --syslog-target 127.0.0.1:5514 --syslog-rate 5 --duration 60s
 ```
 
 Not available yet: `make gen-client` (issue #80).
@@ -110,6 +113,8 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_NETFLOW_ADDR` | ingest | NetFlow v5/v9/IPFIX UDP listener (default `:2055`) |
 | `FLOWSCOPE_SFLOW_ADDR` | ingest | sFlow v5 UDP listener (default `:6343`) |
 | `FLOWSCOPE_IPFIX_ADDR` | ingest | IPFIX UDP listener (default `:4739`; same handler as NetFlow; `off` disables) |
+| `FLOWSCOPE_SYSLOG_ADDR` | ingest | Device syslog UDP listener (default `:5514`; `off` disables). Devices send to 514; compose and the Helm Service map 514 to it, because the image runs as nonroot and a listener that cannot bind stops the process |
+| `FLOWSCOPE_SYSLOG_RATE_PER_SENDER` | ingest | Syslog messages per second accepted from one sender, per replica (default 20, burst 10×; `0` = no limit). The rest are dropped and counted |
 | `FLOWSCOPE_METRICS_ADDR` | ingest, alert, snmp | `/metrics` listener; on ingest also `/health/ingest` (default `:9100` ingest, `:9101` alert, `:9102` snmp) |
 | `FLOWSCOPE_UDP_RCVBUF_BYTES` | ingest | Receive buffer requested per listener socket (default 8 MiB; `0` = kernel default). Capped by the host's `net.core.rmem_max` — ingest logs a warning when it is |
 | `FLOWSCOPE_FLOW_BUFFER_MAX_ROWS` | ingest | Flow rows held in memory while ClickHouse is slow before new ones are dropped and counted (default 250 000) |
@@ -133,7 +138,7 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_ALERT_LEASE_TTL` | alert | Leader lease lifetime (default `30s`) |
 | `FLOWSCOPE_ALERT_LEASE_RENEW` | alert | Leader lease renew interval (default `10s`) |
 
-Site settings live in the `app_settings` table and are edited in Settings → General, not through environment variables. One of them changes what the services do: `new_devices` is `auto` (default: every sender becomes a device as soon as it is heard from) or `approval` (a new sender waits in Devices → Discovered until an operator adds it). Switching to `approval` records every device listed at that moment as added (heard from, walked by SNMP in the last 7 days, or bound to an SNMP credential), in the same request, so nothing disappears. Binding an SNMP credential in approval mode adds the device too.
+Site settings live in the `app_settings` table and are edited in Settings → General, not through environment variables. One of them changes what the services do: `new_devices` is `auto` (default: every sender becomes a device as soon as it is heard from) or `approval` (a new sender waits in Devices → Discovered until an operator adds it). Switching to `approval` records every device listed at that moment as added (heard from, walked by SNMP in the last 7 days, or bound to an SNMP credential), in the same request, so nothing disappears. Binding an SNMP credential in approval mode adds the device too. The retention settings are there as well (`flow_retention_days`, `counter_retention_days`, `log_retention_days` for `device_logs`, default 14); they are applied as table TTLs when `cmd/init` next runs (`store.RetentionTargets`).
 
 `FLOWSCOPE_SNMP_KEY_REF` resolves to a master key the snmp service uses to derive an AES-256-GCM key via HKDF-SHA256 for credential encryption at rest. The resolved value MUST stay constant across restarts — rotating it invalidates every stored v3 credential.
 
@@ -141,7 +146,7 @@ Site settings live in the `app_settings` table and are edited in Settings → Ge
 
 ### Concurrency model (Go)
 
-- **`ingest`**: one goroutine per UDP listener that reads, parses and calls `record.Emit`, which writes to (a) the in-process hot ring and (b) the ClickHouse batchers. Loss is bounded and counted, never silent: the kernel's per-socket drops (receive buffer full) are sampled into `flowscope_udp_socket_drops_total`; the batchers never block a listener, and rows they cannot write — buffer at its cap while ClickHouse is slow, or a failed/timed-out insert — are counted in `flowscope_batch_rows_dropped_total{table,reason}`. A listener or metrics server that dies stops the process so the orchestrator restarts it.
+- **`ingest`**: one goroutine per UDP listener that reads, parses and calls `record.Emit`, which writes to (a) the in-process hot ring and (b) the ClickHouse batchers. Loss is bounded and counted, never silent: the kernel's per-socket drops (receive buffer full) are sampled into `flowscope_udp_socket_drops_total`; the batchers never block a listener, and rows they cannot write — buffer at its cap while ClickHouse is slow, or a failed/timed-out insert — are counted in `flowscope_batch_rows_dropped_total{table,reason}`. A listener or metrics server that dies stops the process so the orchestrator restarts it. The device syslog listener is one more such goroutine: it owns its rate limiter and its sequence counter (no lock, one goroutine) and hands messages to `syslogx.Emitter` and the `device_logs` batcher, under the same rules.
 - **`api`**: `net/http` with `chi` for routing, stateless. There is no WebSocket endpoint yet — the SPA polls (issue #84). Reads come from ClickHouse with prepared queries and a small per-request cache.
 - **`alert`**: singleton via leader election (a ClickHouse-backed lease, `internal/leaderlease`). Single evaluation loop on a ticker; rules are pure functions over query results, idempotent.
 - **`snmp`**: worker pool (goroutines fed from one job channel) sized via `FLOWSCOPE_SNMP_WORKERS`. Per-device cadence comes from the bound credential's interval, else `FLOWSCOPE_SNMP_INTERVAL`. In-flight walks deduped per exporter.
@@ -226,6 +231,18 @@ A flow sample is one packet out of every `sampling_rate` the exporter forwarded.
 
 The agent address from the sFlow datagram header overrides the UDP source IP as the canonical exporter ID, except when it's `0.0.0.0`.
 
+### Device syslog
+
+Syslog is event context for one device (link flaps, BGP changes, config commits, reloads) beside its flows and counters. It is not log search: VISION.md's non-goal stands. UDP only.
+
+- **Listener** (`cmd/ingest/syslog.go`, started through `startListener` like the flow listeners). One datagram is one message. In order: the gate (`allowlistGate.check`: ignored senders and the allowlist, before anything else), the per-sender rate limit (`syslogx.Limiter`, before parsing), `syslogx.Parse`, then `syslogx.Emitter`, the **single fan-out point for logs**, into `store.LogBatcher`.
+- **Sender identity** is the UDP source address, in the form a flow's exporter takes. A device that sends syslog from another address than its flows are stored under (notably an sFlow agent address that is not the source interface) has its logs under that other address; nothing maps one to the other.
+- **Syslog never makes a sender a device.** The listener does not touch `seqtrack` or `exporter_health`, and no materialized view reads `device_logs`, so `exporter_last_seen` and the Discovered inbox never hear of a syslog-only host. Messages from a permitted address that is not a device are stored all the same (keep but hide), so adding the device later shows them.
+- **Parsers** (`internal/syslogx`): RFC 5424 and RFC 3164 with what Arista EOS and Cisco IOS / NX-OS really send. Only a datagram with no valid `<PRI>` is malformed (counted, not stored); anything else is stored, as `raw` if no header is recognised. Text is made valid UTF-8 with control characters replaced by spaces, and cut at `syslogx.MaxMessageBytes` (2048) with `truncated` set. Fixtures are in `internal/syslogx/parse_test.go`, constructed from the RFCs and vendor formats.
+- **Storage**: `device_logs` (migration 000034), ordered by `(exporter, received_at, seq)`. `received_at` is the ingest clock and is the ordering, partition and TTL column; the device's own stamp is kept apart in `device_ts` (nullable) and never ordered by. TTL 14 days, setting `log_retention_days`.
+- **Counters**: syslog has its own (`flowscope_syslog_received_total`, `_parsed_total`, `_malformed_total{reason}`, `_dropped_total{reason}`, `_truncated_total`; received = parsed + malformed + dropped) and its own `syslog` block in `/health/ingest`, shown on Overview. It must not use the flow receive / parse counters: Overview sums those over every listener to judge the flow pipeline. A gate refusal is also counted in the per-sender `flowscope_ingest_dropped_ignored_total` / `_unauthorized_total`; batcher drops are `flowscope_batch_rows_dropped_total{table="device_logs"}`; the socket is `listener="syslog"` in the listener metrics.
+- **API**: `GET /api/devices/{exporter}/logs` (`window` / `from`+`to`, `severity` = this bad or worse, `q` = substring of message or app, `limit`, `before` cursor). A hidden sender answers 404 through `store.IsDeviceHidden`.
+
 ### Frontend
 
 The SPA polls REST endpoints via TanStack Query; the Overview tab and live flow tail poll too, because the WebSocket stream is not implemented (issue #84). All filtering (by exporter, by ifIndex, by 5-tuple) is encoded in the URL search params (`URLSearchParams` + `history.replaceState`; there is no router library) and passed through to the API as query parameters. The API client is hand-written in `web/src/api.ts`. The plan is an OpenAPI-generated TS client in `web/src/api/generated/`, regenerated by `make gen-client` whenever `api/openapi.yaml` changes and never hand-edited; the spec exists, the target and the generated client do not yet (issue #80).
@@ -245,6 +262,7 @@ Key endpoints (full list in `cmd/api/main.go`):
 - `GET /api/alerts`, `POST /api/alerts/{id}/ack`, `POST /api/alerts/{id}/close`
 - `GET /api/topology` — the neighbour graph, one edge per physical link; `GET /api/topology/trace?src_addr=&dst_addr=[&proto=&src_port=&dst_port=]` — which devices carried a conversation, in path order
 - `GET /api/anomalies?hours=N` — the anomaly-class alerts, which `/api/alerts` leaves out; `exporter=`, `addr=` and `from=&to=` narrow it
+- `GET /api/devices/{exporter}/logs` — one device's syslog messages, newest first, paged with `before`
 - `WS  /api/stream` — Overview metrics + live flow tail. Planned, not registered: the SPA polls (issue #84)
 
 Most accept `?exporter=<ip>` for filtering; flows + timeseries also accept `?ifindex=<n>`.

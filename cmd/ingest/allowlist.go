@@ -75,23 +75,47 @@ func newAllowlistGate() *allowlistGate {
 // don't have to remember; they only need to `continue` on false.
 func (g *allowlistGate) Allow(src netip.Addr) bool {
 	src = src.Unmap()
-	g.mu.RLock()
-	if _, ignored := g.ignored[src]; ignored {
-		g.mu.RUnlock()
+	switch g.check(src) {
+	case gateIgnored:
 		obs.IngestDroppedIgnored.WithLabelValues(src.String()).Inc()
 		return false
+	case gateUnauthorized:
+		obs.IngestDroppedUnauthorized.WithLabelValues(src.String()).Inc()
+		return false
+	}
+	return true
+}
+
+// gateVerdict is what the gate decided about a source address.
+type gateVerdict int
+
+const (
+	gateAllowed gateVerdict = iota
+	// gateIgnored: an operator ignored the sender.
+	gateIgnored
+	// gateUnauthorized: the allowlist is in force and does not admit
+	// the sender.
+	gateUnauthorized
+)
+
+// check is Allow's decision without the counting. The syslog listener
+// uses it so it can count a refusal under its own by-reason counter as
+// well as the per-sender one Allow bumps; the flow listeners keep
+// calling Allow.
+func (g *allowlistGate) check(src netip.Addr) gateVerdict {
+	src = src.Unmap()
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if _, ignored := g.ignored[src]; ignored {
+		return gateIgnored
 	}
 	if g.empty {
-		g.mu.RUnlock()
-		return true
+		return gateAllowed
 	}
-	enabled, ok := g.enabled[src]
-	g.mu.RUnlock()
-	if ok && enabled {
-		return true
+	if enabled, ok := g.enabled[src]; ok && enabled {
+		return gateAllowed
 	}
-	obs.IngestDroppedUnauthorized.WithLabelValues(src.String()).Inc()
-	return false
+	return gateUnauthorized
 }
 
 // AllowAgent reports whether a parsed sFlow datagram from agent should

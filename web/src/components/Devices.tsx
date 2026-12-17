@@ -34,6 +34,14 @@ import { getConfig } from '../config'
 import { DiscoveredPanel, DiscoveredRailEntry, useDiscovered } from './Discovered'
 import { FleetTable } from './FleetTable'
 import { DEVICE_IFACE_PARAM, isPlainClick } from '../lib/fleet'
+import {
+  DEVICE_LOG_Q_PARAM,
+  DEVICE_LOG_SEV_PARAM,
+  DEVICE_SUB_PARAM,
+  readDeviceSub,
+  withDeviceSub,
+} from '../lib/deviceLogs'
+import { LogsTab } from './DeviceLogs'
 import { isSearchArrival } from '../lib/search'
 import { TopologyPanel, TopologyRailEntry } from './Topology'
 import {
@@ -113,6 +121,12 @@ function writeDeviceToURL(exporter: string | null) {
   // ?iface= names an interface of the device it arrived with: picking
   // another device, or none, drops it.
   sp.delete(DEVICE_IFACE_PARAM)
+  // The Logs filter was typed for the device it was typed on. The
+  // sub-tab itself (?dsub=logs) stays while a device is selected, so
+  // picking another device from Logs shows that device's logs.
+  sp.delete(DEVICE_LOG_SEV_PARAM)
+  sp.delete(DEVICE_LOG_Q_PARAM)
+  if (!exporter) sp.delete(DEVICE_SUB_PARAM)
   const qs = sp.toString()
   const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
   if (window.location.pathname + window.location.search !== next) {
@@ -138,6 +152,23 @@ type IfaceFocus = { ifindex: number }
 function readIfaceFocus(): IfaceFocus | null {
   const ifindex = readIfaceFromURL()
   return ifindex === null ? null : { ifindex }
+}
+
+// ?dsub=logs beside ?device= opens the device on its Logs sub-tab, so
+// a reload or a shared link lands there with its filter (?dlsev=,
+// ?dlq=). It is the only sub-tab in the address. Leaving Logs takes
+// all three out.
+function readLogsSubFromURL(): boolean {
+  if (typeof window === 'undefined') return false
+  return readDeviceSub(window.location.search) === 'logs'
+}
+
+function writeLogsSubToURL(on: boolean) {
+  if (typeof window === 'undefined') return
+  const next = window.location.pathname + withDeviceSub(window.location.search, on ? 'logs' : null)
+  if (window.location.pathname + window.location.search !== next) {
+    window.history.replaceState({}, '', next)
+  }
 }
 
 function clearIfaceFromURL() {
@@ -271,7 +302,7 @@ function TwoLine({
 // Devices tab — directory of exporters seen in flows on the left; on
 // the right the fleet table of every device, until one is selected,
 // then the feature view of that exporter with its sub-tabs (Summary /
-// Interfaces / Flows / Neighbors / BGP). The Discovered inbox and the
+// Interfaces / Neighbors / BGP / Logs / Flows). The Discovered inbox and the
 // Topology pane take the right side when the address asks for them:
 // topology first, then the inbox, then a device, then the fleet table.
 export function Devices({
@@ -1055,7 +1086,7 @@ function DirectoryRow({
 
 /* ----------------------------- Feature view ----------------------------- */
 
-type SubTab = 'summary' | 'interfaces' | 'flows' | 'neighbors' | 'bgp'
+type SubTab = 'summary' | 'interfaces' | 'flows' | 'neighbors' | 'bgp' | 'logs'
 
 function Feature({
   exporter,
@@ -1084,7 +1115,10 @@ function Feature({
   ifaceFocus: IfaceFocus | null
   onLeaveIface: () => void
 }) {
-  const [sub, setSub] = useState<SubTab>(ifaceFocus ? 'interfaces' : 'summary')
+  // An interface asked for wins over ?dsub=logs.
+  const [sub, setSub] = useState<SubTab>(() =>
+    ifaceFocus ? 'interfaces' : readLogsSubFromURL() ? 'logs' : 'summary',
+  )
   // A new request for an interface (the header search, while a device
   // is already open) switches to the Interfaces sub-tab in the same
   // render, not one paint later.
@@ -1093,9 +1127,27 @@ function Feature({
     setSeenFocus(ifaceFocus)
     if (ifaceFocus) setSub('interfaces')
   }
+  // Shown on Interfaces because an interface was asked for, the
+  // address must not still say Logs.
+  useEffect(() => {
+    if (ifaceFocus) writeLogsSubToURL(false)
+  }, [ifaceFocus])
+  // Back/forward, or anything else that announces a new address: go to
+  // Logs when it says so, and leave Logs when it no longer does. The
+  // other sub-tabs are not in the address and stay as they are.
+  useEffect(() => {
+    const onPop = () => {
+      const logs = readLogsSubFromURL() && readIfaceFromURL() === null
+      setSub((prev) => (logs ? 'logs' : prev === 'logs' ? 'summary' : prev))
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
   const changeSub = (next: SubTab) => {
     setSub(next)
     if (next !== 'interfaces' && ifaceFocus) onLeaveIface()
+    // Only Logs is in the address; leaving it takes its filter along.
+    writeLogsSubToURL(next === 'logs')
   }
   // Reuse the same query key FeatureHeader uses so TanStack dedupes —
   // we just want the SNMP sys_name, if it's been walked, to label the
@@ -1149,6 +1201,12 @@ function Feature({
         )}
         {sub === 'neighbors' && <NeighborsTab exporter={exporter} onShowTopology={onShowTopology} />}
         {sub === 'bgp' && <BGPTab exporter={exporter} />}
+        {/* Keyed by device: another device starts with no filter, no
+            older pages and nothing expanded. Mounted only as the active
+            sub-tab, so nothing asks for logs anywhere else. */}
+        {sub === 'logs' && (
+          <LogsTab key={exporter} exporter={exporter} range={range} rangeKey={rangeKey} />
+        )}
       </div>
     </article>
   )
@@ -1523,6 +1581,7 @@ function SubTabs({ active, onChange }: { active: SubTab; onChange: (s: SubTab) =
       <Tab id="interfaces" active={active} onChange={onChange}>Interfaces</Tab>
       <Tab id="neighbors" active={active} onChange={onChange}>Neighbors</Tab>
       <Tab id="bgp" active={active} onChange={onChange}>BGP</Tab>
+      <Tab id="logs" active={active} onChange={onChange}>Logs</Tab>
       <Tab id="flows" active={active} onChange={onChange}>Flows</Tab>
     </div>
   )

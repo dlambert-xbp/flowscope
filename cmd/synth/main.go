@@ -1,5 +1,5 @@
-// Command synth generates synthetic NetFlow v5 and sFlow v5 traffic
-// for development and load testing.
+// Command synth generates synthetic NetFlow v5 and sFlow v5 traffic,
+// and device syslog messages, for development and load testing.
 //
 //	# NetFlow v5 only
 //	go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 5000 --duration 30s
@@ -10,6 +10,13 @@
 //	# Both, in parallel
 //	go run ./cmd/synth -- --target 127.0.0.1:2055 --rate 3000 \
 //	                     --sflow-target 127.0.0.1:6343 --sflow-rate 2000
+//
+//	# Device syslog only (ingest listens on 5514; compose and the Helm
+//	# Service map the standard 514 to it)
+//	go run ./cmd/synth -- --rate 0 --syslog-target 127.0.0.1:5514 --syslog-rate 5
+//
+// Syslog messages are stored under the address they are sent from,
+// which is this machine's: see runSyslog.
 //
 // The generator produces realistic-looking flows: a small pool of
 // exporters and endpoints, common service ports, plausible byte and
@@ -73,14 +80,20 @@ func main() {
 	sflowCounterEvery := flag.Duration("sflow-counter-interval", 5*time.Second, "emit one counters_sample per interface every N (default 5s)")
 	sflowIfCount := flag.Int("sflow-interfaces", 4, "interfaces per sFlow agent that emit counter samples")
 
+	syslogTarget := flag.String("syslog-target", "", "destination host:port for device syslog messages (empty disables); they are stored under this machine's address")
+	syslogRate := flag.Int("syslog-rate", 5, "syslog messages/sec to generate")
+
 	duration := flag.Duration("duration", 60*time.Second, "how long to run; 0 = forever")
 	flag.Parse()
 
 	if *recsPerPkt < 1 || *recsPerPkt > 30 {
 		log.Fatalf("--records-per-packet must be 1..30, got %d", *recsPerPkt)
 	}
-	if *rate == 0 && *sflowTarget == "" {
-		log.Fatal("nothing to do: set --rate > 0 and/or --sflow-target")
+	if *rate == 0 && *sflowTarget == "" && *syslogTarget == "" {
+		log.Fatal("nothing to do: set --rate > 0, --sflow-target and/or --syslog-target")
+	}
+	if *syslogTarget != "" && *syslogRate < 1 {
+		log.Fatalf("--syslog-rate must be at least 1, got %d", *syslogRate)
 	}
 
 	deadline := time.Time{}
@@ -101,6 +114,13 @@ func main() {
 		go func() {
 			defer wg.Done()
 			runSFlow(*sflowTarget, *sflowRate, *sflowCounterEvery, *sflowIfCount, deadline)
+		}()
+	}
+	if *syslogTarget != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runSyslog(*syslogTarget, *syslogRate, deadline)
 		}()
 	}
 	wg.Wait()

@@ -235,6 +235,12 @@ test('overview shows device state, retention, unresolved alerts and gaps as they
   await expect(kernelDrops).toContainText('+7', { timeout: 20_000 })
   await expect(kernelDrops).toContainText('107 since start')
   await expect(page.getByTestId('overview-parse-badge')).toContainText('PARSE OK')
+  // This stubbed ingest is older than the syslog listener and reports
+  // nothing about it: "n/a", not a zero that would read as "no loss".
+  await expect(page.getByTestId('overview-syslog-received')).toContainText('n/a')
+  await expect(page.getByTestId('overview-syslog-malformed')).toContainText('n/a')
+  await expect(page.getByTestId('overview-syslog-dropped')).toContainText('n/a')
+  await expect(page.getByTestId('overview-syslog-off')).toHaveCount(0)
 
   // 8. The inventory figure is labelled as rows.
   await expect(page.getByTestId('overview-storage-inventory-rows')).toContainText('inventory rows', {
@@ -259,6 +265,75 @@ test('overview shows device state, retention, unresolved alerts and gaps as they
   await expect(alertsTile).toContainText('all clear', { ignoreCase: true })
   await expect(page.getByTestId('overview-alert-row')).toHaveCount(0)
   await expect(page.getByTestId('overview-loss-label')).toContainText('no loss', { timeout: 30_000 })
+
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+// syslogBlock is the device syslog listener's part of the ingest
+// answer. received = parsed + malformed + dropped.
+function syslogBlock(noPri: number, rateLimited: number) {
+  return {
+    received_total: 5000 + noPri + rateLimited + 4,
+    parsed_total: 5000,
+    malformed_total: { no_pri: noPri, empty: 0 },
+    dropped_total: { rate_limited: rateLimited, ignored: 4, unauthorized: 0, sender_table_full: 0 },
+    truncated_total: 2,
+  }
+}
+
+test('overview shows syslog datagrams that were malformed or dropped, apart from the flow figures', async ({ page }) => {
+  test.setTimeout(60_000)
+  const errors = recordConsoleErrors(page)
+  // The first poll reports 10 malformed and 40 rate-limited datagrams
+  // since ingest started, every later one 13 and 45.
+  let polls = 0
+  await stubJSON(page, '/api/health/ingest', () => {
+    const first = polls++ === 0
+    return {
+      ...ingestHealth(0),
+      listener_up: { sflow: 1, syslog: 1 },
+      dropped_ignored_total: 4,
+      syslog: first ? syslogBlock(10, 40) : syslogBlock(13, 45),
+    }
+  })
+
+  await page.goto('/')
+  await expect(page.getByTestId('overview-syslog')).toBeVisible()
+  const malformed = page.getByTestId('overview-syslog-malformed')
+  await expect(malformed).toContainText('+3', { timeout: 20_000 })
+  await expect(malformed).toContainText('13 since start')
+  const dropped = page.getByTestId('overview-syslog-dropped')
+  await expect(dropped).toContainText('+5')
+  await expect(dropped).toContainText('49 since start')
+  const received = page.getByTestId('overview-syslog-received')
+  await expect(received).toContainText('+8')
+  await expect(received).toContainText('5,062 since start')
+  // Every reason that has counted anything, and the messages cut short.
+  const reasons = page.getByTestId('overview-syslog-reasons')
+  await expect(reasons).toContainText('no_pri')
+  await expect(reasons).toContainText('rate_limited')
+  await expect(reasons).toContainText('ignored')
+  await expect(reasons).not.toContainText('sender_table_full')
+  await expect(reasons).toContainText('stored, cut at the length cap')
+  await expect(page.getByTestId('overview-syslog-off')).toHaveCount(0)
+  // Junk on the syslog port is not a flow parse error.
+  await expect(page.getByTestId('overview-parse-badge')).toContainText('PARSE OK')
+  await expect(page.getByTestId('overview-ingest-parse-errors')).toContainText('+0')
+
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
+test('overview says when the syslog listener is switched off', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  // An ingest that knows about syslog (it reports the block) but has
+  // no syslog listener: FLOWSCOPE_SYSLOG_ADDR=off.
+  await stubJSON(page, '/api/health/ingest', () => ({ ...ingestHealth(0), syslog: syslogBlock(0, 0) }))
+
+  await page.goto('/')
+  await expect(page.getByTestId('overview-syslog-off')).toContainText('syslog listener is off')
+  await expect(page.getByTestId('overview-syslog-received')).toHaveCount(0)
+  await expect(page.getByTestId('overview-syslog-malformed')).toHaveCount(0)
+  await expect(page.getByTestId('overview-syslog-dropped')).toHaveCount(0)
 
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
 })

@@ -15,6 +15,7 @@ type Form = {
   timezone: string
   flow_retention_days: number
   counter_retention_days: number
+  log_retention_days: number
   new_devices: 'auto' | 'approval'
 }
 
@@ -24,6 +25,7 @@ const DEFAULTS: Form = {
   timezone: 'UTC',
   flow_retention_days: 30,
   counter_retention_days: 30,
+  log_retention_days: 14,
   new_devices: 'auto',
 }
 
@@ -223,6 +225,17 @@ export function General() {
               value={form.counter_retention_days}
               onChange={(e) => set('counter_retention_days', Number(e.target.value) || 30)}
               className="s-input"
+            />
+          </Field>
+          <Field label="device log retention (days)" hint="device_logs (syslog)">
+            <input
+              type="number"
+              min={1}
+              max={3650}
+              value={form.log_retention_days}
+              onChange={(e) => set('log_retention_days', Number(e.target.value) || 14)}
+              className="s-input"
+              data-testid="settings-log-retention"
             />
           </Field>
         </div>

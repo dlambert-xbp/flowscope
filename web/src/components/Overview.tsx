@@ -45,6 +45,7 @@ import {
   recentParseErrorPct,
   type IngestRecent,
   type IngestSample,
+  type IngestTotals,
 } from '../lib/ingestRecent'
 
 /* --------------------------- Storage health --------------------------- */
@@ -1559,8 +1560,13 @@ function SeverityBadge({ sev }: { sev: Alert['severity'] }) {
 // ingest service via /api/health/ingest. Eleven tiles in pipeline
 // order (listen → receive → parse → write) + three row stacks
 // (parse records by source, parse errors by reason, write drops by
-// table). The 503 case (api not configured to reach ingest) renders
-// a tight empty state with the env-var hint.
+// table), then the device syslog listener's own block (SyslogBlock).
+// The tiles count flow datagrams only; syslog is kept apart so a junk
+// syslog stream cannot colour the flow figures. Two things are shared:
+// "listeners" and "kernel drops" include the syslog socket, and "rows
+// dropped" / "Write drops" include the device_logs table. The 503 case
+// (api not configured to reach ingest) renders a tight empty state
+// with the env-var hint.
 //
 // The counters are totals since the ingest process started, so they
 // cannot say what is happening now. Each drop and error tile leads
@@ -1776,10 +1782,117 @@ function IngestPanel({
               empty={writeDrops === undefined ? 'not reported by this ingest version' : 'no drops'}
             />
           </div>
+          <SyslogBlock health={health} totals={totals} recent={recent} />
         </>
       ) : null}
     </PanelShell>
   )
+}
+
+// SyslogBlock is the device syslog listener's part of the ingest
+// panel: datagrams received, those that were not syslog, and those
+// refused before parsing, each as the change over the recent window
+// with the total underneath, then every reason since ingest started.
+// These are the listener's own counters; none of them is in the tiles
+// above, except that a datagram the allowlist or an ignore refused is
+// also in "not allowed" or the ignored count. Rows the writer could
+// not store are under "rows dropped" and "Write drops" (device_logs).
+//
+// An ingest older than the listener reports no syslog block: "n/a",
+// not zero. One that has the listener switched off has the block but
+// no "syslog" listener, and the block says so in place of the tiles.
+const SYSLOG_NA = 'not reported by this ingest version'
+
+function SyslogBlock({
+  health,
+  totals,
+  recent,
+}: {
+  health: IngestHealth
+  totals: IngestTotals
+  recent: IngestRecent | null
+}) {
+  const syslog = health.syslog
+  const off = syslog !== undefined && health.listener_up?.['syslog'] === undefined
+  const rows = syslog
+    ? [
+        ...reasonRows('malformed', syslog.malformed_total),
+        ...reasonRows('dropped', syslog.dropped_total),
+        { protocol: 'cut', label: 'stored, cut at the length cap', value: syslog.truncated_total ?? 0 },
+      ]
+    : []
+  return (
+    <div data-testid="overview-syslog" className="border-t border-line-soft">
+      <div className="px-4 py-2 text-[10.5px] uppercase tracking-[0.1em] text-faint font-semibold border-b border-line-soft">
+        Device syslog
+      </div>
+      {off ? (
+        <div data-testid="overview-syslog-off" className="px-4 py-3 text-[12px] font-mono text-dim">
+          syslog listener is off (FLOWSCOPE_SYSLOG_ADDR=off)
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-3">
+          <div className="lg:col-span-2 grid grid-cols-3 content-start border-l border-line-soft">
+            <Cell
+              k="syslog received"
+              testId="overview-syslog-received"
+              {...recentCell(
+                totals.syslogReceived,
+                recent,
+                recent?.syslogReceived,
+                undefined,
+                SYSLOG_NA,
+                'datagrams read from the syslog port',
+              )}
+            />
+            <Cell
+              k="syslog malformed"
+              testId="overview-syslog-malformed"
+              {...recentCell(
+                totals.syslogMalformed,
+                recent,
+                recent?.syslogMalformed,
+                'text-warn',
+                SYSLOG_NA,
+                'datagrams on the syslog port that are not syslog (no priority field); not stored',
+              )}
+            />
+            <Cell
+              k="syslog dropped"
+              testId="overview-syslog-dropped"
+              {...recentCell(
+                totals.syslogDropped,
+                recent,
+                recent?.syslogDropped,
+                'text-warn',
+                SYSLOG_NA,
+                "refused before parsing: ignored sender, not on the allowlist, over the per-sender rate limit, or too many senders. Ignored and not-allowed datagrams are also in the 'not allowed' tile / ignored count.",
+              )}
+            />
+          </div>
+          <div className="lg:border-l lg:border-line-soft" data-testid="overview-syslog-reasons">
+            <PairList
+              title="Syslog malformed, dropped and cut · since start"
+              rows={rows}
+              empty={syslog === undefined ? SYSLOG_NA : 'none'}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// reasonRows turns a by-reason counter map into PairList rows, in
+// reason order so the list does not reshuffle between polls. A map
+// with no entries may arrive as null.
+function reasonRows(
+  kind: string,
+  byReason: Record<string, number> | null | undefined,
+): { protocol: string; label: string; value: number }[] {
+  return Object.entries(byReason ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([label, value]) => ({ protocol: kind, label, value }))
 }
 
 // recentCell fills a drop / error tile: the value is the counter's

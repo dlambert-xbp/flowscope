@@ -22,12 +22,25 @@ export type IngestTotals = {
   rowsDropped: number | undefined
   unauthorized: number | undefined
   ignored: number | undefined
+  // The device syslog listener's counters, apart from the flow ones
+  // above: datagrams read from the syslog socket, those that were not
+  // syslog, and those refused before parsing (every reason summed).
+  // syslogGateDropped is the part of syslogDropped that the allowlist
+  // or an ignore refused, which `unauthorized` and `ignored` above
+  // count too.
+  syslogReceived: number | undefined
+  syslogMalformed: number | undefined
+  syslogDropped: number | undefined
+  syslogGateDropped: number | undefined
 }
 
 const sum = (xs: number[]) => xs.reduce((a, v) => a + v, 0)
 
 export function ingestTotals(h: IngestHealth): IngestTotals {
   const kernel = Object.values(h.udp_socket_drops_total ?? {})
+  const sl = h.syslog
+  // A map with no entries may arrive as null.
+  const dropped: Record<string, number> = sl?.dropped_total ?? {}
   return {
     datagrams: sum(Object.values(h.udp_received_total ?? {})),
     parseErrors: sum(h.parse_errors_total.map((p) => p.value)),
@@ -41,6 +54,10 @@ export function ingestTotals(h: IngestHealth): IngestTotals {
         : sum(h.batch_rows_dropped_total.map((p) => p.value)),
     unauthorized: h.dropped_unauthorized_total,
     ignored: h.dropped_ignored_total,
+    syslogReceived: sl?.received_total,
+    syslogMalformed: sl ? sum(Object.values(sl.malformed_total ?? {})) : undefined,
+    syslogDropped: sl ? sum(Object.values(dropped)) : undefined,
+    syslogGateDropped: sl ? (dropped.ignored ?? 0) + (dropped.unauthorized ?? 0) : undefined,
   }
 }
 
@@ -101,6 +118,10 @@ export function ingestRecent(samples: IngestSample[]): IngestRecent | null {
     rowsDropped: opt(a.rowsDropped, b.rowsDropped),
     unauthorized: opt(a.unauthorized, b.unauthorized),
     ignored: opt(a.ignored, b.ignored),
+    syslogReceived: opt(a.syslogReceived, b.syslogReceived),
+    syslogMalformed: opt(a.syslogMalformed, b.syslogMalformed),
+    syslogDropped: opt(a.syslogDropped, b.syslogDropped),
+    syslogGateDropped: opt(a.syslogGateDropped, b.syslogGateDropped),
   }
 }
 
@@ -110,8 +131,16 @@ export function ingestRecent(samples: IngestSample[]): IngestRecent | null {
 // never parsed. (An ignored sFlow agent behind another UDP source is
 // dropped after parsing; counting it as unparsed only makes the
 // percentage err on the high side.)
+//
+// The two refusal counters also count the syslog datagrams the same
+// gate refused, and those were never in `datagrams` (syslog has its
+// own received counter), so they are taken back out before the
+// subtraction. A syslog datagram that is not syslog is counted in
+// syslogMalformed, never in parseErrors, so a junk syslog stream
+// cannot move this figure.
 export function recentParseErrorPct(r: IngestRecent): number {
   if (r.parseErrors === 0) return 0
-  const attempts = Math.max(r.parseErrors, r.datagrams - (r.unauthorized ?? 0) - (r.ignored ?? 0))
+  const flowRefused = Math.max(0, (r.unauthorized ?? 0) + (r.ignored ?? 0) - (r.syslogGateDropped ?? 0))
+  const attempts = Math.max(r.parseErrors, r.datagrams - flowRefused)
   return (r.parseErrors / attempts) * 100
 }

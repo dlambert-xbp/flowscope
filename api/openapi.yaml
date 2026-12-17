@@ -914,6 +914,71 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
+  /api/devices/{exporter}/logs:
+    get:
+      operationId: getDeviceLogs
+      tags: [devices]
+      summary: "Syslog messages received from one device, newest first. Default window 1h."
+      description: |-
+        The messages ingest received from this address (the UDP source of the syslog datagram), newest first by receive time, one page at a time. This is event context for one device, not a log search: severity and q filter the device's own rows in the range.
+
+        Rows are ordered by received_at, the ingest clock; a device's own timestamp is returned beside it as device_time and never used for ordering. A range longer than 168h is narrowed to its most recent 168h, and window in the response is the range that was read. The range bounds are whole seconds.
+
+        Paging: when has_more is true, repeat the request with before set to next_before to read the next (older) page. Keep the other parameters the same.
+
+        A hidden sender (forgotten, ignored, or pending in approval mode) answers 404, like GET /api/devices/{exporter}. An address that is not hidden and has sent nothing answers 200 with an empty list.
+
+        hostname, app, procid, msgid and message are text the device sent. Control characters are replaced with spaces and the text is valid UTF-8, but it is otherwise unchanged: show it as text, never as markup.
+      x-flowscope-scope: read
+      parameters:
+        - $ref: "#/components/parameters/ExporterPath"
+        - $ref: "#/components/parameters/Window"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - name: severity
+          in: query
+          description: "Return messages of this severity number or lower, i.e. this bad or worse: 3 returns error, critical, alert and emergency. Left out, every severity is returned. Not an integer in 0..7 is a 400."
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 7
+        - name: q
+          in: query
+          description: "Keep messages whose message or app contains this text, whatever the case. The text is matched as it is: %, _ and \\ mean themselves. Longer than 200 bytes is a 400."
+          schema:
+            type: string
+            maxLength: 200
+        - name: limit
+          in: query
+          description: "Page size; not an integer in 1..1000 is a 400."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 200
+        - name: before
+          in: query
+          description: "The next_before of the previous page: return only messages older than it. Anything else is a 400."
+          schema:
+            type: string
+            example: "1797502502123-1797500000000000042"
+      responses:
+        "200":
+          description: "One page, newest first; logs is empty (never null) when there are none."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceLogsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /api/devices/{exporter}/neighbors:
     get:
       operationId: getDeviceNeighbors
@@ -1531,7 +1596,7 @@ paths:
       operationId: getHealthIngest
       tags: [health]
       summary: "Proxy of the ingest service's /health/ingest snapshot."
-      description: "The body and the status code are passed through from the ingest service unchanged; the shape is owned by cmd/ingest."
+      description: "The body and the status code are passed through from the ingest service unchanged; the shape is owned by cmd/ingest. Device syslog has its own block, syslog: received_total, parsed_total, malformed_total and dropped_total (each an object keyed by reason) and truncated_total, with received = parsed + malformed + dropped. An ingest that predates syslog leaves the block out; the listener is on when listener_up has a syslog entry."
       x-flowscope-scope: read
       responses:
         "200":
@@ -2251,6 +2316,7 @@ paths:
               - timezone
               - flow_retention_days
               - counter_retention_days
+              - log_retention_days
               - new_devices
       requestBody:
         required: true
@@ -4699,6 +4765,93 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SNMPInterface"
+    DeviceLog:
+      type: object
+      x-go-type: internal/store.DeviceLog
+      description: One syslog message as ingest stored it.
+      required:
+        - id
+        - received_at
+        - device_time
+        - facility
+        - severity
+        - hostname
+        - app
+        - procid
+        - msgid
+        - message
+        - truncated
+        - format
+      properties:
+        id:
+          type: string
+          description: "Names the row within its device: the receive time in Unix milliseconds, a dash, and a sequence number. A string because the sequence number is larger than 2^53. Opaque; use it as a list key."
+          example: "1797502502980-1797500000000000044"
+        received_at:
+          type: string
+          format: date-time
+          description: "When ingest read the message (its own clock, millisecond precision). Rows are ordered by it."
+        device_time:
+          type: string
+          format: date-time
+          nullable: true
+          description: "The timestamp the device wrote, in UTC. Null when the message carried none or it could not be read. An RFC 3164 stamp has no year and no zone: the year is the one that puts it nearest received_at, and it is read as UTC, so a device logging in local time shows offset by its zone."
+        facility:
+          type: integer
+          minimum: 0
+          maximum: 23
+        severity:
+          type: integer
+          minimum: 0
+          maximum: 7
+          description: "0 emergency, 1 alert, 2 critical, 3 error, 4 warning, 5 notice, 6 info, 7 debug."
+        hostname:
+          type: string
+          description: "As the device wrote it; empty when it sent none (Cisco IOS by default)."
+        app:
+          type: string
+          description: "RFC 5424 APP-NAME, the RFC 3164 tag (Ebra, sshd), or a Cisco mnemonic kept whole (%LINK-3-UPDOWN). May be empty."
+        procid:
+          type: string
+        msgid:
+          type: string
+          description: RFC 5424 MSGID; empty otherwise.
+        message:
+          type: string
+          description: "The message text, at most 2048 bytes. RFC 5424 structured data, when present, is kept as text at the front."
+        truncated:
+          type: boolean
+          description: True when the message was longer than 2048 bytes and was cut.
+        format:
+          type: string
+          enum: [rfc5424, rfc3164, raw]
+          description: "Which parser understood the datagram; raw is a valid priority followed by text with no recognisable header."
+    DeviceLogsResponse:
+      type: object
+      required: [exporter, window, server_time, count, has_more, next_before, logs]
+      properties:
+        exporter:
+          type: string
+        window:
+          type: string
+          description: "The length of the range that was read, as a Go duration string, e.g. 1h0m0s."
+        server_time:
+          type: string
+          format: date-time
+          description: "ClickHouse's clock, to age received_at against."
+        count:
+          type: integer
+          description: Rows in this page.
+        has_more:
+          type: boolean
+          description: True when older messages matching the request exist.
+        next_before:
+          type: string
+          description: "The before value for the next page; empty when has_more is false."
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/DeviceLog"
     DeviceResource:
       type: object
       x-go-type: internal/store.DeviceResource

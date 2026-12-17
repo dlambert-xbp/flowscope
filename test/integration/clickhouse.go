@@ -160,6 +160,10 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// The single OIDC config row (000005, 000030); the sign-in
 		// policy tests start from "never saved".
 		"oidc_config",
+		// Device syslog (000034). Its tests page through one device's
+		// rows and count them, so a row left by another test would
+		// show up as a wrong page.
+		"device_logs",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.

@@ -172,6 +172,78 @@ var (
 	)
 )
 
+// Device syslog metrics.
+//
+// Syslog has its own counters instead of sharing
+// flowscope_udp_packets_received_total, flowscope_parse_records_total
+// and flowscope_parse_errors_total. Overview sums those three over
+// every listener and protocol to judge the flow pipeline, and a stream
+// of junk on the syslog port must not turn that verdict red.
+//
+// Every datagram read from the syslog socket ends in exactly one of
+// three places, so
+//
+//	received = parsed + sum(malformed) + sum(dropped)
+//
+// None of them is labelled by sender: UDP source addresses can be
+// forged, and a per-sender label would grow without bound.
+var (
+	// SyslogReceived counts every datagram read from the syslog socket.
+	SyslogReceived = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_syslog_received_total",
+			Help: "Datagrams read from the syslog socket.",
+		},
+	)
+
+	// SyslogParsed counts messages parsed and handed to the log
+	// emitter. Whether they then reach ClickHouse is the batcher's
+	// business: flowscope_batch_rows_dropped_total{table="device_logs"}.
+	SyslogParsed = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_syslog_parsed_total",
+			Help: "Syslog messages parsed and handed on for storage.",
+		},
+	)
+
+	// SyslogMalformed counts datagrams that are not syslog and are not
+	// stored. reason is "empty", "no_pri" (does not start with a
+	// priority field), "bad_pri" or "other".
+	SyslogMalformed = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_syslog_malformed_total",
+			Help: "Datagrams on the syslog port that are not syslog and were not stored, by reason (empty / no_pri / bad_pri / other).",
+		},
+		[]string{"reason"},
+	)
+
+	// SyslogDropped counts datagrams refused before parsing. reason is
+	// "ignored" (an operator ignored the sender), "unauthorized" (not
+	// on the exporter allowlist), "rate_limited" (the sender is over
+	// FLOWSCOPE_SYSLOG_RATE_PER_SENDER) or "sender_table_full" (more
+	// senders than the rate limiter tracks). The first two are also
+	// counted per sender in flowscope_ingest_dropped_ignored_total and
+	// flowscope_ingest_dropped_unauthorized_total, like any other
+	// refused datagram.
+	SyslogDropped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_syslog_dropped_total",
+			Help: "Syslog datagrams refused before parsing, by reason (ignored / unauthorized / rate_limited / sender_table_full).",
+		},
+		[]string{"reason"},
+	)
+
+	// SyslogTruncated counts messages stored with their text cut at
+	// the length cap. They are stored, so this is not part of the
+	// received = parsed + malformed + dropped sum.
+	SyslogTruncated = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_syslog_truncated_total",
+			Help: "Syslog messages stored with their text cut at the length cap.",
+		},
+	)
+)
+
 // NetFlow v9 / IPFIX template cache metrics.
 var (
 	TemplateCacheHits = promauto.NewCounter(

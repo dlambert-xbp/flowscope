@@ -33,6 +33,9 @@ FROM gcr.io/distroless/static:nonroot AS runtime
 COPY --from=build /out/ingest /ingest
 
 USER nonroot:nonroot
-EXPOSE 2055/udp 6343/udp 9100/tcp
+# 5514 is device syslog. Devices send to 514; the port mapping (compose)
+# or the Service (Helm) maps it here, because this image runs as nonroot
+# and cannot bind a port below 1024.
+EXPOSE 2055/udp 4739/udp 6343/udp 5514/udp 9100/tcp
 
 ENTRYPOINT ["/ingest"]
