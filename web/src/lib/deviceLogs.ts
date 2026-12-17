@@ -156,13 +156,37 @@ export function mergeLogs<T extends { id: string }>(have: readonly T[], page: re
   return out
 }
 
+// How far the device's stamp may be from the receive time before it is
+// worth showing.
+const CLOCK_SLACK_MS = 2000
+const QUARTER_HOUR_MS = 15 * 60 * 1000
+// The widest offsets from UTC in use are -12:00 and +14:00.
+const MAX_ZONE_OFFSET_MS = 14 * 60 * 60 * 1000
+
 // deviceClockDiffers says whether the device's own timestamp is worth
 // showing beside the receive time: it is present, readable, and more
 // than two seconds away from it.
-export function deviceClockDiffers(receivedAt: string, deviceTime: string | null | undefined): boolean {
+//
+// An RFC 3164 stamp carries no zone and ingest reads it as UTC, so a
+// device that stamps local time looks hours off although its clock is
+// right. Every zone is a whole number of quarter hours from UTC: when
+// such a stamp is that far from the receive time (within the same two
+// seconds), it is the device's zone, not a wrong clock, and is not
+// shown.
+export function deviceClockDiffers(
+  receivedAt: string,
+  deviceTime: string | null | undefined,
+  format?: string,
+): boolean {
   if (!deviceTime) return false
   const r = new Date(receivedAt).getTime()
   const d = new Date(deviceTime).getTime()
   if (Number.isNaN(r) || Number.isNaN(d)) return false
-  return Math.abs(r - d) > 2000
+  const diff = Math.abs(r - d)
+  if (diff <= CLOCK_SLACK_MS) return false
+  if (format === 'rfc3164' && diff <= MAX_ZONE_OFFSET_MS + CLOCK_SLACK_MS) {
+    const off = diff % QUARTER_HOUR_MS
+    if (Math.min(off, QUARTER_HOUR_MS - off) <= CLOCK_SLACK_MS) return false
+  }
+  return true
 }

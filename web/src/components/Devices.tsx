@@ -53,6 +53,7 @@ import {
   type TraceQuery,
 } from '../lib/topology'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
+import { powerIsState, powerStateRows } from '../lib/powerRows'
 import { sensorDisplay, temperatureUnitOf } from '../lib/temperature'
 import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
@@ -1294,9 +1295,6 @@ function FeatureHeader({
           last seen {d && !discovered ? fmt.clock(d.last_seen) : '—'}
         </span>
         <WalkNowButton exporter={exporter} />
-        <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
-          first seen {d && !discovered ? fmt.clock(d.first_seen) : '—'}
-        </span>
         {i && (
           <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
             snmp {fmt.clock(i.polled_at)}
@@ -2179,10 +2177,13 @@ function rollupOf(
   context: string
   tone: { text: string; stroke: string }
 } {
-  // Power is a special case: value_percent is 0 (OK) or 100 (FAULT).
-  if (kind === 'power') {
-    const faults = comps.filter((c) => c.latest_percent >= 50).length
-    const total = comps.length
+  // A power supply's state is a special case: value_percent is 0 (OK)
+  // or 100 (FAULT). Measured power (watts, an optic's milliwatts) is a
+  // sensor reading and is rolled up below like voltage and current.
+  if (kind === 'power' && powerIsState(comps)) {
+    const supplies = powerStateRows(comps)
+    const faults = supplies.filter((c) => c.latest_percent >= 50).length
+    const total = supplies.length
     if (faults === 0) {
       return {
         headline: 'ALL OK',
@@ -2240,7 +2241,8 @@ function rollupOf(
           : `slowest of ${comps.length}`
       break
     case 'voltage':
-    case 'current': {
+    case 'current':
+    case 'power': {
       agg = values.reduce((a, b) => a + b, 0) / values.length
       if (comps.length === 1) {
         contextLabel = truncate(comps[0].component, 28)
@@ -2278,12 +2280,14 @@ function aggregateSparkline(
   if (!Number.isFinite(minLen) || minLen === 0) {
     return { xs: [], values: [] }
   }
-  const reducer = reducerFor(kind)
-  const usesNumeric = !isUtilizationKind(kind) && kind !== 'power'
+  const powerState = kind === 'power' && powerIsState(comps)
+  const rows = powerState ? powerStateRows(comps) : comps
+  const reducer = reducerFor(kind, powerState)
+  const usesNumeric = !isUtilizationKind(kind) && !powerState
   const xs: number[] = []
   const values: number[] = []
   for (let i = 0; i < minLen; i++) {
-    const valsAtI = comps.map((c) =>
+    const valsAtI = rows.map((c) =>
       usesNumeric ? c.points[i].value_numeric : c.points[i].value_percent,
     )
     values.push(reducer(valsAtI))
@@ -2292,7 +2296,11 @@ function aggregateSparkline(
   return { xs, values }
 }
 
-function reducerFor(kind: DeviceResourceKind): (xs: number[]) => number {
+function reducerFor(kind: DeviceResourceKind, powerState: boolean): (xs: number[]) => number {
+  const mean = (xs: number[]) => (xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length)
+  // Measured power is averaged, as its headline is; supply states
+  // take the worst.
+  if (kind === 'power' && !powerState) return mean
   switch (kind) {
     case 'fan':
       return (xs) => (xs.length === 0 ? 0 : Math.min(...xs))

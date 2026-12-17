@@ -79,7 +79,11 @@ const T = Date.parse('2026-12-17T10:15:02.980Z')
 const NEWEST: Log[] = [
   log(T, 44, 5, 'Ebra', '%LINEPROTO-5-UPDOWN: Line protocol on Interface Ethernet1, changed state to down'),
   log(T - 1_000, 43, 3, 'Bgp', '%BGP-3-NOTIFICATION: sent to neighbor 198.51.100.7 4/0 (Hold Timer Expired)'),
-  log(T - 2_000, 42, 4, 'Stp', '%SPANTREE-4-TOPOLOGY_CHANGE: topology change on Ethernet7'),
+  // A zone-less stamp in the device's local time (five hours behind
+  // UTC), which ingest reads as UTC: the clock is right.
+  log(T - 2_000, 42, 4, 'Stp', '%SPANTREE-4-TOPOLOGY_CHANGE: topology change on Ethernet7', {
+    device_time: new Date(T - 2_000 - 5 * 3_600_000).toISOString(),
+  }),
   // A clock that was never set: the device's own stamp is months off.
   log(T - 3_000, 41, 6, '%SYS-6-CLOCKUPDATE', 'System clock has not been set', {
     device_time: '2026-03-01T00:00:36Z',
@@ -251,6 +255,8 @@ test('the Logs sub-tab lists a device\'s messages newest first and is kept in th
   // that agrees is not.
   await expect(rows(page).nth(3).getByTestId('device-logs-row-detail')).toContainText('device clock: 2026-03-01 00:00:36')
   await expect(first.getByTestId('device-logs-row-detail')).not.toContainText('device clock')
+  // Nor is one that is a whole zone offset away: local time, not skew.
+  await expect(rows(page).nth(2).getByTestId('device-logs-row-detail')).not.toContainText('device clock')
 
   // The request is for this device, in the page's range, a page at a
   // time, with no filter.
