@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { api, fmt } from '../api'
 import type { Alert, AlertEvent, RecentFlow } from '../api'
+import { AlertAnomalies } from './AnomalyContext'
 
 // AlertDetail is the click-through modal for a single alert. The
 // Alerts list opens this with the row's summary data already in hand
@@ -18,13 +19,18 @@ import type { Alert, AlertEvent, RecentFlow } from '../api'
 //             fetched alert when the request resolves.
 //   onClose — close handler. Esc, click-on-backdrop, and the X button
 //             all call this.
+//   isAnomaly — the alert is an anomaly (the detail was opened from
+//             Flows → Anomalies). Its section of anomalies on the
+//             same device then lists the others, not itself.
 export function AlertDetail({
   open,
   alert,
+  isAnomaly,
   onClose,
 }: {
   open: boolean
   alert: Alert | null
+  isAnomaly?: boolean
   onClose: () => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -98,6 +104,16 @@ export function AlertDetail({
               error={detail.error as Error | undefined}
             />
           </Section>
+          {/* Only for an alert about one device: a flow-pair alert that
+              names none has no device to look around. */}
+          {live.exporter && (
+            <Section
+              title={isAnomaly ? 'Other anomalies around this one' : 'Anomalies around this alert'}
+              subtitle="same device · an hour either side"
+            >
+              <AlertAnomalies alert={live} isAnomaly={isAnomaly} onNavigate={onClose} />
+            </Section>
+          )}
           <Section title="Labels">
             <Labels labels={live.labels} />
           </Section>

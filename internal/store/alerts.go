@@ -396,28 +396,58 @@ const (
 	AnomaliesMaxLimit     = 500
 )
 
-// QueryAnomalies returns the anomalies (SQLAnomalyOwner) that opened
-// or were last active in the trailing hours, newest opened first, open
-// or closed alike, and how many there are in all for paging. An
-// anomaly that is still open has a recent heartbeat, so it is listed
-// however long ago it opened. hours, limit and offset outside their
-// bounds are brought inside them.
-func QueryAnomalies(ctx context.Context, conn driver.Conn, hours, limit, offset int) ([]Anomaly, uint64, error) {
-	hours = clampInt(hours, 1, AnomaliesMaxHours)
+// AnomalyQuery says which anomalies QueryAnomalies returns. The zero
+// value is the trailing 24 hours, first page, every device.
+type AnomalyQuery struct {
+	// Hours is the trailing window, 1..AnomaliesMaxHours. Read only
+	// when From and To are not both set.
+	Hours int
+	// From and To are an explicit window, used when both are set. The
+	// caller checks that To is after From.
+	From, To time.Time
+	// Exporter keeps only the anomalies about this device (their
+	// "exporter" label, see alertExporter). The zero Addr keeps all.
+	Exporter netip.Addr
+	// Addr keeps only the anomalies whose src_addr or dst_addr label is
+	// this address. The zero Addr keeps all.
+	Addr netip.Addr
+	// Limit and Offset page the result.
+	Limit, Offset int
+}
+
+// explicit reports whether the query names its own window.
+func (q AnomalyQuery) explicit() bool { return !q.From.IsZero() && !q.To.IsZero() }
+
+// QueryAnomalies returns the anomalies (SQLAnomalyOwner) the query
+// selects, newest opened first, open or closed alike, and how many
+// there are in all for paging.
+//
+// An anomaly is in a window when the time it spans, from opened_at to
+// last_active_at, overlaps it. For the trailing window that reads as
+// "opened or last active in the trailing hours": an anomaly that is
+// still open has a recent heartbeat, so it is listed however long ago
+// it opened. Hours and Limit left at zero take their defaults; outside
+// their bounds they, and Offset, are brought inside them.
+//
+// Anomalies written before the baseline rule named a device carry no
+// exporter label and match no Exporter filter.
+func QueryAnomalies(ctx context.Context, conn driver.Conn, aq AnomalyQuery) ([]Anomaly, uint64, error) {
+	limit := aq.Limit
+	if limit == 0 {
+		limit = AnomaliesDefaultLimit
+	}
 	limit = clampInt(limit, 1, AnomaliesMaxLimit)
+	offset := aq.Offset
 	if offset < 0 {
 		offset = 0
 	}
-	// hours is a bounded integer, written into the text: an INTERVAL
-	// takes no bound parameter.
-	where := fmt.Sprintf(`
-WHERE %s
-  AND (opened_at >= now() - INTERVAL %d HOUR OR last_active_at >= now() - INTERVAL %d HOUR)`,
-		sqlAlertIsAnomaly(), hours, hours)
+	cond, args := anomalyWhere(aq)
+	where := `
+WHERE ` + sqlAlertIsAnomaly() + cond
 
 	var total uint64
 	if err := conn.QueryRow(ctx, "WITH "+AlertStateCTE+`
-SELECT count() FROM alert_state`+where).Scan(&total); err != nil {
+SELECT count() FROM alert_state`+where, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("store: count anomalies: %w", err)
 	}
 	// id breaks ties so two pages never share or skip a row.
@@ -425,7 +455,7 @@ SELECT count() FROM alert_state`+where).Scan(&total); err != nil {
 SELECT`+alertColumns+`
 FROM alert_state`+where+fmt.Sprintf(`
 ORDER BY opened_at DESC, id DESC
-LIMIT %d OFFSET %d`, limit, offset))
+LIMIT %d OFFSET %d`, limit, offset), args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("store: query anomalies: %w", err)
 	}
@@ -434,6 +464,65 @@ LIMIT %d OFFSET %d`, limit, offset))
 		out = append(out, newAnomaly(r))
 	}
 	return out, total, nil
+}
+
+// anomalyWhere is the part of QueryAnomalies' WHERE that the query
+// chooses: the window and the two address filters, each starting with
+// AND, and the arguments they bind, in order.
+//
+// A label is text a rule wrote. It is parsed leniently, so one that is
+// not an address compares as '::' instead of failing the query, and
+// parsing lets "192.0.2.1" match "::ffff:192.0.2.1". The filter value
+// is an address already, so the strict parser takes it. The label must
+// also be present, and a filter of '::' itself matches nothing: an
+// absent label, or one that is not an address, parses to '::' too.
+func anomalyWhere(aq AnomalyQuery) (string, []any) {
+	var (
+		cond string
+		args []any
+	)
+	if aq.explicit() {
+		// Bound as epoch milliseconds: clickhouse-go binds a time.Time
+		// to whole seconds.
+		cond += `
+  AND opened_at <= fromUnixTimestamp64Milli(toInt64(?), 'UTC')
+  AND last_active_at >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')`
+		args = append(args, aq.To.UnixMilli(), aq.From.UnixMilli())
+	} else {
+		hours := aq.Hours
+		if hours == 0 {
+			hours = AnomaliesDefaultHours
+		}
+		// hours is a bounded integer, written into the text: an INTERVAL
+		// takes no bound parameter. Nothing has opened after now, so the
+		// overlap with [now - hours, now] is this one comparison.
+		cond += fmt.Sprintf(`
+  AND last_active_at >= now() - INTERVAL %d HOUR`, clampInt(hours, 1, AnomaliesMaxHours))
+	}
+	if aq.Exporter == netip.IPv6Unspecified() || aq.Addr == netip.IPv6Unspecified() {
+		return cond + `
+  AND 0`, args
+	}
+	if aq.Exporter.IsValid() {
+		cond += `
+  AND labels['exporter'] != ''
+  AND IPv6StringToNumOrDefault(labels['exporter']) = IPv6StringToNum(?)`
+		args = append(args, filterAddrText(aq.Exporter))
+	}
+	if aq.Addr.IsValid() {
+		cond += `
+  AND ((labels['src_addr'] != '' AND IPv6StringToNumOrDefault(labels['src_addr']) = IPv6StringToNum(?))
+    OR (labels['dst_addr'] != '' AND IPv6StringToNumOrDefault(labels['dst_addr']) = IPv6StringToNum(?)))`
+		text := filterAddrText(aq.Addr)
+		args = append(args, text, text)
+	}
+	return cond, args
+}
+
+// filterAddrText is an address as the label filters bind it: without a
+// zone, an IPv4-mapped one as plain IPv4.
+func filterAddrText(a netip.Addr) string {
+	return a.Unmap().WithZone("").String()
 }
 
 // newAnomaly derives the list's two extra fields from an alert's state.

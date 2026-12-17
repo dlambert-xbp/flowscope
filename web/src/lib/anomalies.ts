@@ -22,9 +22,13 @@ export const ANOMALY_RANGE_PHRASE: Record<AnomalyRange, string> = {
 
 // ?tab=flows&fs=anomalies&anomalies=7d. The default window is left out.
 export const ANOMALY_RANGE_PARAM = 'anomalies'
+// ?anomalies_device=192.0.2.10 narrows the list to the anomalies seen
+// on one device. It is how the device page, an alert's detail and
+// Investigate link here.
+export const ANOMALY_DEVICE_PARAM = 'anomalies_device'
 // The parameters that mean something only on the Flows tab's Anomalies
 // view, so the app drops them when another tab is opened.
-export const ANOMALIES_TAB_PARAMS: readonly string[] = [ANOMALY_RANGE_PARAM]
+export const ANOMALIES_TAB_PARAMS: readonly string[] = [ANOMALY_RANGE_PARAM, ANOMALY_DEVICE_PARAM]
 
 // readAnomalyRange reads the window from a query string. Anything it
 // does not know is the default.
@@ -39,6 +43,23 @@ export function withAnomalyRange(search: string, range: AnomalyRange): string {
   const q = new URLSearchParams(search)
   if (range === DEFAULT_ANOMALY_RANGE) q.delete(ANOMALY_RANGE_PARAM)
   else q.set(ANOMALY_RANGE_PARAM, range)
+  const s = q.toString()
+  return s ? `?${s}` : ''
+}
+
+// readAnomalyDevice reads the device filter from a query string: the
+// device's address, or '' when the list is not narrowed.
+export function readAnomalyDevice(search: string): string {
+  return (new URLSearchParams(search).get(ANOMALY_DEVICE_PARAM) ?? '').trim()
+}
+
+// withAnomalyDevice is the query string with the device filter written
+// into it ('' removes it) and every other parameter kept.
+export function withAnomalyDevice(search: string, device: string): string {
+  const q = new URLSearchParams(search)
+  const d = device.trim()
+  if (d) q.set(ANOMALY_DEVICE_PARAM, d)
+  else q.delete(ANOMALY_DEVICE_PARAM)
   const s = q.toString()
   return s ? `?${s}` : ''
 }

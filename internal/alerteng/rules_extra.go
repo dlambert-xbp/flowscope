@@ -19,11 +19,14 @@ package alerteng
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/alertclass"
+	"github.com/dlambert-xbp/flowscope/internal/obs"
 )
 
 /* ----------------------- InterfaceOperStatusChange ----------------------- */
@@ -483,6 +486,12 @@ func buildErrorsRateViolation(
 // against: one earlier hour is a single observation, not a baseline,
 // and a pair seen once before would alert whenever it moved more the
 // next time. Zero means the default of 3.
+//
+// Pairs are judged across every exporter. Each violation is then given
+// the exporter that reported most of the pair in the current hour, as
+// its "exporter" label (see baselineTopExporters), so an anomaly can be
+// found from a device. The label can name another exporter on a later
+// evaluation; scope and group key never include it.
 type TopTalkerBaselineAnomaly struct {
 	Multiplier       float64
 	MinBaselineBytes uint64
@@ -621,22 +630,126 @@ LIMIT 25`
 	if err != nil {
 		return nil, fmt.Errorf("top_talker_baseline_anomaly: %w", err)
 	}
-	defer rows.Close()
-	var out []Violation
+	var (
+		out   []Violation
+		pairs []flowPair
+	)
 	for rows.Next() {
 		var (
-			rawSrc, rawDst         string
-			bytesNow               uint64
-			baselineAvg            float64
+			rawSrc, rawDst string
+			bytesNow       uint64
+			baselineAvg    float64
 		)
 		if err := rows.Scan(&rawSrc, &rawDst, &bytesNow, &baselineAvg); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		src := unmap4in6(rawSrc)
 		dst := unmap4in6(rawDst)
+		pairs = append(pairs, flowPair{src: rawSrc, dst: rawDst})
 		out = append(out, buildBaselineAnomalyViolation(src, dst, bytesNow, uint64(baselineAvg), mult))
 	}
+	err = rows.Err()
+	// Closed before the next query rather than deferred, so the two do
+	// not hold a connection each.
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	// The pairs are judged across every exporter, so nothing above says
+	// where one was seen. Name the device that reported most of it, so
+	// the anomaly can be found from that device and counted per device
+	// (anomaly_burst). A pair nobody can be named for is still an
+	// anomaly: a failed lookup is counted and the violations go out
+	// without a device, rather than the whole evaluation failing and
+	// the open anomalies being held.
+	top, err := baselineTopExporters(ctx, conn, pairs)
+	if err != nil {
+		slog.Warn("alerteng: baseline anomaly device lookup failed; anomalies are recorded without a device",
+			"rule", r.ID(), "err", err)
+		obs.AlertRuleEvalFailuresTotal.WithLabelValues(r.ID()).Inc()
+		return out, nil
+	}
+	labelTopExporters(out, top)
+	return out, nil
+}
+
+// flowPair is a source and destination address. Which text form the
+// two are in is up to the code that fills it.
+type flowPair struct{ src, dst string }
+
+// baselineTopExporters returns, for each of pairs (addresses as
+// IPv6NumToString prints them), the exporter that reported the most
+// bytes for it in the current hour, the hour the rule judged. The map
+// is keyed by the pair with IPv4-mapped addresses written as plain
+// IPv4, like the violations' labels, and holds the exporter the same
+// way. A pair with no rows left in the hour (the hour turned between
+// the two queries) is not in it.
+//
+// The pairs are matched one by one with OR, at most the 25 the rule
+// keeps, and only the current hour is read.
+func baselineTopExporters(ctx context.Context, conn driver.Conn, pairs []flowPair) (map[flowPair]string, error) {
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, 2*len(pairs))
+	for _, p := range pairs {
+		args = append(args, p.src, p.dst)
+	}
+	q := `
+SELECT
+    IPv6NumToString(src_addr) AS src,
+    IPv6NumToString(dst_addr) AS dst,
+    IPv6NumToString(argMax(exporter, pair_bytes)) AS top_exporter
+FROM (
+    SELECT src_addr, dst_addr, exporter, sum(bytes) AS pair_bytes
+    FROM flows
+    WHERE observed >= toStartOfHour(now())
+      AND (` + pairsWhere(len(pairs)) + `)
+    GROUP BY src_addr, dst_addr, exporter
+)
+GROUP BY src_addr, dst_addr`
+	rows, err := conn.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[flowPair]string, len(pairs))
+	for rows.Next() {
+		var rawSrc, rawDst, rawExporter string
+		if err := rows.Scan(&rawSrc, &rawDst, &rawExporter); err != nil {
+			return nil, err
+		}
+		out[flowPair{src: unmap4in6(rawSrc), dst: unmap4in6(rawDst)}] = unmap4in6(rawExporter)
+	}
 	return out, rows.Err()
+}
+
+// pairsWhere is the condition that matches n (src, dst) pairs, each
+// taking two bound addresses in that order.
+func pairsWhere(n int) string {
+	const one = "(src_addr = toIPv6(?) AND dst_addr = toIPv6(?))"
+	return strings.TrimSuffix(strings.Repeat(one+" OR ", n), " OR ")
+}
+
+// labelTopExporters writes each violation's device into its "exporter"
+// label, the label every per-device rule uses, from top (see
+// baselineTopExporters). A violation whose pair is not in top, or is
+// there with an empty exporter, is left without the label: such an
+// anomaly belongs to no device. Scope and group key are not touched,
+// so an anomaly keeps its identity whichever device is named.
+func labelTopExporters(violations []Violation, top map[flowPair]string) {
+	for i := range violations {
+		labels := violations[i].Labels
+		exporter := top[flowPair{src: labels["src_addr"], dst: labels["dst_addr"]}]
+		if exporter == "" {
+			continue
+		}
+		labels["exporter"] = exporter
+	}
 }
 
 func buildBaselineAnomalyViolation(src, dst string, bytesNow, baselineBytes uint64, multiplier float64) Violation {

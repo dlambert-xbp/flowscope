@@ -441,18 +441,40 @@ paths:
     get:
       operationId: listAnomalies
       tags: [alerts]
-      summary: "Anomalies that opened or were active in the trailing hours, newest opened first, open or closed."
-      description: "An anomaly is an alert whose rule instance has the class anomaly, by its own choice or by its template's default. Anomalies are left out of /api/alerts and /api/alerts/summary and are not sent to notification channels; /api/alerts/{id} and its ack and close still take an anomaly's id."
+      summary: "Anomalies of a window, newest opened first, open or closed."
+      description: "An anomaly is an alert whose rule instance has the class anomaly, by its own choice or by its template's default. Anomalies are left out of /api/alerts and /api/alerts/summary and are not sent to notification channels; /api/alerts/{id} and its ack and close still take an anomaly's id. The window is the trailing hours, or from..to when both are given; an anomaly is in it when the time from its opened_at to its last_active_at overlaps it. exporter and addr narrow the list."
       x-flowscope-scope: read
       parameters:
         - name: hours
           in: query
-          description: "How far back to look; outside 1..2160 is a 400."
+          description: "How far back to look; outside 1..2160 is a 400. Not read when from and to are given."
           schema:
             type: integer
             minimum: 1
             maximum: 2160
             default: 24
+        - name: from
+          in: query
+          description: "Start of an explicit window, in place of hours. from and to come together: one without the other, to not after from, or a span over 2160 hours is a 400."
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: "End of the explicit window; see from."
+          schema:
+            type: string
+            format: date-time
+        - name: exporter
+          in: query
+          description: "Only the anomalies about this device: those whose exporter label is this address, in any form (an IPv4-mapped address is the IPv4 one). Not an IP address is a 400. An anomaly recorded without a device matches none."
+          schema:
+            type: string
+        - name: addr
+          in: query
+          description: "Only the anomalies whose source or destination (the src_addr and dst_addr labels) is this address. Not an IP address is a 400."
+          schema:
+            type: string
         - name: limit
           in: query
           description: "Page size; outside 1..500 is a 400."
@@ -475,7 +497,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [anomalies, total, hours, server_time]
+                required: [anomalies, total, hours, from, to, server_time]
                 properties:
                   anomalies:
                     type: array
@@ -487,7 +509,15 @@ paths:
                     description: Anomalies in the window, whatever the page.
                   hours:
                     type: integer
-                    description: The window that was read.
+                    description: "The trailing window asked for; with from and to, their span in hours, rounded up."
+                  from:
+                    type: string
+                    format: date-time
+                    description: "Start of the window that was read: from as given, or server_time less hours."
+                  to:
+                    type: string
+                    format: date-time
+                    description: "End of the window that was read: to as given, or server_time."
                   server_time:
                     type: string
                     format: date-time

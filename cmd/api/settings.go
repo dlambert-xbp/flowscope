@@ -758,6 +758,16 @@ func availableRules() any {
 			"default_severity": "warning",
 		},
 		{
+			"rule_id":     "anomaly_burst",
+			"label":       "Anomaly burst",
+			"description": "Fires for a device when at least min_anomalies distinct anomalies opened on it within window_seconds. Only anomalies that name a device count; a single anomaly still notifies nobody.",
+			"params": []map[string]any{
+				{"name": "min_anomalies", "kind": "int", "default": 10, "min": 2, "max": 1000},
+				{"name": "window_seconds", "kind": "int", "default": 3600, "min": 300, "max": 86400},
+			},
+			"default_severity": "warning",
+		},
+		{
 			"rule_id":     "device_cpu_high",
 			"label":       "Device CPU high",
 			"description": "Fires when an SNMP-polled CPU is at or above the configured percentage.",
@@ -817,7 +827,7 @@ func knownRule(id string) bool {
 	switch id {
 	case "exporter_silent", "heavy_talker",
 		"interface_oper_status_change", "interface_utilization_high",
-		"interface_errors_rate", "top_talker_baseline_anomaly",
+		"interface_errors_rate", "top_talker_baseline_anomaly", "anomaly_burst",
 		"device_cpu_high", "device_memory_high", "device_storage_high",
 		"device_unreachable", "bgp_neighbor_down":
 		return true

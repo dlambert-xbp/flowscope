@@ -1,6 +1,5 @@
 import { dateTime } from './lib/time'
-import { ALERTS_TAB_PARAMS } from './lib/alertFilter'
-import { ANOMALIES_TAB_PARAMS } from './lib/anomalies'
+import { dropOtherTabsParams, type AppTab } from './lib/tabParams'
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { api, fmt, hasSettingsAuthToken, setSettingsAuthToken } from './api'
@@ -22,12 +21,12 @@ import { ThemeToggle } from './theme'
 import { useTimeRange, useLiveInterval, type TimeRange } from './timeRange'
 import { TimeRangeSelector } from './components/TimeRangeSelector'
 import { setURLFilters, type Filter } from './filters'
-import { DEVICES_TAB_PARAMS, devicesHref } from './lib/fleet'
+import { devicesHref } from './lib/fleet'
 import { searchArrival } from './lib/search'
 import { GlobalSearch } from './components/GlobalSearch'
 import { ErrorBoundary, ViewCrashed } from './components/ui/ErrorBoundary'
 import { Brand } from './components/ui/Brand'
-type Tab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
+type Tab = AppTab
 
 const TAB_PARAM = 'tab'
 const DEFAULT_TAB: Tab = 'overview'
@@ -56,29 +55,14 @@ function readTabFromURL(): Tab {
   return v && VALID_TABS.has(v as Tab) ? (v as Tab) : DEFAULT_TAB
 }
 
-// Params that are scoped to a single tab and should not linger in the
-// URL once the operator navigates elsewhere. ?device= is meaningful
-// only on Devices, as are ?discovered= and the fleet table's view;
-// ?s= (Settings sub-section) only on Settings; ?alerts= and ?sev=
-// (the Alerts tab's state and severity) only on Alerts; ?anomalies=
-// (the window of Flows → Anomalies) only on Flows.
-const TAB_SCOPED_PARAMS: Partial<Record<Tab, readonly string[]>> = {
-  alerts: ALERTS_TAB_PARAMS,
-  devices: DEVICES_TAB_PARAMS,
-  flows: ANOMALIES_TAB_PARAMS,
-  settings: ['s', 'item'],
-}
-
 function writeTabToURL(next: Tab) {
   if (typeof window === 'undefined') return
   const sp = new URLSearchParams(window.location.search)
   if (next === DEFAULT_TAB) sp.delete(TAB_PARAM)
   else sp.set(TAB_PARAM, next)
-  // Strip any tab-scoped params that don't belong on the destination tab.
-  for (const [tab, params] of Object.entries(TAB_SCOPED_PARAMS) as [Tab, readonly string[]][]) {
-    if (tab === next) continue
-    for (const p of params) sp.delete(p)
-  }
+  // Strip any tab-scoped params that don't belong on the destination tab
+  // (lib/tabParams.ts has the list).
+  dropOtherTabsParams(sp, next)
   const qs = sp.toString()
   const nextHref = qs ? `${window.location.pathname}?${qs}` : window.location.pathname
   if (window.location.pathname + window.location.search !== nextHref) {

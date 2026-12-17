@@ -12,6 +12,7 @@ package store_test
 
 import (
 	"context"
+	"net/netip"
 	"reflect"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func alertScopes(ctx context.Context, t *testing.T, conn driver.Conn) []string {
 // and its total.
 func anomalyScopes(ctx context.Context, t *testing.T, conn driver.Conn, hours, limit, offset int) ([]string, uint64) {
 	t.Helper()
-	rows, total, err := store.QueryAnomalies(ctx, conn, hours, limit, offset)
+	rows, total, err := store.QueryAnomalies(ctx, conn, store.AnomalyQuery{Hours: hours, Limit: limit, Offset: offset})
 	if err != nil {
 		t.Fatalf("QueryAnomalies(%d, %d, %d): %v", hours, limit, offset, err)
 	}
@@ -183,7 +184,7 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 		t.Fatalf("second page of two = %v (total %d), want %v (total %d)", got, total, wantDay[2:4], len(wantDay))
 	}
 
-	rows, _, err := store.QueryAnomalies(ctx, h.Conn, 24, 100, 0)
+	rows, _, err := store.QueryAnomalies(ctx, h.Conn, store.AnomalyQuery{Hours: 24, Limit: 100})
 	if err != nil {
 		t.Fatalf("QueryAnomalies: %v", err)
 	}
@@ -264,5 +265,118 @@ func TestAnomalies_SplitFromAlerts(t *testing.T) {
 	}
 	if want := (store.AlertSummary{OpenCritical: 1}); *sum != want {
 		t.Errorf("summary after the class changes = %+v, want %+v", *sum, want)
+	}
+}
+
+// The anomaly list narrowed to a device, to an address, and to a
+// window of its own.
+func TestAnomalies_Filters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	integration.MustExec(ctx, t, h.Conn, "TRUNCATE TABLE alert_rule_instances")
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	at := func(minutesAgo int) time.Time { return now.Add(-time.Duration(minutesAgo) * time.Minute) }
+	insertInstanceVersion(ctx, t, h.Conn,
+		instanceVersion{id: "seed_" + baselineRule, template: baselineRule, updatedAt: now.Add(-30 * 24 * time.Hour)},
+	)
+	pair := func(exporter, src, dst string) map[string]string {
+		labels := map[string]string{"src_addr": src, "dst_addr": dst}
+		if exporter != "" {
+			labels["exporter"] = exporter
+		}
+		return labels
+	}
+	row := func(minutesAgo int, state, scope string, labels map[string]string) alertRow {
+		return alertRow{ts: at(minutesAgo), ruleID: baselineRule, instanceID: "seed_" + baselineRule, state: state, severity: "warning", scope: scope, groupKey: "g", title: scope, labels: labels}
+	}
+	const (
+		deviceA = "192.0.2.1"
+		deviceB = "192.0.2.2"
+		host    = "198.51.100.7"
+	)
+	insertAlertRows(ctx, t, h.Conn,
+		row(30, "opened", "p1", pair(deviceA, host, "203.0.113.9")),
+		// The same device, written the way ClickHouse prints it, and the
+		// host as the destination this time.
+		row(20, "opened", "p2", pair("::ffff:"+deviceA, "198.51.100.8", host)),
+		row(10, "opened", "p3", pair(deviceB, "198.51.100.9", "203.0.113.9")),
+		// Recorded before the rule named a device.
+		row(5, "opened", "p4", pair("", host, "203.0.113.10")),
+		// Labels that are not addresses must neither match nor fail.
+		row(4, "opened", "p5", pair("edge-01", "n/a", "")),
+		// Opened five hours ago, ended four hours ago.
+		row(300, "opened", "old", pair(deviceA, "198.51.100.20", "203.0.113.20")),
+		row(240, "closed", "old", pair(deviceA, "198.51.100.20", "203.0.113.20")),
+		// Opened ten hours ago and still active.
+		row(600, "opened", "long", pair(deviceA, "198.51.100.21", "203.0.113.21")),
+		row(1, "heartbeat", "long", pair(deviceA, "198.51.100.21", "203.0.113.21")),
+	)
+
+	addr := netip.MustParseAddr
+	cases := []struct {
+		name string
+		q    store.AnomalyQuery
+		want []string
+	}{
+		{name: "no filter", q: store.AnomalyQuery{Hours: 24}, want: []string{"p5", "p4", "p3", "p2", "p1", "old", "long"}},
+		{name: "a device, in either written form", q: store.AnomalyQuery{Hours: 24, Exporter: addr(deviceA)}, want: []string{"p2", "p1", "old", "long"}},
+		{name: "the other device", q: store.AnomalyQuery{Hours: 24, Exporter: addr(deviceB)}, want: []string{"p3"}},
+		{name: "a device with none", q: store.AnomalyQuery{Hours: 24, Exporter: addr("192.0.2.9")}, want: []string{}},
+		// A label that is absent or not an address parses to '::'; a
+		// filter of '::' must not find it.
+		{name: "the unspecified address", q: store.AnomalyQuery{Hours: 24, Exporter: addr("::")}, want: []string{}},
+		{name: "an address, as source or destination", q: store.AnomalyQuery{Hours: 24, Addr: addr(host)}, want: []string{"p4", "p2", "p1"}},
+		{name: "a device and an address", q: store.AnomalyQuery{Hours: 24, Exporter: addr(deviceA), Addr: addr(host)}, want: []string{"p2", "p1"}},
+		{name: "a device in the last hour: opened in it, or still active", q: store.AnomalyQuery{Hours: 1, Exporter: addr(deviceA)}, want: []string{"p2", "p1", "long"}},
+
+		// Explicit windows: whatever was active at some point inside.
+		{name: "a window inside the ended one", q: store.AnomalyQuery{From: at(280), To: at(260)}, want: []string{"old", "long"}},
+		{name: "a window that starts as it ends", q: store.AnomalyQuery{From: at(250), To: at(200)}, want: []string{"old", "long"}},
+		{name: "a window after it ended", q: store.AnomalyQuery{From: at(230), To: at(100)}, want: []string{"long"}},
+		{name: "a window that ends as it opens", q: store.AnomalyQuery{From: at(400), To: at(300)}, want: []string{"old", "long"}},
+		{name: "a window before it opened", q: store.AnomalyQuery{From: at(400), To: at(310)}, want: []string{"long"}},
+		{name: "a window before everything", q: store.AnomalyQuery{From: at(700), To: at(650)}, want: []string{}},
+		{name: "a window with a device", q: store.AnomalyQuery{From: at(60), To: now, Exporter: addr(deviceB)}, want: []string{"p3"}},
+		// Hours is not read next to a window.
+		{name: "a window wins over hours", q: store.AnomalyQuery{Hours: 1, From: at(280), To: at(260)}, want: []string{"old", "long"}},
+		{name: "a window ending in the future", q: store.AnomalyQuery{From: at(8), To: now.Add(time.Hour), Addr: addr(host)}, want: []string{"p4"}},
+	}
+	for _, c := range cases {
+		c.q.Limit = 100
+		rows, total, err := store.QueryAnomalies(ctx, h.Conn, c.q)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got := make([]string, 0, len(rows))
+		for _, r := range rows {
+			got = append(got, r.Scope)
+		}
+		if !reflect.DeepEqual(got, c.want) || total != uint64(len(c.want)) {
+			t.Errorf("%s: %v (total %d), want %v", c.name, got, total, c.want)
+		}
+	}
+
+	// The device comes back in the one form the web compares, whichever
+	// way the rule wrote the label.
+	rows, _, err := store.QueryAnomalies(ctx, h.Conn, store.AnomalyQuery{Hours: 24, Exporter: addr(deviceA), Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryAnomalies: %v", err)
+	}
+	for _, r := range rows {
+		if r.Exporter != deviceA {
+			t.Errorf("%s: exporter %q, want %q", r.Scope, r.Exporter, deviceA)
+		}
+	}
+	// A page of a filtered list still counts the whole filtered list.
+	page, total, err := store.QueryAnomalies(ctx, h.Conn, store.AnomalyQuery{Hours: 24, Exporter: addr(deviceA), Limit: 1, Offset: 1})
+	if err != nil {
+		t.Fatalf("QueryAnomalies page: %v", err)
+	}
+	if len(page) != 1 || page[0].Scope != "p1" || total != 4 {
+		t.Errorf("second row of the device's list = %+v (total %d), want p1 of 4", page, total)
 	}
 }

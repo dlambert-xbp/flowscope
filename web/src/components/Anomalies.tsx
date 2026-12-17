@@ -11,7 +11,9 @@ import {
   anomalySeconds,
   durationText,
   ratioText,
+  readAnomalyDevice,
   readAnomalyRange,
+  withAnomalyDevice,
   withAnomalyRange,
   type AnomalyPair,
   type AnomalyRange,
@@ -30,6 +32,11 @@ const PAGE = 200
 // in the address, see lib/anomalies.ts) rather than the page range:
 // the question is "what was unusual lately", whatever the charts show.
 //
+// The list can be narrowed to one device (?anomalies_device=, also in
+// the address): that is where the links from a device's page, an
+// alert's detail and Investigate land. The device shows as a chip and
+// removing the chip shows every device again.
+//
 // onInvestigate hands a row's pair to Flows → Investigate; the parent
 // owns the filter chips and the sub-view.
 export function Anomalies({
@@ -38,19 +45,33 @@ export function Anomalies({
   onInvestigate: (pair: AnomalyPair, anomaly: Anomaly, nowMs: number) => void
 }) {
   const [range, setRangeState] = useState<AnomalyRange>(() => readAnomalyRange(window.location.search))
-  // Back and forward restore the window the address names.
+  const [device, setDeviceState] = useState<string>(() => readAnomalyDevice(window.location.search))
+  // Back and forward restore the window and the device the address
+  // names, and so does a link that lands here while the list is
+  // already showing.
   useEffect(() => {
-    const onPop = () => setRangeState(readAnomalyRange(window.location.search))
+    const onPop = () => {
+      setRangeState(readAnomalyRange(window.location.search))
+      setDeviceState(readAnomalyDevice(window.location.search))
+    }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
-  // Render on state change: the window flips first, the address follows.
-  const setRange = (next: AnomalyRange) => {
-    setRangeState(next)
-    const search = withAnomalyRange(window.location.search, next)
+  const writeSearch = (search: string) => {
     if (search !== window.location.search) {
       window.history.replaceState(window.history.state, '', window.location.pathname + search + window.location.hash)
     }
+  }
+  // Render on state change: the window flips first, the address follows.
+  const setRange = (next: AnomalyRange) => {
+    setRangeState(next)
+    writeSearch(withAnomalyRange(window.location.search, next))
+  }
+  // Set from a row's device or cleared from the chip. State first, the
+  // address after, like the window.
+  const setDevice = (next: string) => {
+    setDeviceState(next)
+    writeSearch(withAnomalyDevice(window.location.search, next))
   }
   // The row whose detail is open. Set on click, before any fetch.
   const [selected, setSelected] = useState<Anomaly | null>(null)
@@ -62,8 +83,8 @@ export function Anomalies({
   // interval, not the page's live interval: this list has its own
   // window, and a fixed page range must not freeze it.
   const q = useQuery({
-    queryKey: ['alerts', 'anomalies', range],
-    queryFn: () => api.anomalies(ANOMALY_RANGE_HOURS[range], PAGE),
+    queryKey: ['alerts', 'anomalies', range, device],
+    queryFn: () => api.anomalies({ hours: ANOMALY_RANGE_HOURS[range], exporter: device || undefined, limit: PAGE }),
     refetchInterval: 30_000,
   })
   const rows = q.data?.anomalies ?? []
@@ -79,6 +100,24 @@ export function Anomalies({
           Unusual traffic worth a look while troubleshooting. Anomalies are not alerts: they are not listed in the
           Alerts tab and notify nobody. Which rules report here is set per rule in Settings → Per-device rules.
         </p>
+        {device && (
+          <span
+            data-testid="anomalies-device-chip"
+            className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2 h-7 border border-accent text-accent bg-accent-wash"
+          >
+            <span className="text-dim">device ·</span> {device}
+            <button
+              type="button"
+              onClick={() => setDevice('')}
+              aria-label={`Show anomalies on every device, not only ${device}`}
+              title="Show every device"
+              data-testid="anomalies-device-clear"
+              className="text-dim hover:text-text"
+            >
+              ✕
+            </button>
+          </span>
+        )}
         <div role="group" aria-label="Window" className="ml-auto flex items-center gap-2">
           <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-faint">window</span>
           <div className="flex">
@@ -107,6 +146,7 @@ export function Anomalies({
 
       <Body
         range={range}
+        device={device}
         rows={rows}
         total={q.data?.total ?? 0}
         // No answer yet for this window: not the same as an empty one.
@@ -114,31 +154,36 @@ export function Anomalies({
         error={q.error as Error | null}
         nowMs={nowMs}
         onSelect={setSelected}
+        onDevice={setDevice}
         onInvestigate={onInvestigate}
       />
 
-      <AlertDetail open={selected !== null} alert={selected} onClose={() => setSelected(null)} />
+      <AlertDetail open={selected !== null} alert={selected} isAnomaly onClose={() => setSelected(null)} />
     </div>
   )
 }
 
 function Body({
   range,
+  device,
   rows,
   total,
   loading,
   error,
   nowMs,
   onSelect,
+  onDevice,
   onInvestigate,
 }: {
   range: AnomalyRange
+  device: string
   rows: Anomaly[]
   total: number
   loading: boolean
   error: Error | null
   nowMs: number
   onSelect: (a: Anomaly) => void
+  onDevice: (exporter: string) => void
   onInvestigate: (pair: AnomalyPair, anomaly: Anomaly, nowMs: number) => void
 }) {
   if (loading) {
@@ -162,7 +207,7 @@ function Body({
   if (rows.length === 0) {
     return (
       <div data-testid="anomalies-empty" className="px-6 py-12 text-center text-[13px] font-mono text-dim">
-        no anomalies in {ANOMALY_RANGE_PHRASE[range]}
+        no anomalies {device ? `on ${device} ` : ''}in {ANOMALY_RANGE_PHRASE[range]}
       </div>
     )
   }
@@ -185,7 +230,17 @@ function Body({
         </thead>
         <tbody>
           {rows.map((a) => (
-            <Row key={a.id} anomaly={a} nowMs={nowMs} onSelect={onSelect} onInvestigate={onInvestigate} />
+            <Row
+              key={a.id}
+              anomaly={a}
+              nowMs={nowMs}
+              // Already narrowed to the one device: naming it on every row
+              // would say nothing.
+              showDevice={device === ''}
+              onSelect={onSelect}
+              onDevice={onDevice}
+              onInvestigate={onInvestigate}
+            />
           ))}
         </tbody>
       </table>
@@ -201,12 +256,16 @@ function Body({
 function Row({
   anomaly: a,
   nowMs,
+  showDevice,
   onSelect,
+  onDevice,
   onInvestigate,
 }: {
   anomaly: Anomaly
   nowMs: number
+  showDevice: boolean
   onSelect: (a: Anomaly) => void
+  onDevice: (exporter: string) => void
   onInvestigate: (pair: AnomalyPair, anomaly: Anomaly, nowMs: number) => void
 }) {
   const pair = anomalyPair(a.labels)
@@ -237,6 +296,19 @@ function Row({
         >
           {a.title}
         </button>
+        {/* The device it was seen on most, for an anomaly that names one.
+            Clicking it narrows the list to that device. */}
+        {showDevice && a.exporter && (
+          <button
+            type="button"
+            onClick={() => onDevice(a.exporter ?? '')}
+            title="Show only the anomalies seen on this device"
+            data-testid="anomaly-device"
+            className="block text-left font-mono text-[11.5px] text-faint hover:text-accent"
+          >
+            on {a.exporter}
+          </button>
+        )}
       </td>
       <td className="py-2 pr-4 font-mono whitespace-nowrap" data-testid="anomaly-magnitude">
         {mag ? (

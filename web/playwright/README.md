@@ -230,6 +230,20 @@ notice immediately if broken:
     failure and never as "no anomalies"; a row's "investigate" opens
     Investigate with the pair as its only chips and the page range
     set to the time of the anomaly.
+29. Anomalies in context (`29-anomalies-in-context.spec.ts`), with
+    `/api/anomalies`, `/api/alerts` and the alert detail stubbed: the
+    Anomalies list narrowed to one device from the address
+    (`anomalies_device`) shows the device as a chip, asks the api for
+    that device, survives a reload and a change of window, and
+    removing the chip shows every device again; a row's device
+    narrows the list too; the parameter leaves the address with the
+    tab. An alert's detail lists the anomalies on its device from an
+    hour before it opened (five rows, "+N more"), and its link lands
+    on the narrowed list; the section is absent for an alert about
+    no device, says none when there are none, and says the lookup
+    failed when it did. Investigate shows its one-line notice when
+    its device filter has anomalies in the range, and nothing when
+    it has none.
 
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is

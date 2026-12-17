@@ -110,7 +110,8 @@ func ScopeKindsFor(templateID string) []ScopeKind {
 	case "device_cpu_high",
 		"device_memory_high",
 		"device_storage_high",
-		"device_unreachable":
+		"device_unreachable",
+		anomalyBurstID:
 		return []ScopeKind{ScopeKindExporter}
 	case "bgp_neighbor_down":
 		return []ScopeKind{ScopeKindExporter, ScopeKindBGPPeer}
@@ -286,6 +287,7 @@ func BuiltinTemplates() []Template {
 		InterfaceUtilizationHigh{ThresholdPct: 80, CriticalBumpPct: 15, WindowSeconds: 300},
 		InterfaceErrorsRate{WindowSeconds: 300, ErrorsPerMin: 10},
 		TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000},
+		AnomalyBurst{MinAnomalies: defaultBurstMinAnomalies, WindowSeconds: defaultBurstWindowSeconds},
 		DeviceCPUHigh{ThresholdPct: 80, CriticalBumpPct: 15, LookbackSeconds: 1800},
 		DeviceMemoryHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 1800},
 		DeviceStorageHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 3600},

@@ -56,3 +56,16 @@ func TestAnomalyTemplates(t *testing.T) {
 		t.Errorf("AnomalyTemplates() = %v, want %v", got, want)
 	}
 }
+
+// The burst rule is how anomalies become an alert. Were it an anomaly
+// by default it would notify nobody, and it would count itself.
+func TestAnomalyBurstIsAnAlert(t *testing.T) {
+	if got := Default("anomaly_burst"); got != Alert {
+		t.Errorf("Default(anomaly_burst) = %q, want %q", got, Alert)
+	}
+	for _, id := range AnomalyTemplates() {
+		if id == "anomaly_burst" {
+			t.Error("anomaly_burst is listed among the anomaly templates")
+		}
+	}
+}
