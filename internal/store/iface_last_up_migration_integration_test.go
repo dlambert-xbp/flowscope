@@ -31,7 +31,7 @@ func readLastUp(ctx context.Context, t *testing.T, conn driver.Conn) map[uint32]
 	if err != nil {
 		t.Fatalf("read iface_last_up: %v", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := map[uint32]time.Time{}
 	for rows.Next() {
 		var (
