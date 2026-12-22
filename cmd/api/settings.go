@@ -747,7 +747,7 @@ func availableRules() any {
 		{
 			"rule_id":     "interface_oper_status_change",
 			"label":       "Interface oper-status change",
-			"description": "Fires when an interface's SNMP if_oper_status transitions between successive polls.",
+			"description": "Fires (critical) while an admin-up interface is down or lowerLayerDown in its newest walk after a walk within lookback_hours saw it up, once it has been down for debounce_seconds (counted from the first walk after its last up walk). Stays open until a walk sees it up or admin down; a port never up within lookback_hours (an unused access port) does not fire.",
 			"params": []map[string]any{
 				{"name": "debounce_seconds", "kind": "int", "default": 60, "min": 10, "max": 3600},
 				{"name": "lookback_hours", "kind": "int", "default": 24, "min": 1, "max": 168},
