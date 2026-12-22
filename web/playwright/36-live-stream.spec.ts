@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { recordConsoleErrors } from './helpers'
 
-// Scenario 35: the live stream (WS /api/stream).
+// Scenario 36: the live stream (WS /api/stream).
 //
 // Every other spec runs with the stream switched off (see
 // playwright.config.ts) and so covers the polling path. This one turns
