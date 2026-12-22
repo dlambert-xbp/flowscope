@@ -94,6 +94,9 @@ export type Device = {
   // whatever the time window. Absent when it was never heard from.
   // lib/deviceState.ts turns it into reporting / down / SNMP only.
   last_heard?: string
+  // iface_count is the number of distinct interfaces known for the
+  // device: with a counter sample in the time window, or walked by SNMP
+  // in the last 7 days. One known from both counts once.
   iface_count: number
   // last_walked is the most recent SNMP poll timestamp from
   // device_inventory; epoch when SNMP has not walked yet.

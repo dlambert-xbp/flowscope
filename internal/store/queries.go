@@ -91,13 +91,51 @@ FROM device_inventory
 WHERE polled_at >= now() - INTERVAL 7 DAY
 GROUP BY exporter`
 
+// sqlLatestSNMPInterfaces reads each interface's newest walked name and
+// alias from device_snmp_interfaces_latest (migration 000021), over the
+// 7 days every reader of that table uses. It used to take them from
+// device_snmp_interfaces, which holds a row per interface per walk:
+// the interface list re-read 7 days of walks of every interface on
+// every request, twice. The latest table holds the row with the
+// highest polled_at per interface (a few until parts merge, hence the
+// argMax), and that row is inside the 7 days exactly when any of the
+// interface's walks is, so the answer is the same.
 const sqlLatestSNMPInterfaces = `
 SELECT exporter, ifindex,
        argMax(if_descr, polled_at) AS if_descr,
        argMax(if_alias, polled_at) AS if_alias
-FROM device_snmp_interfaces
+FROM device_snmp_interfaces_latest
 WHERE polled_at >= now() - INTERVAL 7 DAY
 GROUP BY exporter, ifindex`
+
+// sqlKnownInterfaces selects the (exporter, ifindex) pairs known for a
+// device from either source, for the interface count on the Devices
+// list and detail:
+//
+//   - interfaces with at least one counter sample in the range (tsPred
+//     is the range on ts; only sFlow exporters send these), and
+//   - interfaces in the SNMP interface table: device_snmp_interfaces_latest,
+//     over the 7 days every reader of that table uses.
+//
+// It is a UNION ALL: an interface both sources know appears twice, and
+// the SNMP table can hold several rows for one until its parts merge,
+// so callers count uniqExact(ifindex), never rows. Both exporter
+// columns are IPv6 written in the same mapped form (toIPv6), so they
+// compare as they are.
+//
+// exporterPred is "" or a predicate starting with " AND ", applied to
+// both halves: its placeholders bind after tsPred's, and once more for
+// the second half.
+func sqlKnownInterfaces(tsPred, exporterPred string) string {
+	return `
+    SELECT exporter, ifindex
+    FROM iface_counter_samples
+    WHERE ` + tsPred + exporterPred + `
+    UNION ALL
+    SELECT exporter, ifindex
+    FROM device_snmp_interfaces_latest
+    WHERE polled_at >= now() - INTERVAL 7 DAY` + exporterPred
+}
 
 // Summary captures the aggregate view used by /api/summary and the
 // Overview tab. All counts are computed over the trailing window
@@ -639,6 +677,9 @@ type Device struct {
 	Packets     uint64    `json:"packets"`
 	FirstSeen   time.Time `json:"first_seen"`
 	LastSeen    time.Time `json:"last_seen"`   // epoch when SNMP knows the device but no flow records in window
+	// IfaceCount is the number of distinct interfaces known for the
+	// device: with a counter sample in the range, or in the SNMP
+	// interface table (walked in the last 7 days). One in both counts once.
 	IfaceCount  uint64    `json:"iface_count"`
 	LastWalked  time.Time `json:"last_walked"` // latest polled_at from device_inventory; epoch when never walked
 	// SNMPIntervalSec is the walk interval of the SNMP credential bound
@@ -681,9 +722,11 @@ func ServerNow(ctx context.Context, conn driver.Conn) (time.Time, error) {
 // over all sources, nil when there is none: whether a device is
 // reporting is judged from it, not from last_seen.
 //
-// iface_count is the number of unique
-// ifindex values that produced counter samples in the same window —
-// populated only for sFlow / gNMI-capable exporters; zero otherwise.
+// iface_count is the number of distinct interfaces known for the
+// device (sqlKnownInterfaces): those with a counter sample in the same
+// window, and those in the SNMP interface table. An interface in both
+// counts once, so a device that sends no counter samples (NetFlow,
+// IPFIX) still shows what SNMP walked.
 // last_walked is the latest polled_at from device_inventory; epoch
 // when SNMP has not walked this exporter yet.
 //
@@ -719,9 +762,8 @@ WITH
     GROUP BY exporter
   ),
   iface_agg AS (
-    SELECT exporter, uniq(ifindex) AS iface_count
-    FROM iface_counter_samples
-    WHERE ` + tsPred + `
+    SELECT exporter, uniqExact(ifindex) AS iface_count
+    FROM (` + sqlKnownInterfaces(tsPred, "") + `)
     GROUP BY exporter
   ),
   heard AS (
@@ -901,18 +943,16 @@ GROUP BY exporter`
 		return nil, fmt.Errorf("store: query device snmp interval: %w", err)
 	}
 
-	// Interface count for this exporter.
+	// Interface count for this exporter: the same rule as QueryDevices.
+	// The count always answers one row (zero when neither source knows
+	// the device), so an error here is a failed query, not a device
+	// without interfaces.
 	tsPred, tsArgs := tr.Predicate("ts")
-	qi := `
-SELECT uniq(ifindex)
-FROM iface_counter_samples
-WHERE ` + tsPred + ` AND exporter = ?`
+	qi := `SELECT uniqExact(ifindex) FROM (` + sqlKnownInterfaces(tsPred, " AND exporter = ?") + `)`
 	ifaceArgs := append([]any{}, tsArgs...)
-	ifaceArgs = append(ifaceArgs, expIP)
+	ifaceArgs = append(ifaceArgs, expIP, expIP)
 	if err := conn.QueryRow(ctx, qi, ifaceArgs...).Scan(&d.IfaceCount); err != nil {
-		// Non-fatal; counter samples may not exist for NetFlow-only
-		// exporters.
-		d.IfaceCount = 0
+		return nil, fmt.Errorf("store: query device interface count: %w", err)
 	}
 	return &d, nil
 }

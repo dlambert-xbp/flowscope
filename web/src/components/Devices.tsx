@@ -1348,8 +1348,7 @@ function FeatureHeader({
                 {' · '}
                 <span className="text-text font-medium">
                   {fmt.num(d.iface_count)} interface{d.iface_count === 1 ? '' : 's'}
-                </span>{' '}
-                emitting counter samples
+                </span>
               </>
             ) : null}
             .
@@ -1560,7 +1559,7 @@ function SpecRow({ d, i, range }: { d?: Device; i?: DeviceInventory; range: Time
     { k: 'address', v: d?.exporter ?? '—', mono: true },
     { k: 'model', v: i ? formatModel(i.sys_object_id, i.sys_descr) : '—' },
     { k: 'snmp ifaces', v: i ? fmt.num(i.iface_count) : '—', mono: true },
-    { k: 'flow ifaces', v: d ? fmt.num(d.iface_count) : '—', mono: true },
+    { k: 'known ifaces', v: d ? fmt.num(d.iface_count) : '—', mono: true },
     { k: `volume · ${winLabel}`, v: d ? fmt.bytes(d.bytes) : '—' },
     { k: 'avg rate', v: d ? fmt.bps((d.bytes * 8) / seconds) : '—' },
   ]

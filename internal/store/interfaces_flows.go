@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -35,17 +37,57 @@ import (
 // without exporter: a hidden sender has no device detail to list them
 // on (QueryDevice).
 func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
-	rows, total, err = queryCounterInterfaces(ctx, conn, tr, exporter)
-	if err != nil {
-		return nil, 0, err
-	}
-	if exporter != "" && len(rows) > 0 {
-		// One exporter, and it sends counters: nothing to fall back for.
-		return rows, total, nil
-	}
-	flowRows, flowTotal, err := queryFlowInterfaces(ctx, conn, tr, exporter)
-	if err != nil {
-		return nil, 0, err
+	var (
+		flowRows  []InterfaceRow
+		flowTotal uint64
+	)
+	if exporter != "" {
+		rows, total, err = queryCounterInterfaces(ctx, conn, tr, exporter)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(rows) > 0 {
+			// One exporter, and it sends counters: nothing to fall back for.
+			return rows, total, nil
+		}
+		flowRows, flowTotal, err = queryFlowInterfaces(ctx, conn, tr, exporter)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		// Across all exporters both halves always run, and neither reads
+		// the other's answer, so they run at the same time: the request
+		// takes as long as the slower one, not the two added up.
+		//
+		// flowRows, flowTotal and flowErr belong to the goroutine until
+		// wg.Wait returns; nothing else touches them before that.
+		qctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var (
+			wg      sync.WaitGroup
+			flowErr error
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			flowRows, flowTotal, flowErr = queryFlowInterfaces(qctx, conn, tr, exporter)
+			if flowErr != nil {
+				cancel()
+			}
+		}()
+		rows, total, err = queryCounterInterfaces(qctx, conn, tr, exporter)
+		if err != nil {
+			cancel()
+		}
+		wg.Wait()
+		// A half that failed stops the other, which then reports only
+		// that it was cancelled: return the failure that came first.
+		if flowErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			return nil, 0, flowErr
+		}
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	if len(flowRows) == 0 {
 		return rows, total, nil
