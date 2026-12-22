@@ -91,11 +91,20 @@ FROM device_inventory
 WHERE polled_at >= now() - INTERVAL 7 DAY
 GROUP BY exporter`
 
+// sqlLatestSNMPInterfaces reads each interface's newest walked name and
+// alias from device_snmp_interfaces_latest (migration 000021), over the
+// 7 days every reader of that table uses. It used to take them from
+// device_snmp_interfaces, which holds a row per interface per walk:
+// the interface list re-read 7 days of walks of every interface on
+// every request, twice. The latest table holds the row with the
+// highest polled_at per interface (a few until parts merge, hence the
+// argMax), and that row is inside the 7 days exactly when any of the
+// interface's walks is, so the answer is the same.
 const sqlLatestSNMPInterfaces = `
 SELECT exporter, ifindex,
        argMax(if_descr, polled_at) AS if_descr,
        argMax(if_alias, polled_at) AS if_alias
-FROM device_snmp_interfaces
+FROM device_snmp_interfaces_latest
 WHERE polled_at >= now() - INTERVAL 7 DAY
 GROUP BY exporter, ifindex`
 
