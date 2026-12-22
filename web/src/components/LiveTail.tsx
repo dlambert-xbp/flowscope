@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, fmt } from '../api'
 import type { RecentFlow } from '../api'
 import { toQuery, type Filter } from '../filters'
+import { useStreamed } from '../stream'
 import { ServiceLabel, useServiceName } from './ServiceLabel'
 import { DataTable, Th, useTableSort, type SortColumns } from './sortable'
 import { Hostname } from './Hostname'
@@ -35,6 +36,15 @@ const NO_FILTERS: Filter[] = []
 // RECENT_WINDOW_SECONDS is how far back /api/flows/recent searches
 // when the response does not say (window_seconds).
 const RECENT_WINDOW_SECONDS = 600
+
+// RECENT_LIMIT is how many rows the tail shows.
+const RECENT_LIMIT = 20
+
+// recentFlowsQuery is the query string api.recentFlows sends for these
+// filters, which is what a subscription to the "flows" stream takes.
+function recentFlowsQuery(limit: number, filterQuery: string): string {
+  return filterQuery ? `limit=${limit}&${filterQuery}` : `limit=${limit}`
+}
 
 // windowText reads a number of seconds as "10 minutes" / "90 seconds".
 function windowText(seconds: number): string {
@@ -110,12 +120,23 @@ export function LiveTail({
   // window-focus, reconnect, invalidations — without losing the
   // existing data. Resuming flips enabled back on and TanStack
   // immediately refetches because staleTime is zero.
+  //
+  // The same rows are a stream of WS /api/stream ("flows", read from
+  // ClickHouse on the same 2s tick). While the socket delivers them
+  // they go into this query's cache and the polling stops; when it
+  // does not, the query polls as before. Paused or collapsed, the tail
+  // is not subscribed at all, as it is not polled.
+  const pushed = useStreamed(
+    'flows',
+    paused || collapsed ? null : recentFlowsQuery(RECENT_LIMIT, filterQuery),
+    ['recent', RECENT_LIMIT, filterQuery],
+  )
   const recent = useQuery({
-    queryKey: ['recent', 20, filterQuery],
-    queryFn: () => api.recentFlows(20, new URLSearchParams(filterQuery)),
+    queryKey: ['recent', RECENT_LIMIT, filterQuery],
+    queryFn: () => api.recentFlows(RECENT_LIMIT, new URLSearchParams(filterQuery)),
     enabled: !paused,
     refetchOnMount: 'always',
-    refetchInterval: collapsed ? false : 2000,
+    refetchInterval: collapsed || pushed ? false : 2000,
     staleTime: 0,
   })
   const flows = recent.data?.flows ?? []

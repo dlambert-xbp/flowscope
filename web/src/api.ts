@@ -1246,6 +1246,112 @@ async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
   return r
 }
 
+// The live stream: WS /api/stream (internal/stream in the api). Each
+// stream is the push form of one polled endpoint and carries the same
+// body, so what arrives is put straight into that endpoint's query
+// cache (stream.ts).
+export type StreamName =
+  | 'summary' // /api/summary
+  | 'flows' // /api/flows/recent
+  | 'streams' // /api/health/streams
+  | 'devices' // /api/devices
+  | 'alert_summary' // /api/alerts/summary
+  | 'alerts' // /api/alerts
+  | 'storage' // /api/health/storage
+  | 'ingest' // /api/health/ingest
+  | 'exporters' // /api/health/exporters
+
+export type StreamFrame =
+  // Sent on an interval so a dead connection can be told from a quiet one.
+  | { type: 'hb' }
+  // The api refused a subscription.
+  | { type: 'rejected'; id: string; error: string }
+  // One tick of a subscription: the status and body the stream's REST
+  // endpoint answered.
+  | { type: StreamName; id: string; ts: string; status: number; data: unknown }
+
+export type StreamSocket = {
+  // query is the endpoint's query string, without the "?".
+  subscribe(id: string, stream: StreamName, query: string): void
+  unsubscribe(id: string): void
+  // close ends the connection; no handler is called after it.
+  close(): void
+}
+
+export type StreamHandlers = {
+  // The api accepted the credential. heartbeatMs: how often it will
+  // send an hb frame.
+  onReady(heartbeatMs: number): void
+  onFrame(frame: StreamFrame): void
+  // The connection ended, or never opened. code is the close code
+  // (1006 when the browser has none to give).
+  onClose(code: number): void
+}
+
+// Close codes of the stream that mean the credential was refused: the
+// 401 and 403 of a REST read.
+const STREAM_CLOSE_UNAUTHORIZED = 4401
+const STREAM_REASON_SESSION_EXPIRED = 'session expired'
+
+// openStream opens the live stream and authenticates it. It is the
+// stream's apiFetch: the credential goes the same places and its fate
+// is reported to authSession the same way.
+//
+// A browser cannot put X-Auth-Token on a WebSocket handshake, and the
+// token never goes in an address. So the socket is opened with no
+// token (the session cookie rides on the handshake by itself) and the
+// first frame carries it; the api sends nothing until it has checked.
+// "ready" is the success of a gated request; a close with 4401 is its
+// 401 and brings up the sign-in page.
+export function openStream(h: StreamHandlers): StreamSocket {
+  const epoch = credentialEpoch()
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const ws = new WebSocket(`${scheme}//${location.host}/api/stream`)
+  let done = false
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'auth', token: settingsAuthToken() }))
+  }
+  ws.onmessage = (ev: MessageEvent) => {
+    if (done) return
+    let frame: { type?: unknown; heartbeat_ms?: unknown }
+    try {
+      frame = JSON.parse(String(ev.data))
+    } catch {
+      return
+    }
+    if (!frame || typeof frame.type !== 'string') return
+    if (frame.type === 'ready') {
+      reportAuthorized(epoch)
+      const hb = Number(frame.heartbeat_ms)
+      h.onReady(Number.isFinite(hb) && hb > 0 ? hb : 15_000)
+      return
+    }
+    h.onFrame(frame as StreamFrame)
+  }
+  // An error is always followed by a close, which is where it is handled.
+  ws.onclose = (ev: CloseEvent) => {
+    if (done) return
+    done = true
+    if (ev.code === STREAM_CLOSE_UNAUTHORIZED) {
+      reportUnauthorized(epoch, ev.reason === STREAM_REASON_SESSION_EXPIRED)
+    }
+    h.onClose(ev.code)
+  }
+  const send = (msg: Record<string, string>) => {
+    // 1 is OPEN. Before that there is nothing to say: subscriptions
+    // are sent when the api answers "ready".
+    if (!done && ws.readyState === 1) ws.send(JSON.stringify(msg))
+  }
+  return {
+    subscribe: (id, stream, query) => send({ type: 'subscribe', id, stream, query }),
+    unsubscribe: (id) => send({ type: 'unsubscribe', id }),
+    close: () => {
+      done = true
+      ws.close()
+    },
+  }
+}
+
 // AuthCheck is the answer to "does this credential get in?".
 export type AuthCheck =
   | { kind: 'ok' }
@@ -1371,7 +1477,10 @@ export type TimeRangeArg =
   | string
   | { from: Date; to: Date }
 
-function timeQuery(t: TimeRangeArg | undefined, defaultSec = 300): string {
+// timeQuery is the range as the query string the api's time-ranged
+// endpoints take. Exported for the live stream, whose subscriptions
+// take the same query string as the endpoint they mirror.
+export function timeQuery(t: TimeRangeArg | undefined, defaultSec = 300): string {
   if (t === undefined) return `window=${defaultSec}s`
   if (typeof t === 'number') return `window=${t}s`
   if (typeof t === 'string') return `window=${encodeURIComponent(t)}`

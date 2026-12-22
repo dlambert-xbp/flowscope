@@ -23,6 +23,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/rdns"
 	"github.com/dlambert-xbp/flowscope/internal/snmpx"
 	"github.com/dlambert-xbp/flowscope/internal/store"
+	"github.com/dlambert-xbp/flowscope/internal/stream"
 )
 
 // handlers groups HTTP handler methods that share a ClickHouse
@@ -66,6 +67,9 @@ type handlers struct {
 	// openFlowExport starts an export's query. nil outside tests: the
 	// export then reads h.conn (store.OpenFlowsExport).
 	openFlowExport flowExportOpener
+	// streamHub serves WS /api/stream. nil only in tests that build
+	// handlers without it; the route then answers 503.
+	streamHub *stream.Hub
 }
 
 // health is a minimal liveness probe used by Kubernetes / Container

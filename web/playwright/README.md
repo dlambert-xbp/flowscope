@@ -327,6 +327,21 @@ notice immediately if broken:
     lookup leaves the chart drawn with "anomalies unavailable" or
     "events unavailable" beside it.
 
+36. The live stream (`36-live-stream.spec.ts`), against the real
+    stack with nothing stubbed: the page opens one WebSocket to
+    `/api/stream` through nginx, with no token in its address and an
+    auth frame first; the Overview's streams are subscribed and their
+    frames arrive; a query the stream is feeding is not polled over two
+    of its intervals; the live tail's rows arrive as frames and pausing
+    it unsubscribes.
+
+Every spec but 36 runs with the live stream switched off
+(`storageState` in `playwright.config.ts` sets `flowscope.stream` to
+`off` in localStorage), so the app polls. `page.route` does not see a
+WebSocket: with the stream on, the stack's real data would be written
+over a spec's stubbed answers. A new spec about the stream turns it on
+the way 36 does.
+
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
 deferred to a follow-up task.
