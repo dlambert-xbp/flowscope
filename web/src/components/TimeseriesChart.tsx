@@ -362,7 +362,7 @@ function MarkerTip({ id, cluster, hits }: { id: string; cluster: MarkerCluster; 
       id={id}
       role="tooltip"
       data-testid="chart-marker-tooltip"
-      className="absolute z-20 max-w-[340px] bg-surface border border-line shadow-lg px-2.5 py-2 font-mono text-[11px] text-text pointer-events-none"
+      className="absolute z-20 w-[340px] max-w-[80vw] bg-surface border border-line shadow-lg px-2.5 py-2 font-mono text-[11px] text-text pointer-events-none"
       style={rightHalf ? { right: `calc(100% - ${x + 9}px)`, top: hits.top + 4 } : { left: x - 9, top: hits.top + 4 }}
     >
       {cluster.markers.length > 1 && (
@@ -372,7 +372,7 @@ function MarkerTip({ id, cluster, hits }: { id: string; cluster: MarkerCluster; 
       )}
       <ul>
         {shown.map((m, i) => (
-          <li key={i} data-testid="chart-marker-tooltip-row" className="flex items-baseline gap-2 py-0.5">
+          <li key={i} data-testid="chart-marker-tooltip-row" className="flex flex-wrap items-baseline gap-x-2 py-0.5">
             <span className="text-dim tabular whitespace-nowrap">{dateTime(m.t * 1000)}</span>
             <span
               className={`whitespace-nowrap uppercase tracking-[0.06em] text-[10px] ${
@@ -387,7 +387,7 @@ function MarkerTip({ id, cluster, hits }: { id: string; cluster: MarkerCluster; 
             >
               {m.kind === 'anomaly' ? 'anomaly' : `${m.severity ?? 'info'} alert`}
             </span>
-            <span className="min-w-0 break-words">{m.label}</span>
+            <span className="basis-full min-w-0 break-words">{m.label}</span>
           </li>
         ))}
       </ul>
