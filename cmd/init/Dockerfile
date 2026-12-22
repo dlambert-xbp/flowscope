@@ -6,7 +6,7 @@
 # and emits ALTER TABLE … MODIFY TTL statements for the operator-
 # controlled retention knobs. Mirrors cmd/api / cmd/ingest / cmd/alert.
 
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 
 WORKDIR /src
 

@@ -12,7 +12,7 @@
 [![ci-container](https://github.com/dlambert-xbp/flowscope/actions/workflows/ci-container.yml/badge.svg?branch=main)](https://github.com/dlambert-xbp/flowscope/actions/workflows/ci-container.yml)
 [![ci-helm](https://github.com/dlambert-xbp/flowscope/actions/workflows/ci-helm.yml/badge.svg?branch=main)](https://github.com/dlambert-xbp/flowscope/actions/workflows/ci-helm.yml)
 
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](web/package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](web/package.json)
 [![ClickHouse](https://img.shields.io/badge/ClickHouse-24.10-FFCC01?logo=clickhouse&logoColor=black)](docker-compose.yml)
@@ -127,7 +127,7 @@ The design rationale is in [VISION.md](VISION.md). The code layout and engineeri
 
 ## Quick start
 
-**Prerequisites:** Docker with Compose v2, `make` and `openssl`. Go 1.25+ is needed only for the synthetic traffic generator.
+**Prerequisites:** Docker with Compose v2, `make` and `openssl`. Go 1.26+ is needed only for the synthetic traffic generator.
 
 ```bash
 git clone https://github.com/dlambert-xbp/flowscope.git
@@ -357,7 +357,7 @@ The **Overview** tab and `GET /api/health/*` show the same signals in the UI.
 
 | Need | Version |
 |---|---|
-| Go | 1.25+ |
+| Go | 1.26+ |
 | Node.js | 20+ |
 | Docker | Compose v2 |
 
