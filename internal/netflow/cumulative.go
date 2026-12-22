@@ -1,6 +1,8 @@
 package netflow
 
 import (
+	"encoding/binary"
+	"hash/maphash"
 	"net/netip"
 	"sync"
 	"time"
@@ -26,10 +28,48 @@ import (
 // dst port, protocol, flowStartSeconds): the start second separates a
 // new connection from an old one on the same 5-tuple.
 //
+// What a Check Point sends, measured live (~6.7k records/s from one
+// firewall): almost every connection is reported once (480k rows held
+// 472k distinct 5-tuples in 70 s); long-lived ones are re-reported on a
+// wall-clock-aligned sweep about every 10 minutes, each time with their
+// lifetime total. So the state has to live longer than 10 minutes, and
+// it can only afford to if it skips the connections that never matter:
+//
+//   - Small connections are not remembered. A record whose running
+//     total is under MinBytes (default 16 KiB) and that is not already
+//     remembered is emitted whole and forgotten (small_untracked). If
+//     it is re-reported, the earlier total is counted again: under
+//     MinBytes per re-report, bounded and negligible next to the
+//     traffic (rows under 16 KiB were ~3 GB of ~19 TB per 10 min).
+//     Once remembered, a connection is differenced whatever its size.
+//   - A TCP record with FIN or RST is the connection's last report:
+//     it is converted as usual and its state deleted.
+//   - State is two generations of map[hash]totals, cur and prev,
+//     rotated every Period (default 12 min): an entry lives between one
+//     and two periods after its last update, so a 10-minute re-report
+//     always finds it. A hit in prev moves the entry to cur. When cur +
+//     prev reach MaxEntries the tracker rotates early, dropping prev
+//     (counted as capacity evictions), and re-enters warm-up.
+//
+// First sighting. A connection not remembered is either new (or all its
+// earlier reports were small and untracked), and its totals are emitted
+// whole — or it is a long-lived connection whose earlier reports this
+// replica missed: ingest restarted, the exporter moved here from
+// another replica, or its state was dropped by a capacity rotation.
+// The second case can only happen during warm-up, the first Period
+// after the tracker starts or after a capacity rotation. During
+// warm-up, a first-seen record whose flowEnd − flowStart exceeds
+// firstSightingWindow is prorated rather than emitted with its lifetime
+// total:
+//
+//	emitted = total × firstSightingWindow / (flowEnd − flowStart)
+//
+// i.e. its lifetime average rate over two minutes, an estimate. Outside
+// warm-up a first sighting is emitted whole.
+//
 // The state lives in this ingest replica, like the template cache, and
 // relies on the same thing: the 5-tuple-hashed UDP load balancer keeps
-// an exporter on one replica. After a restart or a move to another
-// replica the state starts empty (see the first-sighting rule below).
+// an exporter on one replica.
 const (
 	// checkPointPEN is Check Point's IANA private enterprise number.
 	checkPointPEN = 2620
@@ -41,39 +81,43 @@ const (
 	fieldFlowEndSeconds          = 151
 
 	// DefaultCumulativeMaxEntries bounds the connections remembered per
-	// replica. An entry costs roughly 200-250 bytes (key, totals, list
-	// links and map overhead), so the default is about 250 MB at worst,
-	// inside the ingest container's 1 GiB limit with the flow buffer.
-	DefaultCumulativeMaxEntries = 1_000_000
+	// replica (cur + prev). An entry is a 64-bit key and a 24-byte value:
+	// a 32-byte Swiss-table slot plus a control byte, at a load between
+	// 7/8 (just before a table grows) and 7/16 (just after), so 38-75
+	// bytes of live heap; 2M entries is 75-150 MB, and up to about twice
+	// that in RSS with the default GOGC. TestCumulative_MemoryPerEntry
+	// measures it (1M entries) and fails above 120 bytes; the range above
+	// is computed, not yet measured (the test could not run where this
+	// was written).
+	DefaultCumulativeMaxEntries = 2_000_000
 
-	// DefaultCumulativeIdle is how long a connection with no update is
-	// remembered. Check Point re-reports a long-lived connection
-	// periodically; one not reported for this long has most likely
-	// ended. Forgetting a connection that is still open costs one
-	// prorated estimate on its next update (see firstSightingWindow).
-	DefaultCumulativeIdle = 15 * time.Minute
+	// DefaultCumulativePeriod is the generation rotation period, and
+	// the warm-up length. 12 min > the ~10 min re-report sweep.
+	DefaultCumulativePeriod = 12 * time.Minute
 
-	// firstSightingWindow decides what a connection seen for the first
-	// time contributes. Its totals cover flowEnd − flowStart seconds. A
-	// connection that young is new and its totals are emitted whole. An
-	// older one is a long-lived connection whose earlier updates this
-	// replica never saw (ingest restart, a move from another replica,
-	// or its state was evicted); its lifetime total must not land in
-	// one row, so it is prorated to the window:
-	//
-	//	emitted = total × min(1, window / (flowEnd − flowStart))
-	//
-	// i.e. its lifetime average rate over one window, an estimate. One
-	// rule with one constant: there is no step at the boundary. 120 s
-	// is a generous active timeout, so a new connection reported for
-	// the first time late is still emitted whole; the cost is that a
-	// long-lived one first seen after a restart may contribute up to
-	// two minutes of its average rate, once.
-	firstSightingWindow = 120 // seconds
+	// DefaultCumulativeMinBytes is the running total below which a
+	// connection not already remembered is not remembered.
+	DefaultCumulativeMinBytes = 16 << 10
 
-	// cumulativeSweepEvery is how often idle entries are looked for.
-	cumulativeSweepEvery = 10 * time.Second
+	// firstSightingWindow (seconds): during warm-up a first-seen
+	// connection older than this is prorated to this long.
+	firstSightingWindow = 120
+
+	tcpFlagFIN = 0x01
+	tcpFlagRST = 0x04
 )
+
+// CumulativeOptions configures a CumulativeTracker.
+type CumulativeOptions struct {
+	// MaxEntries bounds cur + prev; ≤ 0 = DefaultCumulativeMaxEntries.
+	MaxEntries int
+	// Period is the generation rotation period and warm-up length;
+	// ≤ 0 = DefaultCumulativePeriod.
+	Period time.Duration
+	// MinBytes: a connection not remembered is remembered only once its
+	// running total reaches this. 0 remembers every connection.
+	MinBytes uint64
+}
 
 // cumulativeMeta is what the decoder found in a record beyond the
 // canonical Flow, for the tracker.
@@ -85,69 +129,61 @@ type cumulativeMeta struct {
 	haveEnd      bool
 }
 
-// cumKey identifies one connection. Addresses are stored as 16 bytes
-// (IPv4 as IPv4-mapped) to keep the key small and comparable.
-type cumKey struct {
-	exporter [16]byte
-	src      [16]byte
-	dst      [16]byte
-	domainID uint32
-	startSec uint32
-	srcPort  uint16
-	dstPort  uint16
-	proto    uint8
-}
-
-// cumEntry is one remembered connection, linked into the tracker's
-// least-recently-updated list.
-type cumEntry struct {
-	key        cumKey
-	bytes      uint64
-	packets    uint64
-	endSec     uint32
-	updated    time.Time
-	prev, next *cumEntry
+// cumVal is the remembered state of one connection.
+type cumVal struct {
+	bytes   uint64
+	packets uint64
+	endSec  uint32
 }
 
 // CumulativeTracker converts running totals to deltas for the records
 // that need it. Safe for concurrent use: the netflow and ipfix
 // listeners share one.
+//
+// Connections are keyed by a 64-bit maphash of the full key (seed
+// fixed per tracker), not the key itself, to keep an entry small. Two
+// connections with the same hash would be treated as one; with n
+// entries the odds of any such pair are about n²/2^65 (~1e-7 at 2M).
 type CumulativeTracker struct {
 	maxEntries int
-	idle       time.Duration
+	period     time.Duration
+	minBytes   uint64
+	seed       maphash.Seed
 	now        func() time.Time
 
 	mu sync.Mutex
-	// Guarded by mu: entries, head, tail, lastSweep. head is the least
-	// recently updated entry, tail the most recent.
-	entries    map[cumKey]*cumEntry
-	head, tail *cumEntry
-	lastSweep  time.Time
+	// Guarded by mu: cur, prev, rotated, warmUntil, started.
+	cur, prev map[uint64]cumVal
+	rotated   time.Time // when cur became cur
+	warmUntil time.Time // first sightings before this may be prorated
+	started   bool      // rotated / warmUntil set (on the first record)
 }
 
-// NewCumulativeTracker returns an empty tracker remembering at most
-// maxEntries connections, each for idle after its last update. Zero or
-// negative values take the defaults.
-func NewCumulativeTracker(maxEntries int, idle time.Duration) *CumulativeTracker {
-	if maxEntries <= 0 {
-		maxEntries = DefaultCumulativeMaxEntries
+// NewCumulativeTracker returns an empty tracker. It starts in warm-up,
+// counted from the first record it sees.
+func NewCumulativeTracker(opts CumulativeOptions) *CumulativeTracker {
+	if opts.MaxEntries <= 0 {
+		opts.MaxEntries = DefaultCumulativeMaxEntries
 	}
-	if idle <= 0 {
-		idle = DefaultCumulativeIdle
+	if opts.Period <= 0 {
+		opts.Period = DefaultCumulativePeriod
 	}
 	return &CumulativeTracker{
-		maxEntries: maxEntries,
-		idle:       idle,
+		maxEntries: opts.MaxEntries,
+		period:     opts.Period,
+		minBytes:   opts.MinBytes,
+		seed:       maphash.MakeSeed(),
 		now:        time.Now,
-		entries:    make(map[cumKey]*cumEntry),
+		cur:        make(map[uint64]cumVal),
+		prev:       make(map[uint64]cumVal),
 	}
 }
 
-// Len returns the number of connections remembered.
+// Len returns the number of connections remembered (cur + prev).
 func (t *CumulativeTracker) Len() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.entries)
+	return len(t.cur) + len(t.prev)
 }
 
 // sendsCumulative reports whether a record's counters are running
@@ -156,40 +192,65 @@ func sendsCumulative(m *cumulativeMeta) bool {
 	return m.pen == checkPointPEN
 }
 
+// hashKey hashes the connection key.
+func (t *CumulativeTracker) hashKey(f *record.Flow, domainID, startSec uint32) uint64 {
+	var b [16*3 + 4 + 4 + 2 + 2 + 1]byte
+	ex, src, dst := f.Exporter.As16(), addr16(f.SrcAddr), addr16(f.DstAddr)
+	copy(b[0:16], ex[:])
+	copy(b[16:32], src[:])
+	copy(b[32:48], dst[:])
+	binary.BigEndian.PutUint32(b[48:52], domainID)
+	binary.BigEndian.PutUint32(b[52:56], startSec)
+	binary.BigEndian.PutUint16(b[56:58], f.SrcPort)
+	binary.BigEndian.PutUint16(b[58:60], f.DstPort)
+	b[60] = f.Proto
+	return maphash.Bytes(t.seed, b[:])
+}
+
 // convert rewrites f's Bytes and Packets from running totals to the
 // traffic since the connection's previous update. It returns false
 // when the row should not be emitted (nothing new, or an update older
 // than one already counted). Every outcome is counted in
 // flowscope_netflow_cumulative_records_total.
 func (t *CumulativeTracker) convert(f *record.Flow, domainID uint32, m *cumulativeMeta) bool {
-	k := cumKey{
-		exporter: f.Exporter.As16(),
-		src:      addr16(f.SrcAddr),
-		dst:      addr16(f.DstAddr),
-		domainID: domainID,
-		srcPort:  f.SrcPort,
-		dstPort:  f.DstPort,
-		proto:    f.Proto,
-	}
+	var startSec, endSec uint32
 	if m.haveStart {
-		k.startSec = m.flowStartSec
+		startSec = m.flowStartSec
 	}
-	var endSec uint32
 	if m.haveEnd {
 		endSec = m.flowEndSec
 	}
+	h := t.hashKey(f, domainID, startSec)
 	curBytes, curPackets := f.Bytes, f.Packets
+	closed := f.Proto == 6 && f.TCPFlags&(tcpFlagFIN|tcpFlagRST) != 0
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	t.sweepLocked(now)
+	t.rotateLocked(now)
+	defer t.gaugeLocked()
 
-	e, ok := t.entries[k]
+	v, ok := t.cur[h]
 	if !ok {
-		t.insertLocked(&cumEntry{key: k, bytes: curBytes, packets: curPackets, endSec: endSec, updated: now})
-		obs.NetflowCumulativeEntries.Set(float64(len(t.entries)))
-		if m.haveStart && m.haveEnd && m.flowEndSec > m.flowStartSec {
+		if v, ok = t.prev[h]; ok {
+			// Move to cur: it was updated in this period.
+			delete(t.prev, h)
+			t.cur[h] = v
+		}
+	}
+
+	if !ok {
+		// Warm-up as it stood before this record: a capacity rotation
+		// the insert below may cause concerns the connections it drops,
+		// not this one.
+		warm := now.Before(t.warmUntil)
+		if curBytes < t.minBytes {
+			return countKept(f, "small_untracked")
+		}
+		if !closed {
+			t.insertLocked(h, cumVal{bytes: curBytes, packets: curPackets, endSec: endSec}, now)
+		}
+		if warm && m.haveStart && m.haveEnd && m.flowEndSec > m.flowStartSec {
 			if dur := uint64(m.flowEndSec - m.flowStartSec); dur > firstSightingWindow {
 				f.Bytes = prorate(curBytes, dur)
 				f.Packets = prorate(curPackets, dur)
@@ -199,30 +260,87 @@ func (t *CumulativeTracker) convert(f *record.Flow, domainID uint32, m *cumulati
 		return countKept(f, "first")
 	}
 
-	if curBytes < e.bytes || curPackets < e.packets {
+	if curBytes < v.bytes || curPackets < v.packets {
 		// A total went down. If the update is older than the one
 		// remembered (UDP reordering: same or earlier end second), the
 		// later update already counted this traffic: drop it and keep
 		// the state. Otherwise the counter restarted: what it holds now
 		// is all new.
-		if endSec <= e.endSec {
-			t.touchLocked(e, now)
+		if endSec <= v.endSec {
 			obs.NetflowCumulativeRecords.WithLabelValues("stale_dropped").Inc()
 			return false
 		}
-		e.bytes, e.packets, e.endSec = curBytes, curPackets, endSec
-		t.touchLocked(e, now)
+		t.updateLocked(h, cumVal{bytes: curBytes, packets: curPackets, endSec: endSec}, closed)
 		return countKept(f, "reset")
 	}
 
-	f.Bytes = curBytes - e.bytes
-	f.Packets = curPackets - e.packets
-	e.bytes, e.packets = curBytes, curPackets
-	if endSec > e.endSec {
-		e.endSec = endSec
-	}
-	t.touchLocked(e, now)
+	f.Bytes = curBytes - v.bytes
+	f.Packets = curPackets - v.packets
+	t.updateLocked(h, cumVal{bytes: curBytes, packets: curPackets, endSec: max(endSec, v.endSec)}, closed)
 	return countKept(f, "delta")
+}
+
+// updateLocked stores a remembered connection's new totals, or deletes
+// it when its last report (TCP FIN / RST) arrived. The entry is in cur.
+// Caller holds t.mu.
+func (t *CumulativeTracker) updateLocked(h uint64, v cumVal, closed bool) {
+	if closed {
+		delete(t.cur, h)
+		obs.NetflowCumulativeEvictions.WithLabelValues("closed").Inc()
+		return
+	}
+	t.cur[h] = v
+}
+
+// insertLocked remembers a new connection, rotating early when the
+// tracker is full. Caller holds t.mu.
+func (t *CumulativeTracker) insertLocked(h uint64, v cumVal, now time.Time) {
+	if len(t.cur)+len(t.prev) >= t.maxEntries {
+		obs.NetflowCumulativeEvictions.WithLabelValues("capacity").Add(float64(len(t.prev)))
+		t.prev, t.cur = t.cur, make(map[uint64]cumVal)
+		t.rotated = now
+		// Connections dropped with prev may come back with lifetime
+		// totals: prorate long-lived first sightings again for a period.
+		t.warmUntil = now.Add(t.period)
+		if len(t.prev) >= t.maxEntries {
+			// cur alone was full (MaxEntries reached within one
+			// period): drop it too, or prev would stay at the cap.
+			obs.NetflowCumulativeEvictions.WithLabelValues("capacity").Add(float64(len(t.prev)))
+			t.prev = make(map[uint64]cumVal)
+		}
+	}
+	t.cur[h] = v
+}
+
+// rotateLocked starts the tracker's clock on the first record, then
+// rotates the generations every period: prev (not updated for at least
+// a period) is dropped and counted as idle evictions. Caller holds t.mu.
+func (t *CumulativeTracker) rotateLocked(now time.Time) {
+	if !t.started {
+		t.started = true
+		t.rotated = now
+		t.warmUntil = now.Add(t.period)
+		return
+	}
+	since := now.Sub(t.rotated)
+	if since < t.period {
+		return
+	}
+	dropped := len(t.prev)
+	if since >= 2*t.period {
+		// Nothing was seen for a whole period: cur is stale too.
+		dropped += len(t.cur)
+		t.cur = make(map[uint64]cumVal)
+	}
+	t.prev, t.cur = t.cur, make(map[uint64]cumVal)
+	t.rotated = now
+	if dropped > 0 {
+		obs.NetflowCumulativeEvictions.WithLabelValues("idle").Add(float64(dropped))
+	}
+}
+
+func (t *CumulativeTracker) gaugeLocked() {
+	obs.NetflowCumulativeEntries.Set(float64(len(t.cur) + len(t.prev)))
 }
 
 // countKept counts a converted row under outcome and keeps it, unless
@@ -236,8 +354,8 @@ func countKept(f *record.Flow, outcome string) bool {
 	return outcome != "zero_dropped"
 }
 
-// prorate returns v × window / dur, rounded down, without overflowing
-// for any uint64 v.
+// prorate returns v × firstSightingWindow / dur, rounded down, without
+// overflowing for any uint64 v.
 func prorate(v, dur uint64) uint64 {
 	q, r := v/dur, v%dur
 	return q*firstSightingWindow + r*firstSightingWindow/dur
@@ -248,74 +366,4 @@ func addr16(a netip.Addr) [16]byte {
 		return [16]byte{}
 	}
 	return a.As16()
-}
-
-// insertLocked adds e as the most recently updated entry, evicting the
-// least recently updated one when full. Caller holds t.mu.
-func (t *CumulativeTracker) insertLocked(e *cumEntry) {
-	for len(t.entries) >= t.maxEntries && t.head != nil {
-		t.removeLocked(t.head)
-		obs.NetflowCumulativeEvictions.WithLabelValues("capacity").Inc()
-	}
-	t.entries[e.key] = e
-	t.appendLocked(e)
-}
-
-// touchLocked marks e updated at now. Caller holds t.mu.
-func (t *CumulativeTracker) touchLocked(e *cumEntry, now time.Time) {
-	e.updated = now
-	if t.tail == e {
-		return
-	}
-	t.unlinkLocked(e)
-	t.appendLocked(e)
-}
-
-// sweepLocked forgets connections not updated for t.idle. The list is
-// in update order, so it stops at the first entry still fresh. Runs at
-// most every cumulativeSweepEvery. Caller holds t.mu.
-func (t *CumulativeTracker) sweepLocked(now time.Time) {
-	if now.Sub(t.lastSweep) < cumulativeSweepEvery {
-		return
-	}
-	t.lastSweep = now
-	cutoff := now.Add(-t.idle)
-	n := 0
-	for t.head != nil && t.head.updated.Before(cutoff) {
-		t.removeLocked(t.head)
-		n++
-	}
-	if n > 0 {
-		obs.NetflowCumulativeEvictions.WithLabelValues("idle").Add(float64(n))
-		obs.NetflowCumulativeEntries.Set(float64(len(t.entries)))
-	}
-}
-
-func (t *CumulativeTracker) removeLocked(e *cumEntry) {
-	t.unlinkLocked(e)
-	delete(t.entries, e.key)
-}
-
-func (t *CumulativeTracker) appendLocked(e *cumEntry) {
-	e.prev, e.next = t.tail, nil
-	if t.tail != nil {
-		t.tail.next = e
-	} else {
-		t.head = e
-	}
-	t.tail = e
-}
-
-func (t *CumulativeTracker) unlinkLocked(e *cumEntry) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		t.head = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		t.tail = e.prev
-	}
-	e.prev, e.next = nil, nil
 }

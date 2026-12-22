@@ -2,6 +2,7 @@ package netflow
 
 import (
 	"net/netip"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ type cpConn struct {
 	start, end     uint32
 	bytes, packets uint64
 	pen            uint32
+	flags          uint8 // tcpControlBits; 0 = 0x18 (PSH ACK)
 }
 
 func cpRecord(c cpConn) []byte {
@@ -65,9 +67,13 @@ func cpRecord(c cpConn) []byte {
 	r = u16(r, c.dport)
 	r = u32(r, pen)
 	r = append(r, c.proto)
-	r = append(r, 0x18) // tcpControlBits
-	r = u32(r, 0)       // 501
-	r = u32(r, 0)       // 502
+	flags := c.flags
+	if flags == 0 {
+		flags = 0x18
+	}
+	r = append(r, flags) // tcpControlBits
+	r = u32(r, 0)        // 501
+	r = u32(r, 0)        // 502
 	return r
 }
 
@@ -117,8 +123,10 @@ func (c *fakeClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func newTestTracker(maxEntries int, idle time.Duration) (*CumulativeTracker, *fakeClock) {
-	tr := NewCumulativeTracker(maxEntries, idle)
+// newTestTracker remembers every connection (MinBytes 0) unless a test
+// says otherwise.
+func newTestTracker(maxEntries int, period time.Duration) (*CumulativeTracker, *fakeClock) {
+	tr := NewCumulativeTracker(CumulativeOptions{MaxEntries: maxEntries, Period: period})
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	tr.now = clk.now
 	return tr, clk
@@ -343,60 +351,6 @@ func TestCumulative_NilTrackerLeavesRecords(t *testing.T) {
 	}
 }
 
-func TestCumulative_CapacityEvictsLeastRecentlyUpdated(t *testing.T) {
-	tr, clk := newTestTracker(3, time.Hour)
-	cache := NewTemplateCache()
-	ev0 := testutil.ToFloat64(obs.NetflowCumulativeEvictions.WithLabelValues("capacity"))
-
-	conn := func(i uint16) cpConn {
-		c := cpBase
-		c.sport = 50000 + i
-		return c
-	}
-	for i := uint16(0); i < 3; i++ {
-		parseCP(t, cache, tr, cpPacket(0, 0, conn(i).at(1_700_000_060, 1_000, 10)))
-		clk.advance(time.Second)
-	}
-	// Touch connection 0 so connection 1 is the least recently updated.
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(1_700_000_070, 1_500, 15))), 500, 5)
-	parseCP(t, cache, tr, cpPacket(0, 0, conn(3).at(1_700_000_060, 1_000, 10)))
-
-	if tr.Len() != 3 {
-		t.Errorf("tracker entries = %d, want the cap 3", tr.Len())
-	}
-	if d := testutil.ToFloat64(obs.NetflowCumulativeEvictions.WithLabelValues("capacity")) - ev0; d != 1 {
-		t.Errorf("capacity evictions += %v, want 1", d)
-	}
-	// Connection 1 was forgotten: its next update is a first sighting
-	// (young connection, emitted whole).
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(1).at(1_700_000_080, 2_000, 20))), 2_000, 20)
-	// Connection 0 is still remembered.
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(1_700_000_090, 1_600, 16))), 100, 1)
-}
-
-func TestCumulative_IdleEviction(t *testing.T) {
-	tr, clk := newTestTracker(0, time.Minute)
-	cache := NewTemplateCache()
-	ev0 := testutil.ToFloat64(obs.NetflowCumulativeEvictions.WithLabelValues("idle"))
-
-	a := cpBase
-	b := cpBase
-	b.sport++
-	parseCP(t, cache, tr, cpPacket(0, 0, a.at(1_700_000_060, 1_000, 10)))
-	clk.advance(50 * time.Second)
-	parseCP(t, cache, tr, cpPacket(0, 0, b.at(1_700_000_060, 1_000, 10)))
-	clk.advance(20 * time.Second) // a idle 70 s, b 20 s
-	// Any conversion runs the sweep.
-	parseCP(t, cache, tr, cpPacket(0, 0, b.at(1_700_000_080, 1_100, 11)))
-
-	if tr.Len() != 1 {
-		t.Errorf("tracker entries = %d, want 1 after the idle sweep", tr.Len())
-	}
-	if d := testutil.ToFloat64(obs.NetflowCumulativeEvictions.WithLabelValues("idle")) - ev0; d != 1 {
-		t.Errorf("idle evictions += %v, want 1", d)
-	}
-}
-
 // The netflow and ipfix listeners share one tracker. Run under -race.
 func TestCumulative_ConcurrentListeners(t *testing.T) {
 	tr, _ := newTestTracker(64, time.Hour)
@@ -429,4 +383,185 @@ func TestCumulative_ConcurrentListeners(t *testing.T) {
 			t.Errorf("goroutine %d: summed deltas = %d, want %d", g, sum, 200*100)
 		}
 	}
+}
+
+func evictions(reason string) float64 {
+	return testutil.ToFloat64(obs.NetflowCumulativeEvictions.WithLabelValues(reason))
+}
+
+func TestCumulative_SmallUntracked(t *testing.T) {
+	tr := NewCumulativeTracker(CumulativeOptions{MinBytes: DefaultCumulativeMinBytes})
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	tr.now = clk.now
+	cache := NewTemplateCache()
+	small0 := outcome("small_untracked")
+
+	// Under 16 KiB and not remembered: emitted whole, not stored, also
+	// when re-reported (the bounded overcount the design accepts).
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, cpBase.at(1_700_000_030, 4_000, 8))), 4_000, 8)
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, cpBase.at(1_700_000_060, 6_000, 12))), 6_000, 12)
+	if tr.Len() != 0 {
+		t.Errorf("entries = %d, want 0 for small connections", tr.Len())
+	}
+	if d := outcome("small_untracked") - small0; d != 2 {
+		t.Errorf("small_untracked += %v, want 2", d)
+	}
+	// Grows past the threshold: remembered from here on and differenced
+	// even if a later total were small again.
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, cpBase.at(1_700_000_090, 20_000, 40))), 20_000, 40)
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, cpBase.at(1_700_000_100, 20_100, 41))), 100, 1)
+	if tr.Len() != 1 {
+		t.Errorf("entries = %d, want 1", tr.Len())
+	}
+}
+
+func TestCumulative_ClosedTCPForgotten(t *testing.T) {
+	for _, flag := range []uint8{tcpFlagFIN | 0x10, tcpFlagRST} {
+		tr, _ := newTestTracker(0, 0)
+		cache := NewTemplateCache()
+		closed0 := evictions("closed")
+
+		parseCP(t, cache, tr, cpPacket(0, 0, cpBase.at(1_700_000_060, 1_000, 10)))
+		fin := cpBase.at(1_700_000_120, 1_500, 15)
+		fin.flags = flag
+		wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, fin)), 500, 5)
+		if tr.Len() != 0 {
+			t.Errorf("flags %#x: entries = %d, want 0 after the last report", flag, tr.Len())
+		}
+		if d := evictions("closed") - closed0; d != 1 {
+			t.Errorf("flags %#x: closed evictions += %v, want 1", flag, d)
+		}
+		// A closed connection seen for the first time is not stored.
+		other := cpBase
+		other.sport++
+		other = other.at(1_700_000_060, 900, 9)
+		other.flags = flag
+		wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, other)), 900, 9)
+		if tr.Len() != 0 {
+			t.Errorf("flags %#x: entries = %d, want 0", flag, tr.Len())
+		}
+	}
+	// UDP has no flags to end it: kept.
+	tr, _ := newTestTracker(0, 0)
+	udp := cpBase
+	udp.proto = 17
+	udp.flags = tcpFlagFIN
+	parseCP(t, NewTemplateCache(), tr, cpPacket(0, 0, udp.at(1_700_000_060, 1_000, 10)))
+	if tr.Len() != 1 {
+		t.Errorf("udp entries = %d, want 1", tr.Len())
+	}
+}
+
+// A long-lived connection re-reported every 10 minutes is always found:
+// an entry lives one to two rotation periods after its last update.
+func TestCumulative_RotationKeepsTenMinuteReReport(t *testing.T) {
+	tr, clk := newTestTracker(0, 12*time.Minute)
+	cache := NewTemplateCache()
+	idle0 := evictions("idle")
+
+	long := cpBase
+	short := cpBase
+	short.sport++
+	end := cpBase.start + 60
+	parseCP(t, cache, tr, cpPacket(0, 0, long.at(end, 1_000_000, 1_000)))
+	parseCP(t, cache, tr, cpPacket(0, 0, short.at(end, 50_000, 50)))
+	total := uint64(1_000_000)
+	for i := 1; i <= 6; i++ { // an hour of re-reports
+		clk.advance(10 * time.Minute)
+		end += 600
+		total += 600_000
+		wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, long.at(end, total, uint64(1_000+i*600)))), 600_000, 600)
+	}
+	if tr.Len() != 1 {
+		t.Errorf("entries = %d, want 1 (the one-off connection rotated out)", tr.Len())
+	}
+	if d := evictions("idle") - idle0; d != 1 {
+		t.Errorf("idle evictions += %v, want 1", d)
+	}
+}
+
+// First sightings of long-lived connections are prorated only during
+// warm-up; afterwards a first sighting is a new connection (or one
+// whose earlier reports were small) and is emitted whole.
+func TestCumulative_WarmUpThenWhole(t *testing.T) {
+	tr, clk := newTestTracker(0, 12*time.Minute)
+	cache := NewTemplateCache()
+
+	a := cpBase.at(cpBase.start+3_600, 3_600_000, 3_600)
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, a)), 120_000, 120)
+
+	clk.advance(12*time.Minute + time.Second)
+	b := cpBase
+	b.sport++
+	b = b.at(cpBase.start+3_600, 3_600_000, 3_600)
+	first0 := outcome("first")
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, b)), 3_600_000, 3_600)
+	if d := outcome("first") - first0; d != 1 {
+		t.Errorf("first += %v, want 1", d)
+	}
+}
+
+// Reaching MaxEntries rotates early, counts prev as capacity
+// evictions and re-enters warm-up.
+func TestCumulative_CapacityRotationReentersWarmUp(t *testing.T) {
+	tr, clk := newTestTracker(4, 12*time.Minute)
+	cache := NewTemplateCache()
+	cap0 := evictions("capacity")
+
+	conn := func(i uint16) cpConn {
+		c := cpBase
+		c.sport = 50000 + i
+		return c
+	}
+	// Two in the first generation, then past warm-up a normal rotation
+	// puts them in prev.
+	parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(cpBase.start+60, 1_000, 10)))
+	parseCP(t, cache, tr, cpPacket(0, 0, conn(1).at(cpBase.start+60, 1_000, 10)))
+	clk.advance(13 * time.Minute)
+	parseCP(t, cache, tr, cpPacket(0, 0, conn(2).at(cpBase.start+60, 1_000, 10)))
+	parseCP(t, cache, tr, cpPacket(0, 0, conn(3).at(cpBase.start+60, 1_000, 10)))
+	if tr.Len() != 4 {
+		t.Fatalf("entries = %d, want 4", tr.Len())
+	}
+	// Out of warm-up: a long-lived first sighting is whole.
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(4).at(cpBase.start+3_600, 3_600_000, 3_600))), 3_600_000, 3_600)
+	// That insert hit the cap: prev (conn 0, 1) dropped.
+	if d := evictions("capacity") - cap0; d != 2 {
+		t.Errorf("capacity evictions += %v, want 2", d)
+	}
+	if tr.Len() != 3 {
+		t.Errorf("entries = %d, want 3 (conn 2, 3 in prev, conn 4 in cur)", tr.Len())
+	}
+	// Warm-up again: conn 0 comes back with its lifetime total and is
+	// prorated instead of being emitted whole.
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(cpBase.start+3_600, 3_600_000, 3_600))), 120_000, 120)
+	// conn 2 survived in prev and is still differenced.
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(2).at(cpBase.start+120, 1_500, 15))), 500, 5)
+}
+
+// TestCumulative_MemoryPerEntry measures the heap one remembered
+// connection costs; the figure is quoted on DefaultCumulativeMaxEntries.
+func TestCumulative_MemoryPerEntry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("allocates ~100 MB")
+	}
+	const n = 1_000_000
+	tr := NewCumulativeTracker(CumulativeOptions{MaxEntries: 2 * n})
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	now := time.Unix(1_700_000_000, 0)
+	tr.mu.Lock()
+	for i := uint64(0); i < n; i++ {
+		tr.insertLocked(i*0x9E3779B97F4A7C15, cumVal{bytes: i, packets: i, endSec: uint32(i)}, now)
+	}
+	tr.mu.Unlock()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	per := float64(after.HeapAlloc-before.HeapAlloc) / n
+	t.Logf("%.1f bytes per entry at %d entries", per, n)
+	if per > 120 {
+		t.Errorf("%.1f bytes per entry, want ≤ 120 (update the comment on DefaultCumulativeMaxEntries)", per)
+	}
+	runtime.KeepAlive(tr)
 }

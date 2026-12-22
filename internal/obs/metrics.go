@@ -353,8 +353,10 @@ var (
 var (
 	// NetflowCumulativeRecords counts converted records by outcome:
 	// delta (difference from the previous update), first (first update
-	// of a new connection, emitted whole), first_prorated (first update
-	// of a long-lived connection, prorated to an estimate), reset (the
+	// of a connection not remembered, emitted whole), first_prorated
+	// (same during warm-up for a long-lived connection, prorated to an
+	// estimate), small_untracked (under the size threshold and not
+	// remembered: emitted whole, not stored), reset (the
 	// counters went back down: emitted whole), zero_dropped (nothing
 	// new since the previous update: no row), stale_dropped (an update
 	// older than one already counted: no row).
@@ -367,12 +369,13 @@ var (
 	)
 
 	// NetflowCumulativeEvictions counts connections forgotten by the
-	// converter: capacity (at its entry limit, least recently updated
-	// first) or idle (no update for the idle period).
+	// converter: idle (dropped with the old generation, no update for at
+	// least a rotation period), capacity (dropped by an early rotation at
+	// the entry limit) or closed (TCP FIN / RST: the last report).
 	NetflowCumulativeEvictions = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flowscope_netflow_cumulative_evictions_total",
-			Help: "Connections forgotten by the running-total converter, by reason (capacity, idle).",
+			Help: "Connections forgotten by the running-total converter, by reason (idle, capacity, closed).",
 		},
 		[]string{"reason"},
 	)

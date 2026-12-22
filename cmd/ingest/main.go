@@ -132,7 +132,14 @@ func run() error {
 	if cumulativeMax == 0 {
 		cumulativeMax = netflow.DefaultCumulativeMaxEntries
 	}
-	cumulativeIdle, err := envDuration("FLOWSCOPE_NETFLOW_CUMULATIVE_IDLE", netflow.DefaultCumulativeIdle)
+	// IDLE is the generation rotation period: a connection is remembered
+	// for one to two periods after its last update.
+	cumulativePeriod, err := envDuration("FLOWSCOPE_NETFLOW_CUMULATIVE_IDLE", netflow.DefaultCumulativePeriod)
+	if err != nil {
+		return err
+	}
+	// 0 remembers every connection, however small.
+	cumulativeMinBytes, err := envInt("FLOWSCOPE_NETFLOW_CUMULATIVE_MIN_BYTES", netflow.DefaultCumulativeMinBytes)
 	if err != nil {
 		return err
 	}
@@ -232,7 +239,11 @@ func run() error {
 	// Shared by the netflow and ipfix listeners, like the template
 	// cache, and per replica for the same reason (an exporter stays on
 	// one replica).
-	cumulative := netflow.NewCumulativeTracker(cumulativeMax, cumulativeIdle)
+	cumulative := netflow.NewCumulativeTracker(netflow.CumulativeOptions{
+		MaxEntries: cumulativeMax,
+		Period:     cumulativePeriod,
+		MinBytes:   uint64(cumulativeMinBytes),
+	})
 	tracker := seqtrack.New()
 
 	// Exporter allowlist gate. Defaults to accept-all so we never
@@ -312,7 +323,8 @@ func run() error {
 		"ring_capacity", ringCapacity,
 		"clickhouse", chDSN != "",
 		"netflow_cumulative_max_entries", cumulativeMax,
-		"netflow_cumulative_idle", cumulativeIdle.String(),
+		"netflow_cumulative_period", cumulativePeriod.String(),
+		"netflow_cumulative_min_bytes", cumulativeMinBytes,
 	)
 	<-ctx.Done()
 	slog.Info("shutting down")
