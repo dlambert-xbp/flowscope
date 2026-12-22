@@ -3,17 +3,25 @@ import type { TopologyEdge, TopologyNode, TraceHop, TraceLink } from '../api'
 import type { Filter } from '../filters'
 import {
   DEFAULT_TOPO_STATE,
+  MAP_LABEL_MAX_CHARS,
+  MAP_NODE_R,
+  MAP_PANE,
   TOPO_NODE_CAP,
   defaultFocus,
   groupPairs,
   hopPosition,
   ifaceText,
   isStale,
+  layoutFocused,
   layoutRadial,
   layoutTrace,
   layoutWhole,
+  mapLabel,
+  mapScale,
   neighbourhood,
   pairId,
+  pairLabel,
+  placeLabels,
   parseTraceForm,
   readTopoState,
   sameTrace,
@@ -27,6 +35,7 @@ import {
   traceHighlight,
   traceRows,
   withTopoState,
+  type LabelPlace,
   type TopoState,
 } from './topology'
 
@@ -623,6 +632,257 @@ describe('layoutWhole', () => {
     expect(none.positions.size).toBe(0)
     expect(none.total).toBe(0)
     expect(none.omitted).toBe(0)
+  })
+})
+
+describe('where the map puts names', () => {
+  type P = { x: number; y: number }
+  // Whether the straight line from a to b passes through the label's
+  // box, by walking along it: independent of how the layout decides.
+  const crosses = (a: P, b: P, l: LabelPlace, grow = 0): boolean => {
+    for (let i = 0; i <= 4000; i++) {
+      const t = i / 4000
+      const x = a.x + (b.x - a.x) * t
+      const y = a.y + (b.y - a.y) * t
+      if (Math.abs(x - l.x) < l.w / 2 + grow && Math.abs(y - l.y) < l.h / 2 + grow) return true
+    }
+    return false
+  }
+  const overlap = (a: LabelPlace, b: LabelPlace) =>
+    Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2
+  // How far the label's box is from a point; 0 when the point is in it.
+  const away = (l: LabelPlace, p: P) =>
+    Math.hypot(Math.max(Math.abs(p.x - l.x) - l.w / 2, 0), Math.max(Math.abs(p.y - l.y) - l.h / 2, 0))
+
+  type Drawn = {
+    nodes: readonly { id: string }[]
+    edges?: readonly { source: string; target: string }[]
+    positions: Map<string, P>
+    labels: Map<string, LabelPlace>
+  }
+  // Everything a readable picture needs: every node has a name, no name
+  // lies across a link of its own node or on any circle, and no two
+  // names overlap.
+  const expectReadable = (m: Drawn, links: readonly { source: string; target: string }[]) => {
+    const ids = m.nodes.map((n) => n.id)
+    for (const id of ids) {
+      const l = m.labels.get(id) as LabelPlace
+      expect(l, `label of ${id}`).toBeDefined()
+      expect(l.clear, `label of ${id} is clear`).toBe(true)
+      for (const e of links) {
+        if (e.source !== id && e.target !== id) continue
+        const a = m.positions.get(e.source) as P
+        const b = m.positions.get(e.target) as P
+        expect(crosses(a, b, l), `label of ${id} across its link ${e.source} – ${e.target}`).toBe(false)
+      }
+      for (const other of ids) {
+        const d = away(l, m.positions.get(other) as P)
+        expect(d, `label of ${id} and the circle of ${other}`).toBeGreaterThan(MAP_NODE_R)
+        if (other > id) expect(overlap(l, m.labels.get(other) as LabelPlace), `labels of ${id} and ${other}`).toBe(false)
+      }
+    }
+  }
+
+  it('cuts a long name and ends it in an ellipsis', () => {
+    expect(mapLabel('core-01')).toBe('core-01')
+    expect(mapLabel('x'.repeat(MAP_LABEL_MAX_CHARS))).toBe('x'.repeat(MAP_LABEL_MAX_CHARS))
+    const cut = mapLabel('dc1-core-switch-01.example.net')
+    expect(cut).toHaveLength(MAP_LABEL_MAX_CHARS)
+    expect(cut.endsWith('…')).toBe(true)
+    expect('dc1-core-switch-01.example.net'.startsWith(cut.slice(0, -1))).toBe(true)
+  })
+
+  it('keeps both names of a two-device group off the link between them', () => {
+    const g = { nodes: [node(A, { label: 'core-switch-01' }), node(B, { label: 'core-switch-02' })], edges: [edge(A, B)] }
+    const w = layoutWhole(g)
+    const a = w.positions.get(A) as P
+    const b = w.positions.get(B) as P
+    // The pair is drawn one above the other: a name under the upper
+    // device would lie on the link.
+    expect(a.x).toBe(b.x)
+    expect(a.y).toBeLessThan(b.y)
+    const la = w.labels.get(A) as LabelPlace
+    const lb = w.labels.get(B) as LabelPlace
+    expect(la.side).toBe('above')
+    expect(la.y + la.h / 2).toBeLessThan(a.y - MAP_NODE_R)
+    expect(lb.side).toBe('below')
+    expect(lb.y - lb.h / 2).toBeGreaterThan(b.y + MAP_NODE_R)
+    expect(la.text).toBe('core-switch-01')
+    expectReadable(w, g.edges)
+    // The same pair with the map centred on either end.
+    for (const focus of [A, B]) {
+      const f = layoutFocused(focus, g.nodes, g.edges)
+      expectReadable({ nodes: g.nodes, positions: f.positions, labels: f.labels }, g.edges)
+    }
+  })
+
+  it('keeps every name of a hub and its spokes off the links, whatever the number of spokes', () => {
+    for (const spokes of [2, 3, 4, 5, 6, 8]) {
+      for (const long of [false, true]) {
+        const ids = Array.from({ length: spokes }, (_, i) => `198.51.100.${i + 1}`)
+        const g = {
+          nodes: [
+            node(A, { label: long ? 'a-very-long-device-name-01.example' : 'hub' }),
+            ...ids.map((id) => node(id, { label: long ? `spoke-long-name-${id}` : id })),
+          ],
+          edges: ids.map((id, i) => edge(A, id, i + 1, 1)),
+        }
+        const w = layoutWhole(g)
+        expect(w.labels.size).toBe(spokes + 1)
+        expectReadable(w, g.edges)
+        const f = layoutFocused(A, g.nodes, g.edges)
+        expectReadable({ nodes: g.nodes, positions: f.positions, labels: f.labels }, g.edges)
+      }
+    }
+  })
+
+  it('keeps names off the links of a ring, a full mesh and two spines over four leaves', () => {
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f']
+    const ns = ids.map((id) => node(id, { label: `mesh-node-${id}` }))
+    const ring = ids.map((id, i) => edge(id, ids[(i + 1) % ids.length]))
+    const mesh = ids.flatMap((s, i) => ids.slice(i + 1).map((t) => edge(s, t)))
+    const spines = ['c', 'd', 'e', 'f'].flatMap((leaf) => [edge('a', leaf), edge('b', leaf)])
+    for (const edges of [ring, mesh, spines]) {
+      expectReadable(layoutWhole({ nodes: ns, edges }), edges)
+    }
+  })
+
+  it('counts parallel links as one line and ignores links to nodes that are not drawn', () => {
+    const positions = new Map<string, P>([
+      [A, { x: 0, y: 0 }],
+      [B, { x: 0, y: 150 }],
+    ])
+    const labels = placeLabels(
+      [node(A), node(B), node(C)],
+      positions,
+      [edge(A, B, 1, 1), edge(B, A, 2, 2), edge(A, C), edge(A, A)],
+      11,
+    )
+    expect([...labels.keys()].sort()).toEqual([A, B])
+    expect((labels.get(A) as LabelPlace).side).toBe('above')
+    expect((labels.get(B) as LabelPlace).side).toBe('below')
+  })
+
+  it('puts a name under a device that has no links', () => {
+    const w = layoutWhole({ nodes: [node(A), node(B), node(C)], edges: [] })
+    for (const id of [A, B, C]) expect((w.labels.get(id) as LabelPlace).side).toBe('below')
+    expectReadable(w, [])
+  })
+
+  it('says so when a device has too many links for any place to be clear, and only then', () => {
+    const ids = Array.from({ length: 59 }, (_, i) => `198.51.100.${i + 1}`)
+    const w = layoutWhole({ nodes: [node(A), ...ids.map((id) => node(id))], edges: ids.map((id, i) => edge(A, id, i + 1, 1)) })
+    expect(w.labels.size).toBe(60)
+    expect((w.labels.get(A) as LabelPlace).clear).toBe(false)
+    for (const id of ids) expect((w.labels.get(id) as LabelPlace).clear).toBe(true)
+  })
+
+  it('is the same whatever order the nodes and links arrive in', () => {
+    const g = { nodes: [node(A), node(B), node(C), node(D)], edges: [edge(A, B), edge(A, C), edge(A, D)] }
+    const a = layoutWhole(g)
+    const b = layoutWhole({ nodes: [...g.nodes].reverse(), edges: [...g.edges].reverse() })
+    expect([...b.labels].sort()).toEqual([...a.labels].sort())
+    expect(b.labelSize).toBe(a.labelSize)
+  })
+
+  it('holds every name inside the view box', () => {
+    const ids = Array.from({ length: 8 }, (_, i) => `198.51.100.${i + 1}`)
+    const g = {
+      nodes: [node(A, { label: 'a-very-long-device-name-01.example' }), ...ids.map((id) => node(id, { label: `spoke-long-name-${id}` }))],
+      edges: ids.map((id, i) => edge(A, id, i + 1, 1)),
+    }
+    const f = layoutFocused(A, g.nodes, g.edges)
+    for (const m of [layoutWhole(g), f]) {
+      for (const l of m.labels.values()) {
+        expect(l.x - l.w / 2).toBeGreaterThan(m.viewBox.x)
+        expect(l.x + l.w / 2).toBeLessThan(m.viewBox.x + m.viewBox.w)
+        expect(l.y - l.h / 2).toBeGreaterThan(m.viewBox.y)
+        expect(l.y + l.h / 2).toBeLessThan(m.viewBox.y + m.viewBox.h)
+      }
+    }
+  })
+
+  describe('and how large they are on screen', () => {
+    const id = (i: number) => `198.51.100.${String(i).padStart(3, '0')}`
+    const named = (n: number) => Array.from({ length: n }, (_, i) => node(id(i + 1), { label: `access-switch-${i + 1}.example` }))
+    // The height of a name in pixels when the picture is fitted in pane.
+    const px = (w: { labelSize: number; viewBox: { x: number; y: number; w: number; h: number } }, pane = MAP_PANE) =>
+      w.labelSize * mapScale(w.viewBox, pane)
+
+    // A hub with three spokes, three pairs and four devices on their own.
+    const fourteen = {
+      nodes: named(14),
+      edges: [
+        edge(id(1), id(2)),
+        edge(id(1), id(3)),
+        edge(id(1), id(4)),
+        edge(id(5), id(6)),
+        edge(id(7), id(8)),
+        edge(id(9), id(10)),
+      ],
+    }
+
+    it('draws the names of fourteen devices 11 to 12 pixels tall in a 1400 pixel pane', () => {
+      const w = layoutWhole(fourteen)
+      expect(w.positions.size).toBe(14)
+      expect(px(w)).toBeGreaterThan(11)
+      expect(px(w)).toBeLessThan(12.01)
+      expectReadable(w, fourteen.edges)
+    })
+
+    it('keeps them readable in a narrower pane by fitting the picture to it', () => {
+      const pane = { w: 900, h: 540 }
+      const w = layoutWhole(fourteen, TOPO_NODE_CAP, false, pane)
+      expect(px(w, pane)).toBeGreaterThan(11)
+      expectReadable(w, fourteen.edges)
+    })
+
+    it('draws sixty devices with no links at least 9 pixels tall, none on another', () => {
+      const g = { nodes: named(60), edges: [] }
+      for (const pane of [MAP_PANE, { w: 900, h: 540 }]) {
+        const w = layoutWhole(g, TOPO_NODE_CAP, false, pane)
+        expect(w.positions.size).toBe(60)
+        expect(px(w, pane)).toBeGreaterThan(9)
+        expectReadable(w, [])
+      }
+    })
+
+    it('draws sixty devices in small groups at least 9 pixels tall', () => {
+      const nodes = named(60)
+      // Twenty pairs and twenty devices on their own.
+      const pairs = Array.from({ length: 20 }, (_, i) => edge(id(2 * i + 1), id(2 * i + 2)))
+      // Ten hubs with three spokes each, and twenty on their own.
+      const hubs = Array.from({ length: 10 }, (_, g) => [1, 2, 3].map((k) => edge(id(4 * g + 1), id(4 * g + 1 + k)))).flat()
+      for (const edges of [pairs, hubs]) {
+        const w = layoutWhole({ nodes, edges })
+        expect(w.positions.size).toBe(60)
+        expect(px(w)).toBeGreaterThan(9)
+        expectReadable(w, edges)
+      }
+    })
+
+    it('never draws a name smaller in the drawing than next to a lone device', () => {
+      const few = layoutWhole({ nodes: named(2), edges: [] })
+      const many = layoutWhole({ nodes: named(60), edges: [] })
+      expect(many.labelSize).toBeGreaterThan(few.labelSize)
+      expect(layoutWhole({ nodes: [], edges: [] }).labelSize).toBeGreaterThan(0)
+    })
+  })
+})
+
+describe('pairLabel', () => {
+  const name = (id: string) => ({ [A]: 'core-01', [B]: 'leaf-02' })[id] ?? id
+
+  it('names both ends and both ports of a link', () => {
+    const [pair] = groupPairs([edge(A, B, 3, 49)])
+    expect(pairLabel(pair, name)).toBe('Link between core-01 and leaf-02: Ethernet3 to Ethernet49')
+  })
+
+  it('lists every parallel link, each the same way round, and says when a port is not known', () => {
+    const [pair] = groupPairs([edge(A, B, 1, 49), edge(B, A, 50, 2), edge(A, B, 3, 51, { target_port: '' })])
+    expect(pairLabel(pair, name)).toBe(
+      '3 links between core-01 and leaf-02: Ethernet1 to Ethernet49; Ethernet2 to Ethernet50; Ethernet3 to port not known',
+    )
   })
 })
 

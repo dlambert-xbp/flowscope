@@ -584,6 +584,294 @@ export function layoutRadial(
   }
 }
 
+/* ------------------------------ Map labels ------------------------------ */
+
+// The radius of a device's circle on the map, in drawing units.
+export const MAP_NODE_R = 15
+
+// Pane is the size of the box the map is drawn in, in pixels. The
+// drawing is scaled to fit it, so the size of a label on screen depends
+// on it.
+export type Pane = { w: number; h: number }
+
+// The pane assumed when none is measured.
+export const MAP_PANE: Pane = { w: 1400, h: 540 }
+
+// A name longer than this is cut and ends in "…"; the whole name is in
+// the node's tooltip and in the panel beside the map.
+export const MAP_LABEL_MAX_CHARS = 20
+
+// A label is this tall on screen when the drawing allows it.
+const LABEL_PX = 11.5
+// In drawing units a label is never smaller than the first (so it does
+// not shrink next to its circle in a small picture) nor larger than the
+// second (MAP_LABEL_MAX_CHARS characters at that size still fit a cell
+// of the grid with room to spare).
+const LABEL_MIN_UNITS = 10
+const LABEL_MAX_UNITS = 16
+// The map's font is monospace: every character is this wide, and a line
+// this tall, as a share of the font size.
+const LABEL_CHAR_W = 0.6
+const LABEL_LINE_H = 1.25
+// How far from its circle a label may sit, nearest first. The farther
+// places are for a device with many links: the room between two links
+// widens away from the device.
+const LABEL_GAPS = [5, 17, 33, 55] as const
+// The most gaps between a node's links that are tried as places.
+const LABEL_MAX_BETWEEN = 12
+// A link passing this near a label counts as crossing it.
+const LABEL_CLEAR = 2
+// A direction this far off an axis has its label start at the circle
+// instead of being centred on it (sin 22.5°).
+const LABEL_DIAGONAL = 0.38
+
+// mapLabel is a device's name as the map draws it.
+export function mapLabel(text: string, max: number = MAP_LABEL_MAX_CHARS): string {
+  return text.length > max ? `${text.slice(0, Math.max(1, max - 1))}…` : text
+}
+
+// mapScale is how many pixels one drawing unit takes when viewBox is
+// fitted inside pane.
+export function mapScale(viewBox: ViewBox, pane: Pane = MAP_PANE): number {
+  if (!(viewBox.w > 0) || !(viewBox.h > 0) || !(pane.w > 0) || !(pane.h > 0)) return 1
+  return Math.min(pane.w / viewBox.w, pane.h / viewBox.h)
+}
+
+// labelFontSize is the size of the map's labels in drawing units: what
+// renders LABEL_PX tall in pane, within the limits above.
+export function labelFontSize(viewBox: ViewBox, pane: Pane = MAP_PANE): number {
+  return round2(Math.min(LABEL_MAX_UNITS, Math.max(LABEL_MIN_UNITS, LABEL_PX / mapScale(viewBox, pane))))
+}
+
+export type LabelSide = 'below' | 'above' | 'right' | 'left' | 'between'
+
+// LabelPlace is where a node's name is drawn: a box by its centre.
+export type LabelPlace = {
+  // The name as drawn (cut to MAP_LABEL_MAX_CHARS).
+  text: string
+  x: number
+  y: number
+  w: number
+  h: number
+  // Which side of the circle it is on; "between" is the gap between two
+  // of the node's links.
+  side: LabelSide
+  // How the text sits in the box: starting at its left edge, centred,
+  // or ending at its right edge. The edge nearest the circle is the one
+  // that is exact, so a width that was misjudged moves the far end.
+  anchor: 'start' | 'middle' | 'end'
+  // No link of this node passes through the box. False only for a node
+  // with so many links that no place is clear.
+  clear: boolean
+}
+
+type Box = { x: number; y: number; w: number; h: number }
+
+// segmentHitsBox holds when the line from a to b passes through box
+// grown by grow on every side.
+function segmentHitsBox(a: Point, b: Point, box: Box, grow: number): boolean {
+  const x0 = box.x - box.w / 2 - grow
+  const x1 = box.x + box.w / 2 + grow
+  const y0 = box.y - box.h / 2 - grow
+  const y1 = box.y + box.h / 2 + grow
+  let t0 = 0
+  let t1 = 1
+  const clip = (p: number, q: number): boolean => {
+    if (p === 0) return q >= 0
+    const r = q / p
+    if (p < 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+    return true
+  }
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  return clip(-dx, a.x - x0) && clip(dx, x1 - a.x) && clip(-dy, a.y - y0) && clip(dy, y1 - a.y)
+}
+
+function boxesOverlap(a: Box, b: Box, grow: number): boolean {
+  return Math.abs(a.x - b.x) < (a.w + b.w) / 2 + grow && Math.abs(a.y - b.y) < (a.h + b.h) / 2 + grow
+}
+
+// boxToPoint is the distance from box to p; 0 when p is inside it.
+function boxToPoint(box: Box, p: Point): number {
+  return Math.hypot(Math.max(Math.abs(p.x - box.x) - box.w / 2, 0), Math.max(Math.abs(p.y - box.y) - box.h / 2, 0))
+}
+
+// placeLabels chooses where each node's name goes. The rule: a name
+// never lies across a link of its own node. For every node the places
+// tried are under the circle, above it, right and left of it, and in
+// the middle of the widest gaps between its links, each at four
+// distances; the first one no link of the node crosses is taken,
+// nearest and in that order. Among places that are clear, one that
+// also keeps off other nodes, other names and other links is
+// preferred. A node with so many links that every place is crossed
+// gets the place crossed least, marked clear: false.
+//
+// Nodes with the most links choose first (they have the least room),
+// then by id, so the same graph always gives the same picture.
+export function placeLabels(
+  nodes: readonly { id: string; label?: string }[],
+  positions: ReadonlyMap<string, Point>,
+  links: readonly Link[],
+  fontSize: number,
+): Map<string, LabelPlace> {
+  const out = new Map<string, LabelPlace>()
+  const shown = nodes.filter((n) => positions.has(n.id))
+  const ids = new Set(shown.map((n) => n.id))
+  // One segment for each pair of nodes, however many links join them.
+  const segs = new Map<string, { a: string; b: string }>()
+  for (const l of links) {
+    if (!l || l.source === l.target || !ids.has(l.source) || !ids.has(l.target)) continue
+    const id = pairId(l.source, l.target)
+    if (!segs.has(id)) segs.set(id, { a: l.source, b: l.target })
+  }
+  const segList = [...segs.values()]
+  const degree = new Map<string, number>()
+  for (const s of segList) {
+    degree.set(s.a, (degree.get(s.a) ?? 0) + 1)
+    degree.set(s.b, (degree.get(s.b) ?? 0) + 1)
+  }
+  const order = [...shown].sort(
+    (m, n) => (degree.get(n.id) ?? 0) - (degree.get(m.id) ?? 0) || cmp(m.id, n.id),
+  )
+  const h = fontSize * LABEL_LINE_H
+  for (const n of order) {
+    const p = positions.get(n.id) as Point
+    const text = mapLabel(n.label || n.id)
+    const w = text.length * fontSize * LABEL_CHAR_W
+    const own: { a: Point; b: Point }[] = []
+    const others: { a: Point; b: Point }[] = []
+    const angles: number[] = []
+    for (const s of segList) {
+      const a = positions.get(s.a) as Point
+      const b = positions.get(s.b) as Point
+      if (s.a === n.id || s.b === n.id) {
+        const far = s.a === n.id ? b : a
+        own.push({ a, b })
+        if (far.x !== p.x || far.y !== p.y) angles.push(Math.atan2(far.y - p.y, far.x - p.x))
+      } else {
+        others.push({ a, b })
+      }
+    }
+    const dirs: { side: LabelSide; c: number; s: number }[] = [
+      { side: 'below', c: 0, s: 1 },
+      { side: 'above', c: 0, s: -1 },
+      { side: 'right', c: 1, s: 0 },
+      { side: 'left', c: -1, s: 0 },
+    ]
+    // The middles of the widest gaps between this node's links.
+    angles.sort((x, y) => x - y)
+    const gaps: { size: number; mid: number }[] = []
+    for (let i = 0; i < angles.length; i++) {
+      const from = angles[i]
+      const to = i + 1 < angles.length ? angles[i + 1] : angles[0] + 2 * Math.PI
+      gaps.push({ size: to - from, mid: (from + to) / 2 })
+    }
+    // Widest first; among gaps of one width (to a hundredth of a
+    // radian: the spokes of a hub are evenly spread) the most level
+    // first, because a line of text fits a level gap best.
+    const level = (g: { mid: number }) => Math.round(Math.abs(Math.sin(g.mid)) * 100)
+    gaps.sort(
+      (x, y) => Math.round(y.size * 100) - Math.round(x.size * 100) || level(x) - level(y) || x.mid - y.mid,
+    )
+    for (const g of gaps.slice(0, LABEL_MAX_BETWEEN)) {
+      if (g.size < 0.2) continue
+      dirs.push({ side: 'between', c: Math.cos(g.mid), s: Math.sin(g.mid) })
+    }
+
+    let best: LabelPlace | null = null
+    let bestCost = Infinity
+    let rank = 0
+    for (const gap of LABEL_GAPS) {
+      const d = MAP_NODE_R + gap
+      for (const dir of dirs) {
+        const ax = p.x + d * dir.c
+        const ay = p.y + d * dir.s
+        const anchor = dir.c > LABEL_DIAGONAL ? 'start' : dir.c < -LABEL_DIAGONAL ? 'end' : 'middle'
+        const box: Box = {
+          x: anchor === 'start' ? ax + w / 2 : anchor === 'end' ? ax - w / 2 : ax,
+          y: dir.s > LABEL_DIAGONAL ? ay + h / 2 : dir.s < -LABEL_DIAGONAL ? ay - h / 2 : ay,
+          w,
+          h,
+        }
+        let crossed = 0
+        for (const s of own) if (segmentHitsBox(s.a, s.b, box, LABEL_CLEAR)) crossed++
+        let cost = crossed * 100000 + rank
+        rank++
+        // Nothing found yet can be beaten by a place its own links cross
+        // more; the rest of the cost is not worth working out.
+        if (cost >= bestCost) continue
+        for (const m of shown) {
+          if (m.id === n.id) continue
+          if (boxToPoint(box, positions.get(m.id) as Point) < MAP_NODE_R + LABEL_CLEAR) cost += 1000
+        }
+        for (const placed of out.values()) if (boxesOverlap(box, placed, LABEL_CLEAR)) cost += 1000
+        for (const s of others) if (segmentHitsBox(s.a, s.b, box, LABEL_CLEAR)) cost += 100
+        if (cost < bestCost) {
+          bestCost = cost
+          best = {
+            text,
+            x: round2(box.x),
+            y: round2(box.y),
+            w: round2(w),
+            h: round2(h),
+            side: dir.side,
+            anchor,
+            clear: crossed === 0,
+          }
+        }
+      }
+    }
+    if (best) out.set(n.id, best)
+  }
+  return out
+}
+
+// withLabelRoom is viewBox grown, where it must be, to hold every label.
+function withLabelRoom(viewBox: ViewBox, labels: ReadonlyMap<string, LabelPlace>): ViewBox {
+  const pad = 6
+  let x0 = viewBox.x
+  let y0 = viewBox.y
+  let x1 = viewBox.x + viewBox.w
+  let y1 = viewBox.y + viewBox.h
+  for (const l of labels.values()) {
+    x0 = Math.min(x0, l.x - l.w / 2 - pad)
+    x1 = Math.max(x1, l.x + l.w / 2 + pad)
+    y0 = Math.min(y0, l.y - l.h / 2 - pad)
+    y1 = Math.max(y1, l.y + l.h / 2 + pad)
+  }
+  return { x: round2(x0), y: round2(y0), w: round2(x1 - x0), h: round2(y1 - y0) }
+}
+
+function paneOr(pane: Pane | undefined): Pane {
+  return pane && pane.w > 0 && pane.h > 0 ? pane : MAP_PANE
+}
+
+export type FocusedMap = RadialLayout & {
+  labels: Map<string, LabelPlace>
+  // The size of the labels' text, in drawing units.
+  labelSize: number
+}
+
+// layoutFocused is the map centred on one device: layoutRadial, with a
+// place for every name.
+export function layoutFocused(
+  focus: string,
+  nodes: readonly { id: string; label?: string }[],
+  pairs: readonly Link[],
+  pane?: Pane,
+): FocusedMap {
+  const radial = layoutRadial(focus, nodes, pairs)
+  const labelSize = labelFontSize(radial.viewBox, paneOr(pane))
+  const labels = placeLabels(nodes, radial.positions, pairs, labelSize)
+  return { ...radial, viewBox: withLabelRoom(radial.viewBox, labels), labels, labelSize }
+}
+
 /* --------------------------- Whole-network map --------------------------- */
 
 export type WholeMap = {
@@ -592,6 +880,10 @@ export type WholeMap = {
   // Every link between two of them.
   edges: TopologyEdge[]
   positions: Map<string, Point>
+  // Where each node's name is drawn, and the size of its text in
+  // drawing units.
+  labels: Map<string, LabelPlace>
+  labelSize: number
   viewBox: ViewBox
   // Nodes that may be drawn (monitored devices, and the rest when asked
   // for), and how many of them the cap left out.
@@ -605,15 +897,12 @@ export type WholeMap = {
 
 // A device with no links has this much room in the grid under the
 // linked groups.
-const WHOLE_CELL_W = 190
+const WHOLE_CELL_W = 210
 const WHOLE_CELL_H = 84
 // The picture is at least this large, so that a network of two devices
 // is not drawn with circles the size of the pane.
 const WHOLE_MIN_W = 960
 const WHOLE_MIN_H = 480
-// Rows of groups are about this many times wider than they are tall:
-// the pane is.
-const WHOLE_ASPECT = 1.8
 
 // layoutWhole is the map with no device at its centre: every node that
 // may be drawn. Nodes joined by links form a group; each group is laid
@@ -622,6 +911,10 @@ const WHOLE_ASPECT = 1.8
 // are packed in rows, largest first. Nodes with no link go in a grid
 // underneath, in id order.
 //
+// How many groups go in a row, and how many columns the grid has, are
+// whatever draws the picture largest in pane (the box the map is shown
+// in): a wide pane gets a wide picture, so names stay readable.
+//
 // At most cap nodes are drawn: groups largest first, a group that does
 // not fit in what is left nearest-to-its-centre first, then unlinked
 // nodes. What is left out is counted in omitted.
@@ -629,7 +922,9 @@ export function layoutWhole(
   graph: TopoGraph,
   cap: number = TOPO_NODE_CAP,
   includeUnmonitored = false,
+  pane?: Pane,
 ): WholeMap {
+  const fit = paneOr(pane)
   const byId = new Map<string, TopologyNode>()
   for (const n of graph.nodes) byId.set(n.id, n)
   const ids = shownIds(graph.nodes, includeUnmonitored)
@@ -708,68 +1003,132 @@ export function layoutWhole(
     )
   })
 
-  // Rows of groups, each as wide as the row allows.
-  let area = 0
-  let widest = 0
-  for (const l of laid) {
-    area += l.viewBox.w * l.viewBox.h
-    if (l.viewBox.w > widest) widest = l.viewBox.w
-  }
-  const rowWidth = Math.max(WHOLE_MIN_W, widest, Math.sqrt(area * WHOLE_ASPECT))
-  let width = 0
-  let y = 0
-  let i = 0
-  while (i < laid.length) {
-    let j = i
-    let x = 0
-    let rowH = 0
-    while (j < laid.length && (j === i || x + laid[j].viewBox.w <= rowWidth)) {
-      x += laid[j].viewBox.w
-      if (laid[j].viewBox.h > rowH) rowH = laid[j].viewBox.h
-      j++
+  // Rows of groups, none wider than rowWidth (a group wider than that
+  // has a row to itself).
+  type Row = { from: number; to: number; w: number; h: number }
+  const packRows = (rowWidth: number): Row[] => {
+    const rows: Row[] = []
+    let i = 0
+    while (i < laid.length) {
+      let j = i
+      let x = 0
+      let rowH = 0
+      while (j < laid.length && (j === i || x + laid[j].viewBox.w <= rowWidth)) {
+        x += laid[j].viewBox.w
+        if (laid[j].viewBox.h > rowH) rowH = laid[j].viewBox.h
+        j++
+      }
+      rows.push({ from: i, to: j, w: x, h: rowH })
+      i = j
     }
-    let at = 0
-    for (let k = i; k < j; k++) {
+    return rows
+  }
+  // The row widths worth trying: the first group alone, the first two
+  // side by side, and so on. Every other width packs the same as one
+  // of these or leaves a row emptier.
+  const rowWidths: number[] = []
+  let run = 0
+  for (const l of laid) {
+    run += l.viewBox.w
+    rowWidths.push(run)
+  }
+  if (rowWidths.length === 0) rowWidths.push(0)
+  const colChoices = loose.length === 0 ? [0] : loose.map((_, n) => n + 1)
+
+  // The arrangement that is drawn largest in the pane; among equals
+  // (a small network is held to the least view box either way) the
+  // shortest, then the narrowest.
+  let best: { rows: Row[]; cols: number; w: number; h: number; groupsW: number; groupsH: number; scale: number } | null =
+    null
+  for (const rowWidth of rowWidths) {
+    const rows = packRows(rowWidth)
+    let groupsW = 0
+    let groupsH = 0
+    for (const r of rows) {
+      if (r.w > groupsW) groupsW = r.w
+      groupsH += r.h
+    }
+    for (const cols of colChoices) {
+      const w = Math.max(groupsW, cols * WHOLE_CELL_W)
+      const h = groupsH + (cols === 0 ? 0 : Math.ceil(loose.length / cols) * WHOLE_CELL_H)
+      const scale = Math.min(fit.w / Math.max(w, WHOLE_MIN_W), fit.h / Math.max(h, WHOLE_MIN_H))
+      const eps = 1e-9
+      const better =
+        best === null ||
+        scale > best.scale + eps ||
+        (scale > best.scale - eps && (h < best.h - eps || (h < best.h + eps && w < best.w - eps)))
+      if (better) best = { rows, cols, w, h, groupsW, groupsH, scale }
+    }
+  }
+  const chosen = best ?? { rows: [], cols: 0, w: 0, h: 0, groupsW: 0, groupsH: 0, scale: 1 }
+  const width = chosen.w
+  const height = chosen.h
+
+  // The groups and the grid are each centred across the picture.
+  const groupsX = (width - chosen.groupsW) / 2
+  let y = 0
+  for (const row of chosen.rows) {
+    let at = groupsX
+    for (let k = row.from; k < row.to; k++) {
       const vb = laid[k].viewBox
       // A shorter group is centred in its row.
       const dx = at - vb.x
-      const dy = y + (rowH - vb.h) / 2 - vb.y
+      const dy = y + (row.h - vb.h) / 2 - vb.y
       for (const [id, p] of laid[k].positions) positions.set(id, { x: round2(p.x + dx), y: round2(p.y + dy) })
       at += vb.w
     }
-    if (x > width) width = x
-    y += rowH
-    i = j
+    y += row.h
   }
-
   if (loose.length > 0) {
-    const across = Math.max(width, WHOLE_MIN_W)
-    const cols = Math.max(1, Math.min(loose.length, Math.floor(across / WHOLE_CELL_W)))
+    const cols = chosen.cols
+    const gridX = (width - cols * WHOLE_CELL_W) / 2
     loose.forEach((id, n) => {
       positions.set(id, {
-        x: round2((n % cols) * WHOLE_CELL_W + WHOLE_CELL_W / 2),
+        x: round2(gridX + (n % cols) * WHOLE_CELL_W + WHOLE_CELL_W / 2),
         // The circle sits above the middle of its cell: its name goes
         // under it.
         y: round2(y + Math.floor(n / cols) * WHOLE_CELL_H + WHOLE_CELL_H / 2 - 10),
       })
     })
-    if (cols * WHOLE_CELL_W > width) width = cols * WHOLE_CELL_W
-    y += Math.ceil(loose.length / cols) * WHOLE_CELL_H
   }
 
   // A small picture sits in the middle of the least view box.
   const w = Math.max(width, WHOLE_MIN_W)
-  const h = Math.max(y, WHOLE_MIN_H)
+  const h = Math.max(height, WHOLE_MIN_H)
+  const viewBox: ViewBox = { x: round2((width - w) / 2), y: round2((height - h) / 2), w: round2(w), h: round2(h) }
+  const nodes = [...drawn].sort(cmp).map((id) => byId.get(id) as TopologyNode)
+  const edges = graph.edges.filter((e) => e.source !== e.target && drawn.has(e.source) && drawn.has(e.target))
+  const labelSize = labelFontSize(viewBox, fit)
+  const labels = placeLabels(nodes, positions, edges, labelSize)
   return {
-    nodes: [...drawn].sort(cmp).map((id) => byId.get(id) as TopologyNode),
-    edges: graph.edges.filter((e) => e.source !== e.target && drawn.has(e.source) && drawn.has(e.target)),
+    nodes,
+    edges,
     positions,
-    viewBox: { x: round2((width - w) / 2), y: round2((y - h) / 2), w: round2(w), h: round2(h) },
+    labels,
+    labelSize,
+    viewBox: withLabelRoom(viewBox, labels),
     total: ids.size,
     omitted: ids.size - drawn.size,
     groups: groups.length,
     unlinked: unlinked.length,
   }
+}
+
+// pairLabel says a pair of nodes and the ports of every link between
+// them, for a reader that cannot see the line: "Link between core-01
+// and leaf-02: Ethernet1 to Ethernet49". name gives a node's name.
+export function pairLabel(pair: LinkPair, name: (id: string) => string): string {
+  const port = (p: string) => p || 'port not known'
+  const ports = pair.edges.map((e) =>
+    e.source === pair.source
+      ? `${port(e.source_port)} to ${port(e.target_port)}`
+      : `${port(e.target_port)} to ${port(e.source_port)}`,
+  )
+  const head =
+    pair.edges.length === 1
+      ? `Link between ${name(pair.source)} and ${name(pair.target)}`
+      : `${pair.edges.length} links between ${name(pair.source)} and ${name(pair.target)}`
+  return `${head}: ${ports.join('; ')}`
 }
 
 /* -------------------------------- Trace -------------------------------- */
