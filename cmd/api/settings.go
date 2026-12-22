@@ -833,7 +833,7 @@ func availableRules() any {
 		{
 			"rule_id":     "device_unreachable",
 			"label":       "Device unreachable",
-			"description": "Fires when SNMP polling for a previously-seen device is failing or has gone stale.",
+			"description": "Fires when SNMP polling for a previously-seen device is failing or has gone stale: no walk for stale_seconds or three of the device's walk intervals, whichever is longer (its SNMP binding's interval, else the snmp service default).",
 			"params": []map[string]any{
 				{"name": "stale_seconds", "kind": "int", "default": 2700, "min": 60, "max": 86400},
 				{"name": "lookback_hours", "kind": "int", "default": 24, "min": 1, "max": 168},

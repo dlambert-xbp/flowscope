@@ -276,16 +276,40 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 
 // DeviceUnreachable fires for exporters that the snmp scheduler has
 // either walked unsuccessfully (latest poll_status = "error") or has
-// not walked at all within StaleSeconds. LookbackHours bounds the
+// not walked at all within their staleness. LookbackHours bounds the
 // universe: an exporter that has not been walked in the lookback
 // window drops out entirely (we don't want to alert forever on a
-// decommissioned device). VISION.md §6 lists "device unreachable"
-// alongside gNMI subscription drops; this rule is the SNMP-only slice
-// and will pair with a gNMI signal once that ingest path exists.
+// decommissioned device), and its alert closes. VISION.md §6 lists
+// "device unreachable" alongside gNMI subscription drops; this rule is
+// the SNMP-only slice and will pair with a gNMI signal once that ingest
+// path exists.
+//
+// A device's staleness is max(StaleSeconds, 3 × its walk interval).
+// The walk interval is its SNMP binding's interval_sec (the newest
+// binding row, as the scheduler and store.QueryDevices read it), or,
+// with no binding or an interval of 0, DefaultWalkInterval: the snmp
+// service's FLOWSCOPE_SNMP_INTERVAL, which cmd/alert reads too. Three
+// intervals leave room for the scheduler's dispatch tick (an interval
+// / 6) and a queue behind it, so a device walked hourly is not called
+// unreachable 45 minutes after its last walk. A device whose staleness
+// reaches LookbackHours can never fire, since it leaves the lookback
+// first.
 type DeviceUnreachable struct {
 	StaleSeconds  int
 	LookbackHours int
+	// DefaultWalkInterval is the snmp service's default walk interval;
+	// zero means defaultSNMPWalkInterval. Not a parameter: it is the
+	// deployment's, set with TemplateRegistry.WithSNMPWalkInterval.
+	DefaultWalkInterval time.Duration
 }
+
+// defaultSNMPWalkInterval is FLOWSCOPE_SNMP_INTERVAL's default in
+// cmd/snmp, used when DeviceUnreachable is not told the interval.
+const defaultSNMPWalkInterval = 15 * time.Minute
+
+// unreachableIntervals is how many walk intervals a device may go
+// without a walk before it is unreachable.
+const unreachableIntervals = 3
 
 func (DeviceUnreachable) ID() string              { return "device_unreachable" }
 func (DeviceUnreachable) Severity() string        { return SeverityCritical }
@@ -296,17 +320,77 @@ func (r DeviceUnreachable) DefaultClass() string { return alertclass.Default(r.I
 
 func (DeviceUnreachable) Runbook() string {
 	return "Fires when SNMP polling for a previously-seen device is failing or has gone " +
-		"silent. Common causes: device powered off, ACL or firewall change blocking " +
-		"161/udp, SNMP daemon crashed, or v3 credentials rotated server-side without " +
-		"updating the FlowScope binding. The Devices view shows the most recent walk's " +
-		"timestamp and poll_status."
+		"silent: no walk for stale_seconds (default 2700) or three of the device's walk " +
+		"intervals, whichever is longer (the interval of its SNMP credential binding, else the " +
+		"snmp service's default FLOWSCOPE_SNMP_INTERVAL). Common causes: device powered off, " +
+		"ACL or firewall change blocking 161/udp, SNMP daemon crashed, or v3 credentials " +
+		"rotated server-side without updating the FlowScope binding. A device not walked for " +
+		"lookback_hours (default 24) is dropped and its alert closes. The Devices view shows " +
+		"the most recent walk's timestamp and poll_status."
 }
 func (r DeviceUnreachable) DefaultParams() map[string]any {
 	return map[string]any{"stale_seconds": r.StaleSeconds, "lookback_hours": r.LookbackHours}
 }
 
+// WithSNMPWalkInterval returns a copy of reg whose device_unreachable
+// template knows the snmp service's default walk interval d
+// (FLOWSCOPE_SNMP_INTERVAL). Other templates are unchanged.
+func (reg TemplateRegistry) WithSNMPWalkInterval(d time.Duration) TemplateRegistry {
+	out := make(TemplateRegistry, len(reg))
+	for id, t := range reg {
+		if du, ok := t.(DeviceUnreachable); ok {
+			du.DefaultWalkInterval = d
+			t = du
+		}
+		out[id] = t
+	}
+	return out
+}
+
 func (r DeviceUnreachable) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
 	return r.EvaluateScoped(ctx, conn, ScopeSelector{}, r.DefaultParams())
+}
+
+// deviceUnreachableQuery is the rule's query. It binds lookback_hours,
+// the scope arguments, stale_seconds and the default walk interval in
+// seconds.
+//
+// A hidden sender (store.SQLHiddenExporters) is skipped: forgetting or
+// ignoring it, or leaving it pending approval, is what stopped its
+// walks, so its inventory going stale is the operator's doing, not an
+// outage.
+//
+// cred reads only the exporter, interval_sec and updated_at columns of
+// snmp_credentials: never a secret. An exporter with no binding gets
+// a_interval_sec 0 (LEFT JOIN default; ifNull covers join_use_nulls).
+func deviceUnreachableQuery(scopeFrag string) string {
+	return `
+SELECT
+    inv.exporter_ip                     AS a_exporter_ip,
+    inv.status                          AS a_status,
+    inv.sys_name                        AS a_sys_name,
+    inv.latest                          AS a_latest,
+    greatest(toUInt64(?), ` + fmt.Sprint(unreachableIntervals) + ` * toUInt64(if(ifNull(cred.a_interval_sec, toUInt32(0)) > 0,
+                                 ifNull(cred.a_interval_sec, toUInt32(0)), toUInt32(?)))) AS a_stale_sec,
+    toInt64(dateDiff('second', inv.latest, now())) AS a_age_sec
+FROM (
+    SELECT exporter,
+           IPv6NumToString(exporter)      AS exporter_ip,
+           argMax(poll_status, polled_at) AS status,
+           argMax(sys_name, polled_at)    AS sys_name,
+           max(polled_at)                 AS latest
+    FROM device_inventory
+    WHERE polled_at >= now() - INTERVAL ? HOUR
+      AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
+    GROUP BY exporter
+) AS inv
+LEFT JOIN (
+    SELECT exporter, argMax(interval_sec, updated_at) AS a_interval_sec
+    FROM snmp_credentials
+    GROUP BY exporter
+) AS cred ON inv.exporter = cred.exporter
+WHERE (a_status = 'error' AND a_age_sec <= a_stale_sec)
+   OR a_age_sec > a_stale_sec`
 }
 
 func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
@@ -318,26 +402,20 @@ func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	if lookbackHours <= 0 {
 		lookbackHours = 24
 	}
+	interval := r.DefaultWalkInterval
+	if interval <= 0 {
+		interval = defaultSNMPWalkInterval
+	}
+	intervalSec := uint64(interval / time.Second)
+	if intervalSec == 0 {
+		intervalSec = 1
+	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "", scope)
-	// A hidden sender (store.SQLHiddenExporters) is skipped: forgetting
-	// or ignoring it, or leaving it pending approval, is what stopped
-	// its walks, so its inventory going stale is the operator's doing,
-	// not an outage.
-	q := `
-SELECT IPv6NumToString(exporter)      AS exporter_ip,
-       argMax(poll_status, polled_at) AS status,
-       argMax(sys_name, polled_at)    AS sys_name,
-       max(polled_at)                 AS latest
-FROM device_inventory
-WHERE polled_at >= now() - INTERVAL ? HOUR
-  AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
-GROUP BY exporter
-HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
-    OR latest < now() - INTERVAL ? SECOND`
-	args := []any{uint64(lookbackHours)}
+	// The bound order follows the text: stale_seconds and the default
+	// interval in the outer SELECT, then the lookback and the scope.
+	args := []any{uint64(stale), intervalSec, uint64(lookbackHours)}
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(stale), uint64(stale))
-	rows, err := conn.Query(ctx, q, args...)
+	rows, err := conn.Query(ctx, deviceUnreachableQuery(scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("device_unreachable: %w", err)
 	}
@@ -346,17 +424,19 @@ HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
 	for rows.Next() {
 		var (
 			rawExporter, status, sysName string
-			latest                       time.Time
+			latest                       time.Time // DateTime64; scanned to keep the column order
+			staleSec                     uint64
+			age                          int64
 		)
-		if err := rows.Scan(&rawExporter, &status, &sysName, &latest); err != nil {
+		if err := rows.Scan(&rawExporter, &status, &sysName, &latest, &staleSec, &age); err != nil {
 			return nil, err
 		}
 		exporter := unmap4in6(rawExporter)
 		ageSec := uint64(0)
-		if d := time.Since(latest); d > 0 {
-			ageSec = uint64(d.Seconds())
+		if age > 0 {
+			ageSec = uint64(age)
 		}
-		out = append(out, buildUnreachableViolation(exporter, sysName, status, ageSec, stale))
+		out = append(out, buildUnreachableViolation(exporter, sysName, status, ageSec, int(staleSec)))
 	}
 	return out, rows.Err()
 }
@@ -528,17 +608,18 @@ func buildUnreachableViolation(exporter, sysName, status string, ageSec uint64, 
 		Title:    fmt.Sprintf("Device %s unreachable: %s", label, reason),
 		Body: fmt.Sprintf(
 			"FlowScope has not collected a successful SNMP walk from %s recently. Last "+
-				"successful walk was %ds ago; the configured stale threshold is %ds. "+
+				"successful walk was %ds ago; its stale threshold is %ds (stale_seconds, or three of its walk intervals if longer). "+
 				"Most recent poll_status: %q. Check the device's reachability, the SNMP "+
 				"daemon, and the credential binding in Settings → SNMP.",
 			label, ageSec, staleAt, status,
 		),
 		Severity: SeverityCritical,
 		Labels: map[string]string{
-			"exporter": exporter,
-			"sys_name": sysName,
-			"status":   status,
-			"age_sec":  fmt.Sprintf("%d", ageSec),
+			"exporter":  exporter,
+			"sys_name":  sysName,
+			"status":    status,
+			"age_sec":   fmt.Sprintf("%d", ageSec),
+			"stale_sec": fmt.Sprintf("%d", staleAt),
 		},
 	}
 }

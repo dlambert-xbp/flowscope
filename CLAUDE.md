@@ -130,7 +130,7 @@ All services read configuration from environment variables, with Key Vault refer
 | `FLOWSCOPE_LOG_LEVEL` | all | `debug` / `info` / `warn` / `error` |
 | `FLOWSCOPE_SNMP_WORKERS` | snmp | Worker pool size (default 8) |
 | `FLOWSCOPE_SNMP_MOCK` | snmp | `1` to use the mock client as the fallback when a device has no credential bound |
-| `FLOWSCOPE_SNMP_INTERVAL` | snmp | Default walk interval per device (default `15m`) |
+| `FLOWSCOPE_SNMP_INTERVAL` | snmp, alert | Default walk interval per device (default `15m`). alert reads it for `device_unreachable` and must be given the same value as snmp (the chart copies it from `snmp.env`) |
 | `FLOWSCOPE_SNMP_COMMUNITY` | snmp | Legacy cluster-wide v2c community, used when a device has no credential bound (default `public`) |
 | `FLOWSCOPE_ALERT_TICK` | alert | Rule evaluation interval (default `10s`) |
 | `FLOWSCOPE_ALERT_STABILITY` | alert | Alert stability window (default `60s`) |
@@ -222,6 +222,7 @@ The class belongs to the rule instance. Each template has a default (`internal/a
 
 - **A link that is down stays alerted.** `interface_oper_status_change` fires (critical) for an interface that is admin up, is `down` or `lowerLayerDown` in its newest walk, was seen `up` by a walk within `lookback_hours` (default 24), and has been down for `debounce_seconds` (default 60; `0` or unset = 60) counted from the first walk after its last up walk. It holds until a walk sees the interface up or admin down. A port never up within the lookback (an unused access port) never fires. The alert also closes when the link has been down for longer than `lookback_hours` (no up walk left to prove it was in use), when the device stops being walked for that long, and when the device's newest walk no longer reports the interface. Hidden senders (`store.SQLHiddenExporters`) are left out. No other status change fires any more (the rule used to raise a short-lived warning for any change between two walks). Cost: the current state comes from `device_snmp_interfaces_latest`; the raw `device_snmp_interfaces` history is read only for the interfaces down now, by key, over `lookback_hours`.
 - **`critical_bump_pct` 0 means no escalation.** `device_cpu_high`, `device_memory_high` and `device_storage_high` are critical at `threshold_pct + critical_bump_pct`. An explicit 0 (the Settings UI allows it) keeps them at warning; an absent, negative or non-numeric value is the rule's own value, else the template default (`paramCriticalBump`). Seeds store the default, so they keep escalating.
+- **A device is unreachable after three of its walk intervals.** `device_unreachable` fires when a device's newest `device_inventory` row is older than max(`stale_seconds`, 3 × its walk interval), or its newest status is `error` within that. The interval is the newest `interval_sec` of its `snmp_credentials` binding (`argMax(interval_sec, updated_at)`, as the scheduler and `store.QueryDevices` read it), else the snmp default, which `cmd/alert` reads from `FLOWSCOPE_SNMP_INTERVAL` (`TemplateRegistry.WithSNMPWalkInterval`). Only `exporter`, `interval_sec` and `updated_at` of `snmp_credentials` are read. A device not walked for `lookback_hours` (default 24) drops out and its alert closes, so a device whose staleness reaches the lookback can never fire.
 
 ### Topology and flow-path trace
 

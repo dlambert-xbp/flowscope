@@ -691,3 +691,67 @@ func TestEvaluator_DeviceUnreachable_SkipsIgnoredAndPendingSenders(t *testing.T)
 		t.Fatalf("approval mode: unreachable = %s, want 192.0.2.3", got)
 	}
 }
+
+// TestEvaluator_DeviceUnreachable_FollowsWalkInterval: a device's
+// staleness is max(stale_seconds, 3 × its walk interval), the interval
+// being its binding's newest interval_sec, else the snmp service's
+// default.
+func TestEvaluator_DeviceUnreachable_FollowsWalkInterval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC()
+	insertInventory(ctx, t, h.Conn, []fixtureInventory{
+		// Bound hourly: stale after 3 h.
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.1.1", SysName: "hourly-recent", PollStatus: "ok"},
+		{PolledAt: now.Add(-4 * time.Hour), Exporter: "10.0.1.2", SysName: "hourly-late", PollStatus: "ok"},
+		// Bound every 15 minutes: stale after 45 min (= stale_seconds).
+		{PolledAt: now.Add(-50 * time.Minute), Exporter: "10.0.1.3", SysName: "quarter-late", PollStatus: "ok"},
+		// Bound with interval 0: the default interval.
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.1.4", SysName: "zero", PollStatus: "ok"},
+		// No binding: the default interval.
+		{PolledAt: now.Add(-90 * time.Minute), Exporter: "10.0.1.5", SysName: "unbound", PollStatus: "ok"},
+		// Rebound from hourly to 5 minutes: the newest binding wins, so
+		// stale_seconds (45 min) applies.
+		{PolledAt: now.Add(-50 * time.Minute), Exporter: "10.0.1.6", SysName: "rebound", PollStatus: "ok"},
+	})
+	bind := func(ip string, intervalSec uint32, at time.Time) {
+		insertOne(ctx, t, h.Conn, `INSERT INTO snmp_credentials (exporter, version, interval_sec, updated_at)`,
+			toIPv6Bytes(ip), "v2c", intervalSec, at)
+	}
+	bind("10.0.1.1", 3600, now.Add(-24*time.Hour))
+	bind("10.0.1.2", 3600, now.Add(-24*time.Hour))
+	bind("10.0.1.3", 900, now.Add(-24*time.Hour))
+	bind("10.0.1.4", 0, now.Add(-24*time.Hour))
+	bind("10.0.1.6", 3600, now.Add(-24*time.Hour))
+	bind("10.0.1.6", 300, now.Add(-12*time.Hour))
+
+	unreachable := func(defaultInterval time.Duration) string {
+		t.Helper()
+		reg := BuildTemplateRegistry().WithSNMPWalkInterval(defaultInterval)
+		rule := reg["device_unreachable"].(DeviceUnreachable)
+		violations, err := rule.Evaluate(ctx, h.Conn)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		got := make([]string, 0, len(violations))
+		for _, v := range violations {
+			got = append(got, v.Labels["sys_name"]+"@"+v.Labels["stale_sec"])
+		}
+		sort.Strings(got)
+		return strings.Join(got, ",")
+	}
+	// Default interval 15 min: 3 × 15 min = stale_seconds.
+	if got, want := unreachable(15*time.Minute), "hourly-late@10800,quarter-late@2700,rebound@2700,unbound@2700,zero@2700"; got != want {
+		t.Errorf("default 15m: unreachable = %s\nwant %s", got, want)
+	}
+	// Default interval 1 h: devices without an interval of their own
+	// get 3 h.
+	if got, want := unreachable(time.Hour), "hourly-late@10800,quarter-late@2700,rebound@2700"; got != want {
+		t.Errorf("default 1h: unreachable = %s\nwant %s", got, want)
+	}
+}

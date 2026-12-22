@@ -70,6 +70,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("invalid FLOWSCOPE_ALERT_STABILITY %q: %w", stabilityStr, err)
 	}
+	// The snmp service's default walk interval, read with the same
+	// default and rules as cmd/snmp: device_unreachable waits three
+	// walk intervals for a device whose SNMP binding sets none. A value
+	// that is not positive is 60 s, as snmpx.NewScheduler makes it.
+	snmpIntervalStr := envOr("FLOWSCOPE_SNMP_INTERVAL", "15m")
+	snmpInterval, err := time.ParseDuration(snmpIntervalStr)
+	if err != nil {
+		return fmt.Errorf("invalid FLOWSCOPE_SNMP_INTERVAL %q: %w", snmpIntervalStr, err)
+	}
+	if snmpInterval <= 0 {
+		snmpInterval = 60 * time.Second
+	}
 	metricsAddr := envOr("FLOWSCOPE_METRICS_ADDR", ":9101")
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -92,7 +104,7 @@ func run() error {
 	}()
 
 	settingsStore := settings.New(conn, nil)
-	registry := alerteng.BuildTemplateRegistry()
+	registry := alerteng.BuildTemplateRegistry().WithSNMPWalkInterval(snmpInterval)
 	rules, version, err := alerteng.LoadInstanceRules(ctx, settingsStore.AlertInstances, registry)
 	if err != nil {
 		slog.Warn("alert: initial instance load failed, using defaults", "err", err)
@@ -103,6 +115,7 @@ func run() error {
 		"rules", len(rules),
 		"tick", tick.String(),
 		"stability", stability.String(),
+		"snmp_interval", snmpInterval.String(),
 		"metrics", metricsAddr,
 		"settings_version", version,
 	)

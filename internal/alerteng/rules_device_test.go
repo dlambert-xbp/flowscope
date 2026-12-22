@@ -365,3 +365,51 @@ func TestStoredSeedParams_KeepDefaultBump(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateRegistry_WithSNMPWalkInterval(t *testing.T) {
+	base := BuildTemplateRegistry()
+	reg := base.WithSNMPWalkInterval(time.Hour)
+	du, ok := reg["device_unreachable"].(DeviceUnreachable)
+	if !ok {
+		t.Fatalf("device_unreachable is %T", reg["device_unreachable"])
+	}
+	if du.DefaultWalkInterval != time.Hour {
+		t.Errorf("DefaultWalkInterval = %v; want 1h", du.DefaultWalkInterval)
+	}
+	if du.StaleSeconds != 2700 || du.LookbackHours != 24 {
+		t.Errorf("params changed: %+v", du)
+	}
+	if len(reg) != len(base) {
+		t.Errorf("registry has %d templates; want %d", len(reg), len(base))
+	}
+	// The registry it came from is not modified.
+	if base["device_unreachable"].(DeviceUnreachable).DefaultWalkInterval != 0 {
+		t.Error("WithSNMPWalkInterval modified the registry it was called on")
+	}
+	// The interval is not a parameter: seeds and the Settings UI do not
+	// see it.
+	if _, ok := du.DefaultParams()["default_walk_interval"]; ok || len(du.DefaultParams()) != 2 {
+		t.Errorf("DefaultParams = %v; want stale_seconds and lookback_hours only", du.DefaultParams())
+	}
+}
+
+// TestDeviceUnreachableQuery_Binds checks the placeholders line up with
+// what EvaluateScoped binds, and that snmp_credentials is read for its
+// interval only: no secret column is selected.
+func TestDeviceUnreachableQuery_Binds(t *testing.T) {
+	frag, scopeArgs := scopeWhere("exporter", "", ScopeSelector{Exporters: []string{"10.0.0.1", "10.0.0.2"}})
+	q := deviceUnreachableQuery(frag)
+	// stale_seconds, the default interval, the lookback, the scope.
+	if got, want := strings.Count(q, "?"), 3+len(scopeArgs); got != want {
+		t.Fatalf("placeholders = %d; want %d", got, want)
+	}
+	cred := q[strings.Index(q, "LEFT JOIN"):]
+	for _, secret := range []string{"_ct", "community", "v3_", "SELECT *"} {
+		if strings.Contains(cred, secret) {
+			t.Errorf("snmp_credentials read selects %q:\n%s", secret, cred)
+		}
+	}
+	if !strings.Contains(q, "argMax(interval_sec, updated_at)") {
+		t.Error("the binding's interval must be the newest row's, as store.QueryDevices reads it")
+	}
+}
