@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 func sampleEvent() Event {
@@ -185,5 +187,109 @@ func TestSignatureFor_Stable(t *testing.T) {
 	s3 := SignatureFor(ts, "rule", "scope", "gk", "closed")
 	if s1 == s3 {
 		t.Errorf("signature should differ for different state")
+	}
+}
+
+// An escalation reads ESCALATED on Slack, names its state on Teams, and
+// is a PagerDuty trigger with the open's dedup_key, so it updates the
+// same incident; its signature differs from the open's.
+func TestFormatBody_Escalated(t *testing.T) {
+	ev := sampleEvent()
+	ev.State = "escalated"
+
+	body, _, err := FormatBody(Endpoint{Kind: "slack"}, ev)
+	if err != nil {
+		t.Fatalf("slack: %v", err)
+	}
+	var slack map[string]any
+	if err := json.Unmarshal(body, &slack); err != nil {
+		t.Fatalf("slack body is not valid json: %v", err)
+	}
+	if text, _ := slack["text"].(string); !strings.Contains(text, "ESCALATED") {
+		t.Errorf("slack text = %q, want it to say ESCALATED", text)
+	}
+
+	body, _, err = FormatBody(Endpoint{Kind: "teams"}, ev)
+	if err != nil {
+		t.Fatalf("teams: %v", err)
+	}
+	if !strings.Contains(string(body), "FlowScope alert · escalated") {
+		t.Errorf("teams body does not name the escalated state:\n%s", body)
+	}
+
+	open, _, err := FormatBody(Endpoint{Kind: "pagerduty", Secret: "k"}, sampleEvent())
+	if err != nil {
+		t.Fatalf("pagerduty open: %v", err)
+	}
+	body, _, err = FormatBody(Endpoint{Kind: "pagerduty", Secret: "k"}, ev)
+	if err != nil {
+		t.Fatalf("pagerduty escalated: %v", err)
+	}
+	var pdOpen, pd map[string]any
+	_ = json.Unmarshal(open, &pdOpen)
+	_ = json.Unmarshal(body, &pd)
+	if pd["event_action"] != "trigger" || pd["dedup_key"] != pdOpen["dedup_key"] {
+		t.Errorf("pagerduty escalated = action %v dedup %v, want trigger with the open's dedup %v",
+			pd["event_action"], pd["dedup_key"], pdOpen["dedup_key"])
+	}
+	if p, _ := pd["payload"].(map[string]any); p == nil || p["severity"] != "critical" {
+		t.Errorf("pagerduty escalated payload = %v, want severity critical", pd["payload"])
+	}
+
+	body, _, err = FormatBody(Endpoint{Kind: "http"}, ev)
+	if err != nil {
+		t.Fatalf("http: %v", err)
+	}
+	var got Event
+	if err := json.Unmarshal(body, &got); err != nil || got.State != "escalated" {
+		t.Errorf("http state = %q (err %v), want escalated", got.State, err)
+	}
+
+	ts := ev.Timestamp
+	if SignatureFor(ts, ev.RuleID, ev.Scope, ev.GroupKey, "opened") == SignatureFor(ts, ev.RuleID, ev.Scope, ev.GroupKey, "escalated") {
+		t.Errorf("escalated signature equals the opened one")
+	}
+}
+
+// Opens and escalations go where their severity passes the filter. A
+// close with the notified_severities label goes to every endpoint that
+// passes one of them, whatever its own (peak) severity; one without the
+// label is routed by its severity.
+func TestRoutes(t *testing.T) {
+	warnOnly := Endpoint{SeverityFilter: []string{"warning"}}
+	critOnly := Endpoint{SeverityFilter: []string{"critical"}}
+	infoOnly := Endpoint{SeverityFilter: []string{"info"}}
+	all := Endpoint{}
+	closeAt := func(sev, notified string) Event {
+		ev := Event{State: "closed", Severity: sev}
+		if notified != "" {
+			ev.Labels = map[string]string{store.LabelNotifiedSeverities: notified}
+		}
+		return ev
+	}
+	cases := []struct {
+		name string
+		ep   Endpoint
+		ev   Event
+		want bool
+	}{
+		{"opened warning to warning-only", warnOnly, Event{State: "opened", Severity: "warning"}, true},
+		{"escalated critical skips warning-only", warnOnly, Event{State: "escalated", Severity: "critical"}, false},
+		{"escalated critical to critical-only", critOnly, Event{State: "escalated", Severity: "critical"}, true},
+		{"peak close reaches warning-only that got the open", warnOnly, closeAt("critical", "warning,critical"), true},
+		{"peak close reaches critical-only that got the escalation", critOnly, closeAt("critical", "warning,critical"), true},
+		{"close skips an endpoint never notified", infoOnly, closeAt("critical", "warning,critical"), false},
+		{"close of a second rise skips critical-only", critOnly, closeAt("critical", "info,warning"), false},
+		{"unfiltered endpoint gets every close", all, closeAt("critical", "warning"), true},
+		{"close without label routed by severity", warnOnly, closeAt("warning", ""), true},
+		{"close without label routed by severity, miss", critOnly, closeAt("warning", ""), false},
+		{"label ignored on a non-close", warnOnly, Event{State: "opened", Severity: "critical", Labels: map[string]string{store.LabelNotifiedSeverities: "warning"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Routes(tc.ep, tc.ev); got != tc.want {
+				t.Errorf("Routes = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

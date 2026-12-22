@@ -79,6 +79,7 @@ func applyOverride(base Rule, o settings.AlertRuleSetting, hasOverride bool) Rul
 	case InterfaceOperStatusChange:
 		r.DebounceSeconds = paramInt(params, "debounce_seconds", r.DebounceSeconds)
 		r.LookbackHours = paramInt(params, "lookback_hours", r.LookbackHours)
+		r.MaxDownDays = paramInt(params, "max_down_days", r.MaxDownDays)
 		if o.Severity != "" {
 			return severityWrap{Rule: r, severity: o.Severity}
 		}
@@ -229,7 +230,7 @@ func describe(r Rule) map[string]any {
 	case HeavyTalker:
 		return map[string]any{"window_seconds": x.WindowSeconds, "bytes_threshold": x.BytesThreshold}
 	case InterfaceOperStatusChange:
-		return map[string]any{"debounce_seconds": x.DebounceSeconds, "lookback_hours": x.LookbackHours}
+		return x.DefaultParams()
 	case InterfaceUtilizationHigh:
 		return map[string]any{
 			"threshold_pct":     x.ThresholdPct,

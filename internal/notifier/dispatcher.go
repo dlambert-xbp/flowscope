@@ -186,9 +186,10 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	}
 }
 
-// dispatchOnce reads the cursor, pulls the next batch of opened/closed
-// events, fans out to each enabled webhook endpoint (see deliverAll),
-// and advances the cursor once the batch has been handed out.
+// dispatchOnce reads the cursor, pulls the next batch of opened,
+// escalated and closed events, fans out to each enabled webhook
+// endpoint (see deliverAll and Routes), and advances the cursor once
+// the batch has been handed out.
 // Idempotency lives in webhook_deliveries — a crash mid-batch means the
 // next dispatchOnce sees the same events but skips (signature, endpoint)
 // tuples already marked 'sent'.
@@ -291,7 +292,7 @@ func (d *Dispatcher) deliverAll(ctx context.Context, events []Event, endpoints [
 	defer wg.Wait()
 	for _, ev := range events {
 		for _, ep := range endpoints {
-			if !ep.SeverityAllowed(ev.Severity) || sent[ev.Signature+"|"+ep.ID] {
+			if !Routes(ep, ev) || sent[ev.Signature+"|"+ep.ID] {
 				continue
 			}
 			// Check first: with a slot free and ctx done, select would
@@ -485,10 +486,11 @@ func (d *Dispatcher) advanceCursor(ctx context.Context, from cursor, b batch) {
 	}
 }
 
-// batch is one tick's work: every opened/closed event of an alert from
-// the start of the cursor's second to the end of the second through,
-// oldest first. through counts anomalies' events too, which events
-// leaves out, so events can be empty with through past the cursor.
+// batch is one tick's work: every opened, escalated or closed event
+// of an alert from the start of the cursor's second to the end of the
+// second through, oldest first. through counts anomalies' events too,
+// which events leaves out, so events can be empty with through past
+// the cursor.
 type batch struct {
 	events  []Event
 	through time.Time
@@ -534,7 +536,7 @@ SELECT max(ts)
 FROM (
     SELECT ts
     FROM alert_events
-    WHERE ts >= ? AND state IN ('opened', 'closed')
+    WHERE ts >= ? AND state IN ('opened', 'escalated', 'closed')
     ORDER BY ts ASC
     LIMIT ?
 )`
@@ -550,7 +552,7 @@ FROM (
 	q := `
 SELECT ts, rule_id, severity, state, scope, group_key, title, body, runbook, labels
 FROM alert_events
-WHERE ts >= ? AND ts < ? AND state IN ('opened', 'closed')
+WHERE ts >= ? AND ts < ? AND state IN ('opened', 'escalated', 'closed')
   AND NOT ` + store.SQLAnomalyOwner(store.AlertOwnerExpr, "rule_id") + `
 ORDER BY ts ASC`
 	rows, err := d.conn.Query(ctx, q, from, through.Add(time.Second))
@@ -755,4 +757,25 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "…"
+}
+
+// Routes reports whether ev goes to ep. An opened or escalated event
+// goes where its severity passes the filter. A close goes to the
+// endpoints that were notified in its episode: those whose filter passes
+// any severity in its store.LabelNotifiedSeverities label, so a RESOLVED
+// reaches the endpoint that got the OPEN even though the close carries
+// the episode's peak severity. A close without the label is routed by
+// its severity.
+func Routes(ep Endpoint, ev Event) bool {
+	if ev.State == "closed" {
+		if notified, ok := ev.Labels[store.LabelNotifiedSeverities]; ok && notified != "" {
+			for _, s := range strings.Split(notified, ",") {
+				if ep.SeverityAllowed(strings.TrimSpace(s)) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return ep.SeverityAllowed(ev.Severity)
 }

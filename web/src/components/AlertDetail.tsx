@@ -360,18 +360,20 @@ function TimelineRow({ ev }: { ev: AlertEvent }) {
   const stateColor =
     ev.state === 'opened'
       ? 'text-warn'
-      : ev.state === 'closed'
-        ? 'text-ok'
-        : ev.state === 'acknowledged'
-          ? 'text-accent'
-          : 'text-faint'
+      : ev.state === 'escalated'
+        ? 'text-crit'
+        : ev.state === 'closed'
+          ? 'text-ok'
+          : ev.state === 'acknowledged'
+            ? 'text-accent'
+            : 'text-faint'
   return (
     <li className="px-6 py-3 border-b border-line last:border-b-0">
       <div className="flex items-baseline gap-3">
         <span
           className={`font-mono text-[10px] uppercase tracking-[0.18em] font-semibold ${stateColor}`}
         >
-          {ev.state}
+          {ev.state === 'escalated' ? `escalated to ${ev.severity}` : ev.state}
         </span>
         <span className="font-mono text-[11px] tabular text-dim">
           {fmt.clock(ev.ts)}

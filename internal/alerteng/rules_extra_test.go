@@ -67,8 +67,8 @@ func TestOperStatusDownQuery_Binds(t *testing.T) {
 	scope := ScopeSelector{Exporters: []string{"10.0.0.1", "10.0.0.2"}, IfIndex: []uint32{7, 3}}
 	frag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
 	q := operStatusDownQuery(frag)
-	// lookback, the scope, lookback again, debounce.
-	if got, want := strings.Count(q, "?"), 1+len(scopeArgs)+2; got != want {
+	// lookback, the scope, max_down_days, lookback again, debounce.
+	if got, want := strings.Count(q, "?"), 1+len(scopeArgs)+3; got != want {
 		t.Fatalf("placeholders = %d; want %d", got, want)
 	}
 	if !strings.Contains(q, "FROM device_snmp_interfaces_latest") {
@@ -443,4 +443,15 @@ type siteConn struct {
 
 func (c *siteConn) Query(context.Context, string, ...any) (driver.Rows, error) {
 	return &fixtureRows{rows: c.rows}, nil
+}
+
+func TestClampMaxDownDays(t *testing.T) {
+	for in, want := range map[int]int{-1: 7, 0: 7, 1: 1, 7: 7, 30: 30, 90: 90, 91: 90, 365: 90} {
+		if got := clampMaxDownDays(in); got != want {
+			t.Errorf("clampMaxDownDays(%d) = %d; want %d", in, got, want)
+		}
+	}
+	if got := (InterfaceOperStatusChange{}).DefaultParams()["max_down_days"]; got != 7 {
+		t.Errorf("DefaultParams max_down_days = %v; want 7", got)
+	}
 }

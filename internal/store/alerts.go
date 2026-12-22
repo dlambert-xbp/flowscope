@@ -166,6 +166,16 @@ const AlertStateCTE = `alert_state AS (
 // computes it.
 const AlertOwnerExpr = `if(instance_id = '', concat('seed_', rule_id), instance_id)`
 
+// LabelNotifiedSeverities is the label an engine close row carries: the
+// severities its episode was notified at (the opened row's and, if it
+// escalated, the escalated row's), comma-separated. The close row's own
+// severity is the episode's peak, which an endpoint may never have been
+// notified at; the notifier routes the close by this label instead, so
+// every endpoint that got the OPEN or the ESCALATED gets the RESOLVED,
+// and no other. A close without it (an operator's, or one written before
+// the label existed) is routed by its severity.
+const LabelNotifiedSeverities = "notified_severities"
+
 // Alert is the current state of one alert as AlertStateCTE derives it
 // from the append-only alert_events ledger. Fields match the JSON the
 // api returns to the React Alerts tab.

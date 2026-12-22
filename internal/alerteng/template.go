@@ -284,7 +284,7 @@ func BuiltinTemplates() []Template {
 	return []Template{
 		ExporterSilent{SilentSeconds: defaultExporterSilentSeconds, ActiveSeconds: defaultExporterActiveSeconds},
 		HeavyTalker{WindowSeconds: 300, BytesThreshold: DefaultHeavyTalkerBytes},
-		InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24},
+		InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24, MaxDownDays: defaultMaxDownDays},
 		InterfaceUtilizationHigh{ThresholdPct: 80, CriticalBumpPct: 15, WindowSeconds: 300},
 		InterfaceErrorsRate{WindowSeconds: 300, ErrorsPerMin: 10},
 		TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000},
