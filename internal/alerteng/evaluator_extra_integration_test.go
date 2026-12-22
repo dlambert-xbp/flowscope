@@ -582,7 +582,9 @@ func TestEvaluator_InterfaceErrorsRate_ThresholdOverride(t *testing.T) {
 //
 // The instants are in the past, further back than the flows TTL keeps,
 // so startBaselineCH removes the TTL from the test container's flows
-// table before anything is seeded.
+// table before anything is seeded. The rule still reads
+// flow_retention_days from app_settings, 7 when unset, and leaves out
+// the hour a week back at 7 (setFlowRetention changes it).
 var baselineMonday = time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC)
 
 // baselineWeekdaysBack are the days back from baselineMonday that are
@@ -731,7 +733,9 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 		pair(hourBack(now, 3, 0), 1_000_000_000),
 		// The last millisecond of Thursday's hour.
 		pair(hourBack(now, 4, time.Hour-time.Millisecond), 3_000_000_000),
-		// The other three weekdays, 2 GB each: mean (1+3+2+2+2)/5 = 2 GB.
+		// The other weekdays, 2 GB each: mean (1+3+2+2)/4 = 2 GB. The
+		// Monday a week back is outside the default 7-day retention and
+		// not read; at 2 GB it would not change the mean either.
 		pair(hourBack(now, 5, time.Minute), 2_000_000_000),
 		pair(hourBack(now, 6, time.Minute), 2_000_000_000),
 		pair(hourBack(now, 7, time.Minute), 2_000_000_000),
@@ -750,10 +754,21 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 		t.Fatalf("expected 1 violation, got %d: %+v", len(violations), violations)
 	}
 	if got := violations[0].Labels["baseline_bytes"]; got != "2000000000" {
-		t.Errorf("baseline_bytes = %s; want 2000000000 (the mean of the five weekday hours)", got)
+		t.Errorf("baseline_bytes = %s; want 2000000000 (the mean of the weekday hours)", got)
 	}
 	if got := violations[0].Labels["bytes_now"]; got != "10000000000" {
 		t.Errorf("bytes_now = %s; want 10000000000", got)
+	}
+}
+
+// setFlowRetention stores flow_retention_days as Settings → General
+// does. Unset, the rule reads the default 7.
+func setFlowRetention(ctx context.Context, t *testing.T, conn driver.Conn, days int) {
+	t.Helper()
+	if err := settings.New(conn, nil).AppSettings.Set(ctx, settings.AppSettingValue{
+		Name: "flow_retention_days", Value: days,
+	}, "test"); err != nil {
+		t.Fatalf("set flow_retention_days: %v", err)
 	}
 }
 
@@ -762,8 +777,16 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 // (default 5, one working week) has no baseline and must not fire,
 // however large the jump. Weekend days do not count towards it: every
 // pair here was also seen on Saturday and Sunday, so the 4-weekday pair
-// has six days, which the old 3-of-7 rule judged. An instance may ask
-// for fewer weekdays; min_baseline_days, the old parameter, is not read.
+// has six days, which the old 3-of-7 rule judged.
+//
+// Only hours wholly inside flow retention count. At the default 7 days
+// the Monday a week back is partly past the TTL, so it is never read,
+// even when its rows are there, and the minimum is capped to the 4
+// weekdays left: Tuesday to Friday, all required. At 8 days the week is
+// whole and all 5 are required.
+//
+// An instance may ask for fewer weekdays; min_baseline_days, the old
+// parameter, is not read.
 func TestEvaluator_TopTalkerBaselineAnomaly_NeedsWorkingWeek(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -780,6 +803,10 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NeedsWorkingWeek(t *testing.T) {
 	// Friday back to Tuesday: everything but the Monday a week ago.
 	seed("198.51.100.4", []int{3, 4, 5, 6})
 	seed("198.51.100.5", baselineWeekdaysBack)
+	// Tuesday to Friday at 1 GB, and a Monday a week ago so large that
+	// counting it would lift the baseline past 5 GB / 3.
+	seed("198.51.100.6", []int{3, 4, 5, 6})
+	rows = append(rows, baselinePairRows(now, "198.51.100.6", "203.0.113.9", 100_000_000_000, []int{7})...)
 	insertFlows(ctx, t, h.Conn, rows)
 
 	eval := func(params map[string]any) map[string]bool {
@@ -788,26 +815,43 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NeedsWorkingWeek(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Evaluate: %v", err)
 		}
+		for _, v := range violations {
+			if v.Labels["src_addr"] == "198.51.100.6" && v.Labels["baseline_bytes"] != "1000000000" {
+				t.Errorf("198.51.100.6 baseline_bytes = %s; want 1000000000 (the week-old Monday unread)", v.Labels["baseline_bytes"])
+			}
+		}
 		return baselineSrcs(violations)
 	}
+	want := func(name string, got map[string]bool, srcs ...string) {
+		t.Helper()
+		ok := len(got) == len(srcs)
+		for _, s := range srcs {
+			ok = ok && got[s]
+		}
+		if !ok {
+			t.Fatalf("%s: fired for %v; want %v", name, got, srcs)
+		}
+	}
 
-	// Default: only the pair with a full working week.
-	if got := eval(defaultBaselineRule.DefaultParams()); len(got) != 1 || !got["198.51.100.5"] {
-		t.Fatalf("default minimum: fired for %v; want only 198.51.100.5", got)
-	}
+	// Retention 7 (unset): judged on Tuesday to Friday.
+	want("7-day retention", eval(defaultBaselineRule.DefaultParams()), "198.51.100.4", "198.51.100.5", "198.51.100.6")
+
+	// Retention 8: the whole working week, and all of it required. The
+	// week-old Monday now counts, so .6 is judged against it and stays
+	// quiet.
+	setFlowRetention(ctx, t, h.Conn, 8)
+	want("8-day retention", eval(defaultBaselineRule.DefaultParams()), "198.51.100.5")
+
 	// An instance that asks for four weekdays judges the 4-day pair too.
-	if got := eval(map[string]any{
+	want("min_baseline_weekdays=4", eval(map[string]any{
 		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_weekdays": float64(4),
-	}); len(got) != 2 || !got["198.51.100.4"] || !got["198.51.100.5"] {
-		t.Fatalf("min_baseline_weekdays=4: fired for %v; want 198.51.100.4 and .5", got)
-	}
+	}), "198.51.100.4", "198.51.100.5")
+
 	// An instance saved with the old parameter keeps its value, unread:
 	// the minimum is still a working week.
-	if got := eval(map[string]any{
+	want("min_baseline_days=1", eval(map[string]any{
 		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_days": float64(1),
-	}); len(got) != 1 || !got["198.51.100.5"] {
-		t.Fatalf("min_baseline_days=1: fired for %v; want only 198.51.100.5 (it is not read)", got)
-	}
+	}), "198.51.100.5")
 }
 
 // TestEvaluator_TopTalkerBaselineAnomaly_MondayNotJudgedOnWeekend: a
@@ -844,8 +888,10 @@ func TestEvaluator_TopTalkerBaselineAnomaly_MondayNotJudgedOnWeekend(t *testing.
 
 // TestEvaluator_TopTalkerBaselineAnomaly_WeekendJudgedOnWeekend: on a
 // Sunday the baseline is Saturday and the Sunday before, not the busy
-// weekdays between them, and a pair needs both (min_baseline_weekend_days,
-// default 2) unless an instance asks for fewer.
+// weekdays between them. At the default 7-day retention the Sunday a
+// week back is out of reach, so Saturday alone is the baseline; with 8
+// days a pair needs both (min_baseline_weekend_days, default 2) unless
+// an instance asks for fewer.
 func TestEvaluator_TopTalkerBaselineAnomaly_WeekendJudgedOnWeekend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -861,30 +907,40 @@ func TestEvaluator_TopTalkerBaselineAnomaly_WeekendJudgedOnWeekend(t *testing.T)
 	rows = append(rows, currentRow(now, "198.51.100.1", "203.0.113.9", 4_000_000_000))
 	rows = append(rows, baselinePairRows(now, "198.51.100.1", "203.0.113.9", 1_000_000_000, []int{1, 7})...)
 	rows = append(rows, baselinePairRows(now, "198.51.100.1", "203.0.113.9", 10_000_000_000, weekdays)...)
-	// Saturday only, plus the weekdays: one weekend day is no baseline.
+	// Saturday only, plus the weekdays.
 	rows = append(rows, currentRow(now, "198.51.100.2", "203.0.113.9", 4_000_000_000))
 	rows = append(rows, baselinePairRows(now, "198.51.100.2", "203.0.113.9", 1_000_000_000, []int{1})...)
 	rows = append(rows, baselinePairRows(now, "198.51.100.2", "203.0.113.9", 10_000_000_000, weekdays)...)
 	insertFlows(ctx, t, h.Conn, rows)
 
-	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
-	}
-	if len(violations) != 1 || violations[0].Labels["src_addr"] != "198.51.100.1" {
-		t.Fatalf("fired for %v; want only 198.51.100.1", baselineSrcs(violations))
-	}
-	if got := violations[0].Labels["baseline_bytes"]; got != "1000000000" {
-		t.Errorf("baseline_bytes = %s; want 1000000000 (the weekend days only)", got)
+	eval := func(params map[string]any) []Violation {
+		t.Helper()
+		violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, params, now)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		for _, v := range violations {
+			if got := v.Labels["baseline_bytes"]; got != "1000000000" {
+				t.Errorf("%s baseline_bytes = %s; want 1000000000 (the weekend days only)", v.Labels["src_addr"], got)
+			}
+		}
+		return violations
 	}
 
-	violations, err = defaultBaselineRule.evaluateAt(ctx, h.Conn, map[string]any{
-		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_weekend_days": float64(1),
-	}, now)
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
+	// Retention 7 (unset): Saturday is the one weekend day in reach,
+	// and both pairs have it.
+	if got := baselineSrcs(eval(defaultBaselineRule.DefaultParams())); len(got) != 2 {
+		t.Fatalf("7-day retention: fired for %v; want both pairs", got)
 	}
-	if got := baselineSrcs(violations); len(got) != 2 {
+
+	// Retention 8: both weekend days, both required.
+	setFlowRetention(ctx, t, h.Conn, 8)
+	if got := baselineSrcs(eval(defaultBaselineRule.DefaultParams())); len(got) != 1 || !got["198.51.100.1"] {
+		t.Fatalf("8-day retention: fired for %v; want only 198.51.100.1", got)
+	}
+	if got := baselineSrcs(eval(map[string]any{
+		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_weekend_days": float64(1),
+	})); len(got) != 2 {
 		t.Fatalf("min_baseline_weekend_days=1: fired for %v; want both pairs", got)
 	}
 }

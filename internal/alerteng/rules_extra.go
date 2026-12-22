@@ -486,12 +486,15 @@ func buildErrorsRateViolation(
 // Monday morning is not judged against a baseline that Saturday and
 // Sunday dragged down, nor a Sunday against working days. Days and
 // hours are the site's (Settings → General → timezone, see
-// siteLocation); baselineWindows picks the hours.
+// readBaselineSite); baselineWindows picks the hours, and only those
+// wholly inside flow retention are read (retainedBaselineWindows).
 //
 // The baseline looks back 7 calendar days, which always holds exactly 5
 // weekdays and 2 weekend days. A pair is judged only once it was seen
 // at this hour on MinBaselineWeekdays of the 5 (default 5: one working
-// week) or MinBaselineWeekendDays of the 2 (default 2). Until then it
+// week) or MinBaselineWeekendDays of the 2 (default 2), each capped to
+// the hours inside flow retention: at the default 7 days the week-old
+// hour is out of reach, so it is 4 weekdays or 1 weekend day. Until then it
 // has no baseline, however large it is: a pair seen on one earlier day
 // would alert whenever it moved more the next time. MinBaselineBytes
 // guards against the "everything looks anomalous because the baseline
@@ -548,6 +551,9 @@ func (TopTalkerBaselineAnomaly) Runbook() string {
 		"a weekend hour, in the site timezone (Settings → General). A pair is judged only once it " +
 		"was seen at this hour on min_baseline_weekdays of the 5 previous weekdays (default 5, one " +
 		"working week) or min_baseline_weekend_days of the 2 previous weekend days (default 2). " +
+		"Only hours wholly inside flow retention count, and the minimums are capped to them: a " +
+		"full working week needs flow retention of 8 days or more; at 7 days the oldest weekday " +
+		"is out of reach and the rule judges on 4 (and on 1 weekend day). " +
 		"Investigate the destination — could be a backup window shifting, replication topology " +
 		"change, or data exfiltration. Tune min_baseline_bytes upward if quiet exporters dominate " +
 		"the anomaly list."
@@ -590,21 +596,25 @@ func (r TopTalkerBaselineAnomaly) evaluateAt(ctx context.Context, conn driver.Co
 	if minBaseline == 0 {
 		minBaseline = 1_000_000_000 // 1 GB
 	}
-	loc, err := siteLocation(ctx, conn)
+	site, err := readBaselineSite(ctx, conn)
 	if err != nil {
 		return nil, fmt.Errorf("top_talker_baseline_anomaly: %w", err)
 	}
-	current, baseline, weekend := baselineWindows(now, loc)
+	current, baseline, weekend := baselineWindows(now, site.loc)
+	baseline = retainedBaselineWindows(baseline, now, site.retentionDays)
 	minDays := clampBaselineMin(paramInt(params, "min_baseline_weekdays", r.MinBaselineWeekdays), defaultMinBaselineWeekdays)
 	if weekend {
 		minDays = clampBaselineMin(paramInt(params, "min_baseline_weekend_days", r.MinBaselineWeekendDays), defaultMinBaselineWeekendDays)
 	}
-	if len(baseline) < minDays {
-		// Only when a baseline day did not have this hour (the hour a
-		// daylight-saving change skipped): no pair can reach the
-		// minimum, so there is nothing to ask.
+	if len(baseline) == 0 {
+		// No baseline hour is inside flow retention (retention of a day
+		// or two) or existed (a daylight-saving gap): nothing to judge.
 		return nil, nil
 	}
+	// The minimum is capped to the hours there are: at the default
+	// 7-day retention the week-old hour is out of reach, and a weekday
+	// is judged on its 4 previous weekdays, all of them required.
+	minDays = capBaselineMin(minDays, len(baseline))
 	// Compare the current hour's per-pair bytes with the average bytes
 	// per (src,dst) in the baseline hours. Restricting to the same hour
 	// captures diurnal patterns (e.g. nightly backups) and to the same

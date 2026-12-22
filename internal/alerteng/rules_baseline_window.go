@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // baselineLookbackDays is how far back top_talker_baseline_anomaly
@@ -16,17 +18,13 @@ import (
 // weekdays and 2 weekend days before any day, so it is one working week
 // and one weekend; the hour exactly 7 days back is always one of them.
 //
-// Flows are kept flow_retention_days (default 7, store.RetentionTargets),
-// so on the default the hour a week back is the oldest data there is:
-// its rows are deleted as they pass 7 days old, at ClickHouse's
-// background TTL merges. That day's hour can then count with part of
-// its traffic (a lower baseline, by at most that part of one day in
-// five, or one in two at the weekend) or, once all of it is gone, not
-// at all, and a pair whose minimum needs every day of its type is not
-// judged until the hour comes round again. Retention of 8 days or more
-// keeps it whole. Retention under 7 days leaves the minimums out of
-// reach for the days it cuts off, and the rule silent for those pairs;
-// the minimums can be lowered to match.
+// Only hours wholly inside flow retention are read
+// (retainedBaselineWindows): flows are kept flow_retention_days (default
+// 7, store.RetentionTargets), and at 7 days the hour a week back is
+// always partly past the TTL, so it is left out. A full working week (5
+// weekdays) and both weekend days need retention of 8 days or more; at 7
+// a weekday is judged on its 4 previous weekdays and a weekend day on
+// the 1 previous weekend day, the minimums capped to what is there.
 const baselineLookbackDays = 7
 
 // baselineWindow is one hour the baseline rule reads: from start for
@@ -78,44 +76,102 @@ func baselineWindows(now time.Time, loc *time.Location) (current baselineWindow,
 	return baselineWindow{start: start}, baseline, weekend
 }
 
+// retainedBaselineWindows is windows without those that are not wholly
+// inside flow retention: a window starting before now − retentionDays
+// days holds rows the flows TTL (toDateTime(observed) + INTERVAL n DAY,
+// days of 24 hours in UTC) has expired, deleted or not yet, so its
+// traffic would be part of an hour. At the default 7 days that is
+// always the hour exactly a week back.
+func retainedBaselineWindows(windows []baselineWindow, now time.Time, retentionDays int) []baselineWindow {
+	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	out := windows[:0:0]
+	for _, w := range windows {
+		if !w.start.Before(cutoff) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // siteTimezoneKey is the app_settings name of the site's timezone,
 // chosen in Settings → General: the zone every time on screen is shown
 // in (web/src/lib/time.ts), UTC when unset.
 const siteTimezoneKey = "timezone"
 
-// siteLocation returns the site's timezone from app_settings, UTC when
-// it is unset. A name this binary does not know is logged and read as
-// UTC, which is also what the SPA does with a name the browser does not
-// know. cmd/alert embeds the zone database (time/tzdata), so what is
-// known does not depend on the image.
-func siteLocation(ctx context.Context, conn driver.Conn) (*time.Location, error) {
-	rows, err := conn.Query(ctx, `SELECT value_json FROM app_settings FINAL WHERE name = ?`, siteTimezoneKey)
+// baselineSite is what the baseline rule reads from app_settings.
+type baselineSite struct {
+	loc           *time.Location
+	retentionDays int
+}
+
+// flowsRetention is the flows entry of store.RetentionTargets: the
+// setting that holds flow retention and its default.
+func flowsRetention() store.RetentionTarget {
+	for _, t := range store.RetentionTargets {
+		if t.Table == "flows" {
+			return t
+		}
+	}
+	return store.RetentionTarget{Table: "flows", TSColumn: "observed", SettingKey: "flow_retention_days", DefaultDays: 7}
+}
+
+// readBaselineSite reads the site's timezone and flow retention from
+// app_settings in one query.
+//
+// The timezone is UTC when unset. A name this binary does not know is
+// logged and read as UTC, which is also what the SPA does with a name
+// the browser does not know. cmd/alert embeds the zone database
+// (time/tzdata), so what is known does not depend on the image.
+//
+// Retention is read as cmd/init reads it to set the flows TTL
+// (store.ParseRetentionDaysJSON, the target's default when unset or
+// unreadable), so the rule and the table agree once init has run.
+func readBaselineSite(ctx context.Context, conn driver.Conn) (baselineSite, error) {
+	ret := flowsRetention()
+	site := baselineSite{loc: time.UTC, retentionDays: ret.DefaultDays}
+	rows, err := conn.Query(ctx, `SELECT name, value_json FROM app_settings FINAL WHERE name IN (?, ?)`,
+		siteTimezoneKey, ret.SettingKey)
 	if err != nil {
-		return nil, fmt.Errorf("read site timezone: %w", err)
+		return site, fmt.Errorf("read site settings: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var raw string
-	if rows.Next() {
-		if err := rows.Scan(&raw); err != nil {
-			return nil, fmt.Errorf("read site timezone: %w", err)
+	var tzRaw string
+	for rows.Next() {
+		var name, raw string
+		if err := rows.Scan(&name, &raw); err != nil {
+			return site, fmt.Errorf("read site settings: %w", err)
+		}
+		switch name {
+		case siteTimezoneKey:
+			tzRaw = raw
+		case ret.SettingKey:
+			site.retentionDays = store.ParseRetentionDaysJSON(raw, ret.DefaultDays)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read site timezone: %w", err)
+		return site, fmt.Errorf("read site settings: %w", err)
 	}
-	name := raw
+	name := tzRaw
 	var s string
-	if json.Unmarshal([]byte(raw), &s) == nil {
+	if json.Unmarshal([]byte(tzRaw), &s) == nil {
 		name = s
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return time.UTC, nil
+		return site, nil
 	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
 		slog.Warn("alerteng: unknown site timezone; the baseline rule uses UTC", "timezone", name, "err", err)
-		return time.UTC, nil
+		return site, nil
 	}
-	return loc, nil
+	site.loc = loc
+	return site, nil
+}
+
+// capBaselineMin is a configured minimum held to the baseline hours
+// actually available for this hour (after retention and DST), and never
+// below 1. With none available the rule does not evaluate at all.
+func capBaselineMin(configured, available int) int {
+	return max(1, min(configured, available))
 }

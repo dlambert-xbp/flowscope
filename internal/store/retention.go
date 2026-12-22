@@ -145,3 +145,13 @@ func parseDaysJSON(raw string, def int) (int, error) {
 	}
 	return n, nil
 }
+
+// ParseRetentionDaysJSON is a retention setting's value_json as a day
+// count, def when it is missing or not a positive number: what
+// ReadRetentionDays and so cmd/init apply as the table TTL. Readers that
+// fetch the row themselves (the baseline anomaly rule reads it with
+// the site timezone) use it so they agree with the TTL.
+func ParseRetentionDaysJSON(raw string, def int) int {
+	n, _ := parseDaysJSON(raw, def)
+	return n
+}

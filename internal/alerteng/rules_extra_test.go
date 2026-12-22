@@ -1,10 +1,13 @@
 package alerteng
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
@@ -304,4 +307,93 @@ func TestBaselineAnomalyQuery_Binds(t *testing.T) {
 	if strings.Contains(q, "now()") || strings.Contains(q, "toHour") {
 		t.Error("query still reads the ClickHouse clock or its zone")
 	}
+}
+
+// Only baseline hours wholly inside flow retention are kept, and the
+// minimum is capped to what is left. At the default 7 days the hour a
+// week back is always partly past the TTL: a Monday keeps Tue–Fri and
+// needs those 4, a Sunday keeps Saturday and needs it. 8 days keeps
+// every hour and the full 5 / 2.
+func TestRetainedBaselineWindows(t *testing.T) {
+	daysBack := func(ws []baselineWindow) []int {
+		var out []int
+		for _, w := range ws {
+			out = append(out, w.daysBack)
+		}
+		return out
+	}
+	cases := []struct {
+		name      string
+		now       time.Time
+		retention int
+		want      []int
+		minDays   int // the default minimum, capped
+	}{
+		{"monday 7d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 7, []int{3, 4, 5, 6}, 4},
+		{"monday 8d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 8, []int{3, 4, 5, 6, 7}, 5},
+		// On the hour exactly, the week-old hour starts at the cutoff and
+		// holds nothing expired.
+		{"monday 7d on the hour", time.Date(2025, 6, 2, 10, 0, 0, 0, time.UTC), 7, []int{3, 4, 5, 6, 7}, 5},
+		{"monday 4d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 4, []int{3}, 1},
+		{"monday 2d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 2, nil, 0},
+		{"sunday 7d", time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC), 7, []int{1}, 1},
+		{"sunday 30d", time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC), 30, []int{1, 7}, 2},
+	}
+	for _, tc := range cases {
+		_, base, weekend := baselineWindows(tc.now, time.UTC)
+		kept := retainedBaselineWindows(base, tc.now, tc.retention)
+		if got := daysBack(kept); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: kept %v, want %v", tc.name, got, tc.want)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		def := defaultMinBaselineWeekdays
+		if weekend {
+			def = defaultMinBaselineWeekendDays
+		}
+		if got := capBaselineMin(def, len(kept)); got != tc.minDays {
+			t.Errorf("%s: minimum %d, want %d", tc.name, got, tc.minDays)
+		}
+	}
+	// A lower configured minimum stays; the cap never goes below 1.
+	if got := capBaselineMin(2, 4); got != 2 {
+		t.Errorf("capBaselineMin(2, 4) = %d, want 2", got)
+	}
+	if got := capBaselineMin(5, 0); got != 1 {
+		t.Errorf("capBaselineMin(5, 0) = %d, want 1", got)
+	}
+}
+
+// readBaselineSite reads the timezone and flow retention in one query,
+// with UTC and the flows target's default when they are unset or junk.
+func TestReadBaselineSite(t *testing.T) {
+	read := func(rows [][]any) baselineSite {
+		t.Helper()
+		site, err := readBaselineSite(context.Background(), &siteConn{rows: rows})
+		if err != nil {
+			t.Fatalf("readBaselineSite: %v", err)
+		}
+		return site
+	}
+	if s := read(nil); s.loc != time.UTC || s.retentionDays != 7 {
+		t.Errorf("unset: %v / %d, want UTC / 7", s.loc, s.retentionDays)
+	}
+	s := read([][]any{{"timezone", `"America/New_York"`}, {"flow_retention_days", `30`}})
+	if s.loc.String() != "America/New_York" || s.retentionDays != 30 {
+		t.Errorf("set: %v / %d, want America/New_York / 30", s.loc, s.retentionDays)
+	}
+	if s := read([][]any{{"timezone", `"Mars/Olympus"`}, {"flow_retention_days", `"junk"`}}); s.loc != time.UTC || s.retentionDays != 7 {
+		t.Errorf("junk: %v / %d, want UTC / 7", s.loc, s.retentionDays)
+	}
+}
+
+// siteConn answers readBaselineSite's query from rows (name, value_json).
+type siteConn struct {
+	driver.Conn
+	rows [][]any
+}
+
+func (c *siteConn) Query(context.Context, string, ...any) (driver.Rows, error) {
+	return &fixtureRows{rows: c.rows}, nil
 }
