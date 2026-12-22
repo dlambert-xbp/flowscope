@@ -588,7 +588,7 @@ const BADGE_TONE: Record<SourceKind, string> = {
   sflow: 'bg-ok-wash text-ok border-ok/40',
   gnmi: 'bg-ok-wash text-ok border-ok/40',
   // NetFlow and IPFIX are flow-derived estimates: each has its own hue
-  // (yellow, pink) so the two tell apart, and neither is a state colour.
+  // (yellow, the chart blue) so the two tell apart, and neither is a state colour.
   netflow: 'bg-src-netflow-wash text-src-netflow border-src-netflow/40',
   ipfix: 'bg-src-ipfix-wash text-src-ipfix border-src-ipfix/40',
 }
