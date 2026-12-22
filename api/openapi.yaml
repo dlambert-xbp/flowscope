@@ -4320,6 +4320,8 @@ components:
           format: date-time
         state:
           type: string
+          enum: [opened, heartbeat, escalated, acknowledged, closed]
+          description: 'escalated is written once per episode, when an open alert first rises above the severity it opened at; it carries the new severity and is notified. Any other severity change is a heartbeat carrying the new severity. An engine close carries the episode''s peak severity and, in labels.notified_severities, the severities the episode was notified at.'
         severity:
           type: string
         title:

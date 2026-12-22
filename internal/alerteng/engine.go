@@ -9,9 +9,16 @@
 // window, and, while it stays open, a 'heartbeat' at most every
 // heartbeatEvery as evidence the condition still holds.
 //
+// A severity change on an open alert is written at once. The first rise
+// above the severity the episode opened at is an 'escalated' row, which
+// is notified; every other change is a heartbeat with the new severity,
+// which is not. The close carries the episode's peak severity and the
+// severities it was notified at (store.LabelNotifiedSeverities).
+//
 // An alert's state comes from its transition rows (opened, acknowledged,
-// closed; see store.AlertStateCTE). Heartbeats never change it, so an
-// operator's ack sticks until the engine closes the alert. An
+// closed; see store.AlertStateCTE). Heartbeats and escalated rows never
+// change it, so an operator's ack sticks until the engine closes the
+// alert (an escalation is still notified). An
 // operator's manual close is honored: the engine writes nothing more
 // for that alert while its condition holds, and once it has cleared, a
 // new violation opens a new episode (and a new notification).
@@ -57,7 +64,34 @@ const (
 	StateHeartbeat    = "heartbeat"
 	StateClosed       = "closed"
 	StateAcknowledged = "acknowledged"
+	// StateEscalated is written when an open alert's severity first
+	// rises above the severity it opened at, and only then in an episode
+	// (see evaluate). It carries the new severity and is notified. Later
+	// severity changes in the episode are heartbeats, not notified.
+	StateEscalated = "escalated"
 )
+
+// severityRank orders severities: info < warning < critical. An unknown
+// severity ranks below all three.
+func severityRank(s string) int {
+	switch s {
+	case SeverityInfo:
+		return 1
+	case SeverityWarning:
+		return 2
+	case SeverityCritical:
+		return 3
+	}
+	return 0
+}
+
+// higherSeverity returns the higher of a and b (a when they rank equal).
+func higherSeverity(a, b string) string {
+	if severityRank(b) > severityRank(a) {
+		return b
+	}
+	return a
+}
 
 // Violation is what a Rule returns: one row per current breach. The
 // engine builds (owner, scope, group_key) keys from these values.
@@ -194,10 +228,19 @@ type Engine struct {
 type openAlert struct {
 	ruleID     string // template id, written on every row (close rows included)
 	instanceID string // instance_id written on its rows; '' for legacy rules
-	severity   string
-	openedAt   time.Time
-	lastActive time.Time // last tick the condition was seen violating
-	// lastWritten is the ts of the newest opened or heartbeat row that
+	severity   string // current severity: the newest engine row's
+	// openSeverity is the severity of the episode's opened row, escalated
+	// the severity of its escalated row ("" while it has none: there is
+	// at most one per episode), and peak the highest severity the episode
+	// has had. The close row carries peak and the severities that were
+	// notified (closeSeverity, closeLabels). Bootstrap restores them from
+	// the ledger (restoreEpisodeSeverities).
+	openSeverity string
+	escalated    string
+	peak         string
+	openedAt     time.Time
+	lastActive   time.Time // last tick the condition was seen violating
+	// lastWritten is the ts of the newest opened, escalated or heartbeat row that
 	// landed; the next heartbeat is due heartbeatEvery after it.
 	lastWritten time.Time
 	clearedAt   time.Time // zero while violating; set to now() on first clear tick
@@ -401,6 +444,68 @@ type pendingWrite struct {
 	commit func(ts time.Time)
 }
 
+// severityChange is the row written as soon as an open alert's severity
+// changes. It is an escalated row, which is notified, when the new
+// severity is above both the current one and the one the episode opened
+// at and the episode has not escalated yet; any other change (a second
+// rise, a fall, a rise back to where it opened) is a heartbeat carrying
+// the new severity, which updates the Alerts tab without a notification.
+// The change is applied to memory once the row lands.
+func (e *Engine) severityChange(key string, existing openAlert, severity, ruleID, instanceID, runbook string, v Violation) pendingWrite {
+	state := StateHeartbeat
+	if existing.escalated == "" &&
+		severityRank(severity) > severityRank(existing.severity) &&
+		severityRank(severity) > severityRank(existing.openSeverity) {
+		state = StateEscalated
+	}
+	from := existing.severity
+	return pendingWrite{
+		row: alertRow{
+			ruleID: ruleID, instanceID: instanceID,
+			severity: severity, state: state,
+			scope: v.Scope, groupKey: v.GroupKey, title: v.Title, body: v.Body, runbook: runbook,
+			labels: v.Labels,
+		},
+		commit: func(ts time.Time) {
+			oa, ok := e.open[key]
+			if !ok {
+				return
+			}
+			oa.severity = severity
+			oa.peak = higherSeverity(oa.peak, severity)
+			if state == StateEscalated {
+				oa.escalated = severity
+			}
+			oa.lastWritten = ts
+			e.open[key] = oa
+			slog.Info("alerteng: severity changed",
+				"rule", oa.ruleID, "instance", oa.instanceID, "scope", v.Scope,
+				"from", from, "to", severity, "notified", state == StateEscalated)
+		},
+	}
+}
+
+// closeSeverity is the severity of an engine close row: the episode's
+// peak, or its current severity when the peak is unknown.
+func (oa openAlert) closeSeverity() string {
+	return higherSeverity(oa.severity, oa.peak)
+}
+
+// closeLabels are the labels of an engine close row: the severities the
+// episode was notified at (store.LabelNotifiedSeverities), or none when
+// the open severity is unknown, so the dispatcher routes by the row's
+// severity as it does an operator's close.
+func (oa openAlert) closeLabels() map[string]string {
+	if oa.openSeverity == "" {
+		return nil
+	}
+	notified := oa.openSeverity
+	if oa.escalated != "" && oa.escalated != oa.openSeverity {
+		notified += "," + oa.escalated
+	}
+	return map[string]string{store.LabelNotifiedSeverities: notified}
+}
+
 // evaluate runs every Rule once and reconciles open state.
 //
 // Alerts are keyed by (owner, scope, group_key), owner being the
@@ -496,6 +601,14 @@ func (e *Engine) evaluate(ctx context.Context) {
 				existing.lastActive = now
 				existing.clearedAt = time.Time{}
 				e.open[key] = existing
+				severity := v.Severity
+				if severity == "" {
+					severity = r.Severity()
+				}
+				if severity != existing.severity {
+					writes = append(writes, e.severityChange(key, existing, severity, ruleID, instanceID, r.Runbook(), v))
+					continue
+				}
 				if now.Sub(existing.lastWritten) < heartbeatEvery {
 					continue
 				}
@@ -525,6 +638,7 @@ func (e *Engine) evaluate(ctx context.Context) {
 			}
 			oa := openAlert{
 				ruleID: ruleID, instanceID: instanceID, severity: severity,
+				openSeverity: severity, peak: severity,
 				lastActive: now, // openedAt and lastWritten: the row's ts, set on commit
 			}
 			scope, title := v.Scope, v.Title
@@ -570,10 +684,11 @@ func (e *Engine) evaluate(ctx context.Context) {
 		writes = append(writes, pendingWrite{
 			row: alertRow{
 				ruleID: oa.ruleID, instanceID: oa.instanceID,
-				severity: oa.severity, state: StateClosed,
+				severity: oa.closeSeverity(), state: StateClosed,
 				scope: scope, groupKey: groupKey,
-				title: "auto-closed: condition cleared",
-				body:  "condition cleared at evaluation tick",
+				title:  "auto-closed: condition cleared",
+				body:   "condition cleared at evaluation tick",
+				labels: oa.closeLabels(),
 			},
 			commit: func(time.Time) {
 				delete(e.open, key)
@@ -839,9 +954,87 @@ WHERE state IN ('opened', 'acknowledged') OR (state = 'closed' AND actor != 'eng
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("alerteng: bootstrap read: %w", err)
 	}
+	if err := e.restoreEpisodeSeverities(ctx, open); err != nil {
+		return err
+	}
 	e.open, e.suppressed = open, suppressed
 	if len(open) > 0 || len(suppressed) > 0 {
 		slog.Info("alerteng: bootstrap restored alerts", "open", len(open), "closed_by_operator", len(suppressed))
+	}
+	return nil
+}
+
+// episodeSeveritiesQuery reads, per key, the severities of the current
+// episode from the raw ledger: the severity of its newest opened row,
+// the severity of the first escalated row since then (empty when none),
+// and every severity an engine row has carried since then. The bound is
+// the oldest open alert's openedAt, as epoch milliseconds.
+const episodeSeveritiesQuery = `
+SELECT b_owner, scope, group_key, b_open_sev,
+       tupleElement(arraySort(arrayFilter(x -> tupleElement(x, 1) >= b_open_ts, b_escs))[1], 2) AS b_escalated,
+       arrayDistinct(arrayMap(x -> tupleElement(x, 2), arrayFilter(x -> tupleElement(x, 1) >= b_open_ts, b_sevs))) AS b_seen
+FROM (
+    SELECT
+        ` + store.AlertOwnerExpr + `                                  AS b_owner,
+        scope,
+        group_key,
+        maxIf(ts, state = 'opened')                                  AS b_open_ts,
+        argMaxIf(toString(severity), ts, state = 'opened')           AS b_open_sev,
+        groupArrayIf((ts, toString(severity)), state = 'escalated')  AS b_escs,
+        groupArray((ts, toString(severity)))                         AS b_sevs
+    FROM alert_events
+    WHERE ts >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')
+      AND actor = 'engine'
+      AND state IN ('opened', 'escalated', 'heartbeat')
+    GROUP BY b_owner, scope, group_key
+)`
+
+// restoreEpisodeSeverities fills openSeverity, escalated and peak of the
+// alerts in open from the raw ledger (not the aggregate, which does not
+// keep them), so a new leader neither notifies an escalation the last
+// one already did nor routes the close differently. An alert the read
+// finds nothing for keeps openSeverity and escalated empty: it can then
+// escalate once more, and its close is routed by its severity. Callers
+// hold e.mu.
+func (e *Engine) restoreEpisodeSeverities(ctx context.Context, open map[string]openAlert) error {
+	if len(open) == 0 {
+		return nil
+	}
+	var from time.Time
+	for _, oa := range open {
+		if from.IsZero() || oa.openedAt.Before(from) {
+			from = oa.openedAt
+		}
+	}
+	qctx, cancel := context.WithTimeout(ctx, ledgerTimeout)
+	defer cancel()
+	rows, err := e.conn.Query(qctx, episodeSeveritiesQuery, from.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("alerteng: bootstrap episode severities: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			owner, scope, groupKey, openSev, escalated string
+			seen                                       []string
+		)
+		if err := rows.Scan(&owner, &scope, &groupKey, &openSev, &escalated, &seen); err != nil {
+			return fmt.Errorf("alerteng: bootstrap episode severities scan: %w", err)
+		}
+		key := alertKey(owner, scope, groupKey)
+		oa, ok := open[key]
+		if !ok {
+			continue
+		}
+		oa.openSeverity, oa.escalated = openSev, escalated
+		oa.peak = oa.severity
+		for _, s := range seen {
+			oa.peak = higherSeverity(oa.peak, s)
+		}
+		open[key] = oa
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("alerteng: bootstrap episode severities read: %w", err)
 	}
 	return nil
 }

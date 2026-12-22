@@ -1,8 +1,8 @@
 // Package notifier implements the FlowScope webhook dispatcher.
 //
-// The dispatcher polls alert_events for new opened / closed
-// transitions, joins each event against the enabled webhook
-// endpoints, applies the per-endpoint severity_filter, and POSTs a
+// The dispatcher polls alert_events for new opened, escalated and
+// closed transitions, joins each event against the enabled webhook
+// endpoints, applies the per-endpoint severity_filter (see Routes), and POSTs a
 // kind-appropriate body (Slack Block Kit, Teams MessageCard,
 // PagerDuty Events API v2, or raw JSON) with bounded exponential
 // retry. Permanent failures land in audit_events so an operator can
@@ -37,7 +37,7 @@ type Event struct {
 	Timestamp time.Time         `json:"ts"`
 	RuleID    string            `json:"rule_id"`
 	Severity  string            `json:"severity"`
-	State     string            `json:"state"` // 'opened' | 'closed'
+	State     string            `json:"state"` // 'opened' | 'escalated' | 'closed'
 	Scope     string            `json:"scope"`
 	GroupKey  string            `json:"group_key"`
 	Title     string            `json:"title"`
@@ -337,6 +337,8 @@ func stateVerb(s string) string {
 	switch strings.ToLower(s) {
 	case "opened":
 		return "OPEN"
+	case "escalated":
+		return "ESCALATED"
 	case "closed":
 		return "RESOLVED"
 	case "acknowledged":

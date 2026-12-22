@@ -566,10 +566,13 @@ export type AlertSummary = {
 // AlertEvent is one row from the append-only alert_events ledger,
 // as returned by /api/alerts/{id}.timeline. The detail modal
 // renders these chronologically. Heartbeats are samples; opened /
-// acknowledged / closed are state transitions worth highlighting.
+// escalated / acknowledged / closed are state transitions worth
+// highlighting. escalated is written once per episode, when an open
+// alert first rises above the severity it opened at, and is notified;
+// any other severity change is a heartbeat with the new severity.
 export type AlertEvent = {
   ts: string
-  state: 'opened' | 'heartbeat' | 'closed' | 'acknowledged'
+  state: 'opened' | 'heartbeat' | 'escalated' | 'closed' | 'acknowledged'
   severity: 'critical' | 'warning' | 'info'
   title: string
   body: string

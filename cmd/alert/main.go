@@ -6,7 +6,7 @@
 // and to honor operator closes.
 //
 // In the same process the webhook dispatcher polls alert_events for
-// opened / closed transitions and fans out to enabled
+// opened, escalated and closed transitions and fans out to enabled
 // webhook_endpoints (Slack / Teams / PagerDuty / HTTP). Co-locating
 // the dispatcher with the engine keeps the deploy footprint at one
 // binary.
