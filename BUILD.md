@@ -190,7 +190,7 @@ The two static design mocks in [`mock/`](mock/) are historical — they were the
 
 - **`cmd/gnmi`** — streaming-telemetry ingest (Phase 3 in [VISION.md](VISION.md)). Neither `cmd/gnmi/` nor `internal/gnmix/` is in the tree.
 - **Generated TypeScript client** — [api/openapi.yaml](api/openapi.yaml) exists and `TestOpenAPIContract` checks it against the routes in `cmd/api`, but a `make gen-client` target does not exist (issue #80); the TS client in [web/src/api.ts](web/src/api.ts) is hand-written. The [Makefile](Makefile) has two targets, `help` and `bootstrap-secrets`.
-- **`WS /api/stream`** — no WebSocket route is registered in `cmd/api`; the SPA polls the REST endpoints (issue #84).
+- **Live tail from the ingest hot ring** — `WS /api/stream` exists (`internal/stream`) and pushes the Overview and the live flow tail, but the tail is read from ClickHouse like `/api/flows/recent`: the api cannot reach the ingest replicas' in-memory rings (issue #84).
 - **Helm chart for AKS, end to end** — [`deploy/helm/flowscope/`](deploy/helm/flowscope/) has templates for every service and renders in CI, but the kind smoke test in its [README](deploy/helm/flowscope/README.md) has not been run and the `web` image is not built in CI
 - **Golden-pcap parser tests** — there are no captured pcaps in the tree; the NetFlow and sFlow parser tests build their packets in code (`internal/netflow/*_test.go`, `internal/sflow/parse_test.go`).
 

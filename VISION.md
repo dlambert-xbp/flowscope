@@ -400,7 +400,7 @@ Multi-region active/active federation is in scope (Phase 4) — we accepted that
 
 Delivered and running in production on a single appliance: sFlow v5 / NetFlow v5 / v9 / IPFIX ingest, ClickHouse storage, the REST api, SNMP v2c/v3 with an encrypted credential store, device inventory and health, LLDP topology, BGP peers via SNMP, the alert engine with webhooks, API tokens and OIDC, and a Helm chart.
 
-Not yet built, despite being described above: the gNMI service, the WebSocket push stream, the OpenAPI spec and generated TS client, rollup tables, sampling-rate scaling for NetFlow / IPFIX (sFlow is scaled), and enrichment beyond on-demand rDNS.
+Not yet built, despite being described above: the gNMI service, a live tail fed from the ingest hot ring (the WebSocket push stream exists for the Overview and the live tail, read from ClickHouse), the OpenAPI spec and generated TS client, rollup tables, sampling-rate scaling for NetFlow / IPFIX (sFlow is scaled), and enrichment beyond on-demand rDNS.
 
 **Priority (decided December 2026): stabilise first, then Monitoring, then Flows.** Monitoring rides mostly on counters and device telemetry, which are already authoritative, so it does not have to wait for the flow-side rollups and enrichment.
 

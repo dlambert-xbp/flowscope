@@ -104,6 +104,18 @@ export function credentialEpoch(): number {
   return epoch
 }
 
+// Called after every credential change (a new epoch). For what holds a
+// credential longer than one request: the live stream's socket
+// (stream.ts) was opened with the old one and must be reopened.
+const credentialListeners = new Set<() => void>()
+
+export function onCredentialChange(cb: () => void): () => void {
+  credentialListeners.add(cb)
+  return () => {
+    credentialListeners.delete(cb)
+  }
+}
+
 // bootAuth records what the page learned before its first paint.
 export function bootAuth(boot: { authOpen: boolean; probe: ProbeResult; expired: boolean }) {
   set({
@@ -139,6 +151,7 @@ export function reportUnauthorized(startEpoch: number, expired: boolean) {
 export function signedIn() {
   epoch++
   set({ authOpen: false, probe: 'ok', worked: true, lost: false, expired: false, held: holds > 0 })
+  credentialListeners.forEach((l) => l())
 }
 
 // holdApp keeps the app on screen, whatever the api answers, until the
@@ -163,6 +176,7 @@ export function holdApp(): () => void {
 export function credentialChanged() {
   epoch++
   set({ ...facts, authOpen: false, worked: false, lost: false, expired: false, probe: 'unknown' })
+  credentialListeners.forEach((l) => l())
 }
 
 // For tests: back to the state of a page that has just loaded.
@@ -172,4 +186,6 @@ export function resetAuthSessionForTest() {
   facts = INITIAL
   screen = decideScreen(facts)
   listeners.clear()
+  // credentialListeners are kept: they belong to modules (stream.ts),
+  // which register once for the life of the page.
 }

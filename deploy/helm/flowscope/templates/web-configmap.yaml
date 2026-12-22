@@ -47,6 +47,17 @@ data:
             proxy_read_timeout 1h;
             proxy_send_timeout 1h;
         }
+        # The live stream is a WebSocket (WS /api/stream). Same
+        # settings as web/nginx.conf, which explains each: HTTP/1.1
+        # and the Upgrade headers for the handshake, and the browser's
+        # Host header so the api's same-origin check passes.
+        location = /api/stream {
+            proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }};
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_set_header Host $http_host;
+        }
         location /auth/    { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         location /healthz  { proxy_pass http://{{ include "flowscope.fullname" . }}-api:{{ .Values.api.service.port }}; }
         # The health check for a load balancer or ingress in front of

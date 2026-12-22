@@ -1,9 +1,9 @@
 // Command api is the FlowScope read-side service.
 //
 // It serves the JSON REST contract documented in api/openapi.yaml and
-// streams live updates over WebSocket. All endpoints are stateless;
-// data flows in from the ClickHouse cluster (warm + cold tiers) plus,
-// in a later slice, the WebSocket pump from cmd/ingest.
+// pushes live updates over WebSocket (/api/stream, internal/stream).
+// All endpoints are stateless; data comes from the ClickHouse cluster
+// (warm + cold tiers). The ingest replicas' hot rings are not read.
 //
 // In v1 the api binary also serves a minimal live HTML dashboard at /
 // so operators can see the system working before the React app lands.
@@ -218,6 +218,11 @@ func run() error {
 	if creds != nil {
 		h.scans = newScanRegistry()
 	}
+	// The live stream (WS /api/stream) pushes what the Overview and the
+	// live tail would otherwise poll for. Closed on shutdown: Shutdown
+	// below does not end hijacked connections.
+	h.streamHub = newStreamHub(authCfg, h)
+	defer h.streamHub.Close()
 	r := newRouter(authCfg, h)
 
 	srv := &http.Server{
@@ -228,6 +233,7 @@ func run() error {
 
 	go func() {
 		<-ctx.Done()
+		h.streamHub.Close()
 		shutdownCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
 		_ = srv.Shutdown(shutdownCtx)
@@ -348,6 +354,10 @@ func newRouter(authCfg authz.Config, h *handlers) chi.Router {
 	// Outside the group above because the token has to be lifted into
 	// the header before RequireRead looks for it.
 	r.With(flowExportFormToken, authCfg.RequireRead()).Post("/api/flows/export.csv", h.flowsExport)
+
+	// The live stream. Read tier, enforced by the hub on the first
+	// frame with this same RequireRead (see handlers.stream).
+	r.Get("/api/stream", h.stream)
 
 	r.Group(func(r chi.Router) {
 		r.Use(authCfg.RequireWrite())

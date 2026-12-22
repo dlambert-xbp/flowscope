@@ -1,6 +1,7 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useState, type ReactNode } from 'react'
-import { api, fmt, isEpoch } from '../api'
+import { api, fmt, isEpoch, timeQuery } from '../api'
+import { useStreamed } from '../stream'
 import type {
   Alert,
   AlertSummary,
@@ -57,12 +58,24 @@ import {
 // needs fresh data: the Overview polls every 5s, the strip (mounted on
 // every tab) every 15s, and the shared entry refreshes at least as
 // often as the fastest interval currently mounted.
+//
+// While the live stream (WS /api/stream) is delivering it, the entry
+// is fed by the stream every 5s and no caller polls.
 export function useStorageHealth(intervalMs = 5000) {
+  const interval = useLiveInterval(intervalMs)
+  const pushed = useStreamed('storage', interval === false ? null : '', ['health-storage'])
   return useQuery({
     queryKey: ['health-storage'],
     queryFn: () => api.healthStorage(),
-    refetchInterval: useLiveInterval(intervalMs),
+    refetchInterval: pollUnless(pushed, interval),
   })
+}
+
+// pollUnless is a query's refetchInterval when the live stream may be
+// feeding it: no polling while the stream delivers (pushed), the usual
+// interval the moment it does not.
+function pollUnless(pushed: boolean, interval: number | false): number | false {
+  return pushed ? false : interval
 }
 
 export type Tone = 'ok' | 'warn' | 'crit' | 'dim'
@@ -199,41 +212,54 @@ export function Overview({
   onOpenDevices: (href: string) => void
 }) {
   const apiRange = toApi(range)
+  // Every query below is also a stream of WS /api/stream. While the
+  // socket delivers one, its frames go into the same cache entry and
+  // the polling stops (pollUnless); when it does not, the query polls
+  // as it always has. The ranged ones are streamed for a trailing
+  // window only, with the query string their REST call sends: a fixed
+  // past range does not change, and is not polled either.
+  const rangeQuery = range.kind === 'preset' ? timeQuery(apiRange) : null
+  const summaryPushed = useStreamed('summary', rangeQuery, ['summary', rangeKey])
   const summary = useQuery({
     queryKey: ['summary', rangeKey],
     queryFn: () => api.summary(apiRange),
-    refetchInterval: useLiveInterval(2000),
+    refetchInterval: pollUnless(summaryPushed, useLiveInterval(2000)),
     placeholderData: keepPreviousData,
   })
+  const streamsPushed = useStreamed('streams', rangeQuery, ['health-streams', rangeKey])
   const streams = useQuery({
     queryKey: ['health-streams', rangeKey],
     queryFn: () => api.healthStreams(apiRange),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: pollUnless(streamsPushed, useLiveInterval(5000)),
     placeholderData: keepPreviousData,
   })
+  const devicesPushed = useStreamed('devices', rangeQuery, ['devices', rangeKey])
   const devices = useQuery({
     queryKey: ['devices', rangeKey],
     queryFn: () => api.devices(apiRange),
-    refetchInterval: useLiveInterval(5000),
+    refetchInterval: pollUnless(devicesPushed, useLiveInterval(5000)),
     placeholderData: keepPreviousData,
   })
+  const alertSummaryPushed = useStreamed('alert_summary', '', ['alerts', 'summary'])
   const alertSummary = useQuery({
     queryKey: ['alerts', 'summary'],
     queryFn: () => api.alertSummary(),
     // Alerts aren't time-windowed; keep polling under a pinned range.
-    refetchInterval: 5000,
+    refetchInterval: pollUnless(alertSummaryPushed, 5000),
   })
   // Opened and acknowledged: an acknowledged alert is still firing.
+  const openAlertsPushed = useStreamed('alerts', '', ['alerts', 'list', 'unresolved'])
   const openAlerts = useQuery({
     queryKey: ['alerts', 'list', 'unresolved'],
     queryFn: () => api.alerts(),
-    refetchInterval: 5000,
+    refetchInterval: pollUnless(openAlertsPushed, 5000),
   })
   const storage = useStorageHealth()
+  const exportersPushed = useStreamed('exporters', rangeQuery, ['health-exporters', rangeKey])
   const exporterHealth = useQuery({
     queryKey: ['health-exporters', rangeKey],
     queryFn: () => api.healthExporters(apiRange),
-    refetchInterval: useLiveInterval(10000),
+    refetchInterval: pollUnless(exportersPushed, useLiveInterval(10000)),
     placeholderData: keepPreviousData,
   })
   // The ingest health endpoint returns 503 when the api service
@@ -242,11 +268,14 @@ export function Overview({
   // instead of erroring at the page level. It describes ingest now,
   // not the selected range, and the panel shows the change between
   // polls, so it keeps polling under a pinned range.
+  // Over the stream a 503 arrives as a frame with that status, which
+  // counts as "not delivered": the query polls and gets the 503 itself.
+  const ingestPushed = useStreamed('ingest', '', ['health-ingest'])
   const ingestHealth = useQuery({
     queryKey: ['health-ingest'],
     queryFn: () =>
       api.healthIngest().catch((e: Error) => Promise.reject(e)),
-    refetchInterval: 5000,
+    refetchInterval: pollUnless(ingestPushed, 5000),
     retry: false,
   })
   const recent = useIngestRecent(ingestHealth.data, ingestHealth.dataUpdatedAt)

@@ -3088,6 +3088,41 @@ paths:
           $ref: "#/components/responses/InternalError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /api/stream:
+    get:
+      operationId: openStream
+      tags: [health]
+      summary: "Live push stream (WebSocket) of what the Overview and the live flow tail poll."
+      description: |-
+        A WebSocket handshake (Upgrade: websocket), not a JSON read. All frames are JSON text.
+
+        Authentication is the read tier, checked on the first frame rather than on the handshake, because a browser cannot set X-Auth-Token on a WebSocket and a token must not be put in the address. The handshake is upgraded when its Origin header is absent or names the Host it was sent to (403 otherwise). The client then sends {"type":"auth","token":"..."} within 10 s (token "" when it relies on the session cookie, on a credential sent with the handshake, or on FLOWSCOPE_AUTH_MODE=open). The api runs the same check as for any read: on success it sends {"type":"ready","heartbeat_ms":N}; otherwise it closes with code 4401 (the REST 401; reason "session expired" for an expired OIDC session) or 4403. The check is repeated every 60 s on an open connection.
+
+        The client then sends {"type":"subscribe","id":"<its own id>","stream":"<name>","query":"<query string>"} and {"type":"unsubscribe","id":"..."}. Each stream is the push form of one GET, takes that endpoint's query string, and is sent on a fixed interval: summary (/api/summary, 2 s), flows (/api/flows/recent, 2 s), streams (/api/health/streams, 5 s), devices (/api/devices, 5 s), alert_summary (/api/alerts/summary, 5 s), alerts (/api/alerts, 5 s), storage (/api/health/storage, 5 s), ingest (/api/health/ingest, 5 s), exporters (/api/health/exporters, 10 s).
+
+        A data frame is {"type":"<stream>","id":"<the subscription's id>","ts":"<RFC 3339>","status":200,"data":{...}}: status and data are the HTTP status and body the endpoint answered on that tick. A subscribe the server refuses (unknown stream, too many subscriptions) is answered {"type":"rejected","id":"...","error":"..."}. {"type":"hb"} is sent every heartbeat_ms. A client that does not read fast enough is disconnected.
+      x-flowscope-scope: read
+      responses:
+        "101":
+          description: "Switching protocols: the connection is now a WebSocket."
+        "400":
+          description: Not a WebSocket handshake.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "403":
+          description: The handshake's Origin is not the host it was sent to.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "503":
+          description: "The stream has no room for another connection, or the api is shutting down."
+          content:
+            text/plain:
+              schema:
+                type: string
   /api/summary:
     get:
       operationId: getSummary

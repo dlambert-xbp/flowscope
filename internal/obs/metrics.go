@@ -45,6 +45,85 @@ var (
 	)
 )
 
+// Live stream (WS /api/stream) metrics. internal/stream registers every
+// reason at zero when the hub is built.
+var (
+	// StreamClients is the number of WebSocket clients that have
+	// authenticated and are connected to this api replica.
+	StreamClients = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "flowscope_api_stream_clients",
+			Help: "Authenticated WebSocket clients connected to /api/stream on this replica.",
+		},
+	)
+
+	// StreamTopics is the number of distinct (stream, query) pairs
+	// that have at least one subscriber. Each runs one query per
+	// tick, however many clients are subscribed to it.
+	StreamTopics = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "flowscope_api_stream_topics",
+			Help: "Distinct (stream, query) topics with at least one subscriber; each runs one query per tick.",
+		},
+	)
+
+	// StreamMessagesSent counts frames written to stream clients:
+	// data frames, the ready frame, heartbeats and rejections.
+	StreamMessagesSent = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_messages_sent_total",
+			Help: "Frames written to /api/stream clients.",
+		},
+	)
+
+	// StreamSlowClientsDropped counts clients disconnected because
+	// their send buffer was full when a frame was due.
+	StreamSlowClientsDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_slow_clients_dropped_total",
+			Help: "Stream clients disconnected because they did not read fast enough (send buffer full).",
+		},
+	)
+
+	// StreamRejected counts connections to /api/stream that were
+	// refused or ended by the server for a reason other than being
+	// slow: origin (cross-origin handshake), capacity, handshake (not a
+	// WebSocket upgrade), auth_timeout, bad_auth (first frame was not
+	// an auth frame), unauthorized, forbidden, auth_error (the gate
+	// could not decide), session_ended (a periodic re-check of the
+	// credential failed on an established connection).
+	StreamRejected = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_rejected_total",
+			Help: "Connections to /api/stream refused or ended by the server, by reason.",
+		},
+		[]string{"reason"},
+	)
+
+	// StreamSubscribeRejected counts client frames the hub did not
+	// act on: bad_message, unknown_stream, bad_query,
+	// too_many_subscriptions (per client), too_many_topics (per
+	// replica). The client falls back to polling for that data.
+	StreamSubscribeRejected = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_subscribe_rejected_total",
+			Help: "Client frames on /api/stream the server refused, by reason.",
+		},
+		[]string{"reason"},
+	)
+
+	// StreamSourceErrors counts ticks on which a stream's query
+	// answered something other than 200 (the frame carries that
+	// status and the error body, as the REST endpoint would).
+	StreamSourceErrors = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_source_errors_total",
+			Help: "Stream ticks whose query did not answer 200, by stream.",
+		},
+		[]string{"stream"},
+	)
+)
+
 // Listener / receiver metrics.
 var (
 	// UDPPacketsReceived counts datagrams accepted from the kernel

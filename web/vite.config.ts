@@ -14,6 +14,11 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     proxy: {
+      // The live stream is a WebSocket. Listed before '/api', which
+      // would otherwise match it first. changeOrigin stays off so the
+      // api sees the Host the browser used: it refuses a handshake
+      // whose Origin names another host.
+      '/api/stream': { target: 'http://api:8080', ws: true, changeOrigin: false },
       '/api':     { target: 'http://api:8080', changeOrigin: true },
       '/healthz': { target: 'http://api:8080', changeOrigin: true },
       '/healthcheck': { target: 'http://api:8080', changeOrigin: true },

@@ -57,6 +57,22 @@ export default defineConfig({
     // Ignore self-signed certs etc. — compose stack is plain HTTP at
     // the edge anyway, but this guards against future config drift.
     ignoreHTTPSErrors: true,
+    // The live stream (WS /api/stream) is switched off for every spec
+    // (the "flowscope.stream" key, web/src/stream.ts), so the app
+    // polls. Most specs stub REST answers with page.route, which does
+    // not see a WebSocket: with the stream on, the real stack's data
+    // would be written over the stubbed. A spec about the stream turns
+    // it back on with test.use({ storageState: { cookies: [], origins: [] } })
+    // (36-live-stream.spec.ts). The origin is baseURL's.
+    storageState: {
+      cookies: [],
+      origins: [
+        {
+          origin: 'http://localhost',
+          localStorage: [{ name: 'flowscope.stream', value: 'off' }],
+        },
+      ],
+    },
   },
 
   projects: [
