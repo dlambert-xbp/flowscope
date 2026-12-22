@@ -40,6 +40,13 @@ var RetentionTargets = []RetentionTarget{
 // BuildAlterTTLStatement renders the ALTER TABLE … MODIFY TTL
 // statement for one target. Pure / no DB. Tested in isolation.
 //
+// The statement changes the table's TTL expression only
+// (materialize_ttl_after_modify = 0): left to its default, ClickHouse
+// rewrites every existing part before the ALTER returns, which on a
+// flows table of tens of GiB outlasts the client's read timeout and
+// fails cmd/init. Existing parts are brought to the new TTL by
+// BuildMaterializeTTLStatement, queued without waiting.
+//
 // ClickHouse accepts integer-valued INTERVAL N DAY expressions; days
 // is asserted positive by the caller. The generated SQL is whitespace-
 // stable so tests can compare strings.
@@ -54,9 +61,21 @@ func BuildAlterTTLStatement(t RetentionTarget, days int) (string, error) {
 		return "", fmt.Errorf("retention: days must be > 0, got %d", days)
 	}
 	return fmt.Sprintf(
-		"ALTER TABLE %s MODIFY TTL toDateTime(%s) + INTERVAL %d DAY",
+		"ALTER TABLE %s MODIFY TTL toDateTime(%s) + INTERVAL %d DAY SETTINGS materialize_ttl_after_modify = 0",
 		t.Table, t.TSColumn, days,
 	), nil
+}
+
+// BuildMaterializeTTLStatement renders the ALTER TABLE … MATERIALIZE
+// TTL that brings a table's existing parts to its current TTL. It is a
+// mutation, queued with mutations_sync = 0 so the statement returns as
+// soon as ClickHouse has accepted it; the rewrite runs in the
+// background (system.mutations shows its progress). Pure / no DB.
+func BuildMaterializeTTLStatement(t RetentionTarget) (string, error) {
+	if t.Table == "" {
+		return "", errors.New("retention: table required")
+	}
+	return fmt.Sprintf("ALTER TABLE %s MATERIALIZE TTL SETTINGS mutations_sync = 0", t.Table), nil
 }
 
 // ttlIntervalRE pulls the day count out of a stored TTL expression

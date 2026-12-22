@@ -13,7 +13,7 @@ func TestBuildAlterTTLStatement_Flows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "ALTER TABLE flows MODIFY TTL toDateTime(observed) + INTERVAL 30 DAY"
+	want := "ALTER TABLE flows MODIFY TTL toDateTime(observed) + INTERVAL 30 DAY SETTINGS materialize_ttl_after_modify = 0"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -27,7 +27,7 @@ func TestBuildAlterTTLStatement_Counters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "ALTER TABLE iface_counter_samples MODIFY TTL toDateTime(ts) + INTERVAL 90 DAY"
+	want := "ALTER TABLE iface_counter_samples MODIFY TTL toDateTime(ts) + INTERVAL 90 DAY SETTINGS materialize_ttl_after_modify = 0"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -49,13 +49,26 @@ func TestBuildAlterTTLStatement_DeviceLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "ALTER TABLE device_logs MODIFY TTL toDateTime(received_at) + INTERVAL 30 DAY"
+	want := "ALTER TABLE device_logs MODIFY TTL toDateTime(received_at) + INTERVAL 30 DAY SETTINGS materialize_ttl_after_modify = 0"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	// The migration's own TTL line parses to the default.
 	if days, ok := ttlDays("MergeTree PARTITION BY toYYYYMMDD(received_at) ORDER BY (exporter, received_at, seq) TTL toDateTime(received_at) + toIntervalDay(14) SETTINGS index_granularity = 8192"); !ok || days != 14 {
 		t.Errorf("ttlDays = %d, %v; want 14, true", days, ok)
+	}
+}
+
+func TestBuildMaterializeTTLStatement(t *testing.T) {
+	got, err := BuildMaterializeTTLStatement(RetentionTarget{Table: "flows", TSColumn: "observed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ALTER TABLE flows MATERIALIZE TTL SETTINGS mutations_sync = 0"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if _, err := BuildMaterializeTTLStatement(RetentionTarget{}); err == nil {
+		t.Error("empty table accepted")
 	}
 }
 
