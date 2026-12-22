@@ -626,6 +626,44 @@ var (
 		},
 		[]string{"source"},
 	)
+
+	// SNMPJobsSkippedTotal counts devices that were due for a walk but
+	// were not queued, by reason. "queue_full" = the walk queue was full
+	// (the workers are behind); the device is offered again on the next
+	// dispatch tick, and its lateness then shows in
+	// flowscope_snmp_walk_start_lag_seconds.
+	SNMPJobsSkippedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_snmp_jobs_skipped_total",
+			Help: "Devices due for an SNMP walk that were not queued this tick, by reason (queue_full: the walk queue was full; retried next tick).",
+		},
+		[]string{"reason"},
+	)
+
+	// SNMPJobQueueDepth is the number of walks waiting for a worker,
+	// read after each dispatch tick and each time a worker takes a walk.
+	// It sitting near the queue's capacity means the worker pool cannot
+	// keep up with the fleet at its configured intervals.
+	SNMPJobQueueDepth = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "flowscope_snmp_job_queue_depth",
+			Help: "SNMP walks queued and waiting for a worker.",
+		},
+	)
+
+	// SNMPWalkStartLag is how late each walk started against when it was
+	// due: its last walk plus its interval, the time of an operator's
+	// "walk now", or (first walk since the service started) the tick
+	// that queued it. A dispatch tick is a sixth of the interval (at
+	// least 30 s), so lag up to one tick is normal; more means the
+	// workers are behind.
+	SNMPWalkStartLag = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "flowscope_snmp_walk_start_lag_seconds",
+			Help:    "How late an SNMP walk started against when it was due (last walk + interval, or a walk-now request).",
+			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600},
+		},
+	)
 )
 
 // Alert leader-election metrics. The lease is ClickHouse-backed (see

@@ -153,14 +153,15 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	defer t.Stop()
 
 	// Worker pool — bounded concurrency.
-	jobs := make(chan string, 256)
+	jobs := make(chan walkJob, jobQueueSize)
 	var wg sync.WaitGroup
 	for i := 0; i < s.concurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for target := range jobs {
-				s.walkOne(ctx, target)
+			for j := range jobs {
+				startJob(j, len(jobs), time.Now())
+				s.walkOne(ctx, j.target)
 			}
 		}()
 	}
@@ -195,7 +196,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 // Operator-triggered walks: any exporter with a row in
 // snmp_walk_requests whose requested_at post-dates lastWalked bypasses
 // the staleness check entirely.
-func (s *Scheduler) dispatch(ctx context.Context, jobs chan<- string) {
+func (s *Scheduler) dispatch(ctx context.Context, jobs chan<- walkJob) {
 	intervals := s.snapshotIntervals(ctx)
 	forced := s.snapshotForceRequests(ctx)
 	exporters, err := s.discoverExporters(ctx, forced)
@@ -204,6 +205,7 @@ func (s *Scheduler) dispatch(ctx context.Context, jobs chan<- string) {
 		return
 	}
 	now := time.Now()
+	skipped := 0
 	for _, exp := range exporters {
 		s.mu.Lock()
 		if s.inFlight[exp] {
@@ -211,29 +213,74 @@ func (s *Scheduler) dispatch(ctx context.Context, jobs chan<- string) {
 			continue
 		}
 		last := s.lastWalked[exp]
+		// due is when this walk should have started; see SNMPWalkStartLag.
+		// A device not walked since the service started is due from this
+		// tick: a walk request older than the start (the requests table
+		// keeps them) says nothing about this process's lag.
+		due := now
 		if s.isForced(exp, last, forced) {
 			// "Walk now" is the operator asking: try the discovery
 			// profiles again whatever the backoff says.
 			delete(s.autoBindNextAttempt, exp)
+			if !last.IsZero() {
+				due = forced[exp]
+			}
 		} else {
 			eff := s.effectiveInterval(exp, intervals)
 			if !last.IsZero() && now.Sub(last) < eff {
 				s.mu.Unlock()
 				continue
 			}
+			if !last.IsZero() {
+				due = last.Add(eff)
+			}
 		}
 		s.inFlight[exp] = true
 		s.mu.Unlock()
 
 		select {
-		case jobs <- exp:
+		case jobs <- walkJob{target: exp, due: due}:
 		default:
 			// Worker pool saturated; clear inFlight so we retry next tick.
+			// The walk stays due from the same time, so the lag it starts
+			// with counts this tick too.
 			s.mu.Lock()
 			delete(s.inFlight, exp)
 			s.mu.Unlock()
+			obs.SNMPJobsSkippedTotal.WithLabelValues("queue_full").Inc()
+			skipped++
 		}
 	}
+	obs.SNMPJobQueueDepth.Set(float64(len(jobs)))
+	if skipped > 0 {
+		slog.Warn("snmp: walk queue full; devices due for a walk were left for the next tick",
+			"skipped", skipped, "queue_capacity", cap(jobs), "workers", s.concurrency)
+	}
+}
+
+// jobQueueSize is how many walks can wait for a worker. A device due
+// while the queue is full is counted in flowscope_snmp_jobs_skipped_total
+// and offered again on the next tick.
+const jobQueueSize = 256
+
+// walkJob is one queued walk: the device, and when its walk became due
+// (for flowscope_snmp_walk_start_lag_seconds).
+type walkJob struct {
+	target string
+	due    time.Time
+}
+
+// startJob records a worker taking job j at now, with queued walks
+// still waiting behind it: the queue depth and how late the walk starts
+// against when it was due. A due time in the future (a walk-now request
+// stamped by a clock ahead of this one) counts as no lag.
+func startJob(j walkJob, queued int, now time.Time) {
+	obs.SNMPJobQueueDepth.Set(float64(queued))
+	lag := now.Sub(j.due)
+	if lag < 0 {
+		lag = 0
+	}
+	obs.SNMPWalkStartLag.Observe(lag.Seconds())
 }
 
 // snapshotForceRequests returns max(requested_at) per exporter from
