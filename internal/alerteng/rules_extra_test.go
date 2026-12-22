@@ -163,6 +163,7 @@ func TestClampBaselineMin(t *testing.T) {
 		t.Error("min_baseline_days is still a default param")
 	}
 	// The loader reads the new keys, and only them.
+	//nolint:staticcheck // the legacy override path still takes the deprecated type
 	r := applyOverride(TopTalkerBaselineAnomaly{}, settings.AlertRuleSetting{
 		RuleID: "top_talker_baseline_anomaly", Enabled: true,
 		Params: map[string]any{"min_baseline_weekdays": float64(4), "min_baseline_weekend_days": float64(1), "min_baseline_days": float64(1)},
