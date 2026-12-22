@@ -800,7 +800,7 @@ func availableRules() any {
 		{
 			"rule_id":     "device_cpu_high",
 			"label":       "Device CPU high",
-			"description": "Fires when an SNMP-polled CPU is at or above the configured percentage.",
+			"description": "Fires when an SNMP-polled CPU is at or above the configured percentage. Critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning.",
 			"params": []map[string]any{
 				{"name": "threshold_pct", "kind": "int", "default": 80, "min": 1, "max": 100},
 				{"name": "critical_bump_pct", "kind": "int", "default": 15, "min": 0, "max": 50},
@@ -811,7 +811,7 @@ func availableRules() any {
 		{
 			"rule_id":     "device_memory_high",
 			"label":       "Device memory high",
-			"description": "Fires when an SNMP-polled memory pool exceeds the configured percentage of its capacity. Cache and buffers are not counted on devices that report them separately (Arista EOS).",
+			"description": "Fires when an SNMP-polled memory pool exceeds the configured percentage of its capacity. Cache and buffers are not counted on devices that report them separately (Arista EOS). Critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning.",
 			"params": []map[string]any{
 				{"name": "threshold_pct", "kind": "int", "default": 85, "min": 1, "max": 100},
 				{"name": "critical_bump_pct", "kind": "int", "default": 10, "min": 0, "max": 50},
@@ -822,7 +822,7 @@ func availableRules() any {
 		{
 			"rule_id":     "device_storage_high",
 			"label":       "Device storage high",
-			"description": "Fires per-filesystem when used bytes cross the configured percentage of total capacity.",
+			"description": "Fires per-filesystem when used bytes cross the configured percentage of total capacity. Critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning.",
 			"params": []map[string]any{
 				{"name": "threshold_pct", "kind": "int", "default": 85, "min": 1, "max": 100},
 				{"name": "critical_bump_pct", "kind": "int", "default": 10, "min": 0, "max": 50},

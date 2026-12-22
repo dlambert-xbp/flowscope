@@ -165,6 +165,55 @@ func TestEvaluator_DeviceCPUHigh_FiresAboveThreshold(t *testing.T) {
 	}
 }
 
+// TestEvaluator_DeviceResourceRules_BumpZeroKeepsWarning: an instance
+// whose critical_bump_pct is 0 keeps a 99% reading at warning, on each
+// of the three percent rules; an instance whose params leave the key
+// out escalates at the template default.
+func TestEvaluator_DeviceResourceRules_BumpZeroKeepsWarning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC()
+	insertResources(ctx, t, h.Conn, []fixtureResource{
+		{PolledAt: now.Add(-5 * time.Second), Exporter: "10.0.0.1", Kind: "cpu", Component: "Processor 1", ValuePercent: 99},
+		{PolledAt: now.Add(-5 * time.Second), Exporter: "10.0.0.1", Kind: "memory", Component: "Physical memory", ValuePercent: 99},
+		{PolledAt: now.Add(-5 * time.Second), Exporter: "10.0.0.1", Kind: "storage", Component: "flash:", ValuePercent: 99},
+	})
+
+	for _, tpl := range []Template{
+		DeviceCPUHigh{ThresholdPct: 80, CriticalBumpPct: 15, LookbackSeconds: 1800},
+		DeviceMemoryHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 1800},
+		DeviceStorageHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 3600},
+	} {
+		for _, c := range []struct {
+			name   string
+			params map[string]any
+			want   string
+		}{
+			{"bump 0", map[string]any{"threshold_pct": float64(80), "critical_bump_pct": float64(0)}, SeverityWarning},
+			{"bump absent", map[string]any{"threshold_pct": float64(80)}, SeverityCritical},
+		} {
+			r := NewInstanceRule(tpl, settings.AlertRuleInstance{
+				InstanceID: "inst_bump", TemplateID: tpl.ID(), Enabled: true, Params: c.params,
+			})
+			violations, err := r.Evaluate(ctx, h.Conn)
+			if err != nil {
+				t.Fatalf("%s %s: Evaluate: %v", tpl.ID(), c.name, err)
+			}
+			if len(violations) != 1 {
+				t.Fatalf("%s %s: want 1 violation, got %d: %+v", tpl.ID(), c.name, len(violations), violations)
+			}
+			if got := violations[0].Severity; got != c.want {
+				t.Errorf("%s %s: severity = %q; want %q", tpl.ID(), c.name, got, c.want)
+			}
+		}
+	}
+}
+
 // TestEvaluator_DeviceCPUHigh_QuietBelowThreshold confirms a sub-threshold
 // fresh reading produces no violation. Guards the >= comparison from
 // regressing to >.

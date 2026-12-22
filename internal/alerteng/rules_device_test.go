@@ -290,3 +290,78 @@ func TestMemoryPressureRows(t *testing.T) {
 		t.Errorf("nil input gave %+v", out)
 	}
 }
+
+// TestParamCriticalBump: an explicit 0 turns escalation off; an absent
+// key, a non-number or a negative number falls back to the rule's own
+// value, and to the default when that is not positive.
+func TestParamCriticalBump(t *testing.T) {
+	cases := []struct {
+		name         string
+		params       map[string]any
+		fallback     int
+		wantBump     int
+		wantEscalate bool
+	}{
+		{"explicit 0 from JSON", map[string]any{"critical_bump_pct": float64(0)}, 15, 0, false},
+		{"explicit 0 as int", map[string]any{"critical_bump_pct": 0}, 15, 0, false},
+		{"positive", map[string]any{"critical_bump_pct": float64(5)}, 15, 5, true},
+		{"absent uses the rule's value", map[string]any{"threshold_pct": float64(80)}, 12, 12, true},
+		{"nil params", nil, 12, 12, true},
+		{"absent, rule value unset, uses default", map[string]any{}, 0, 15, true},
+		{"negative is not a choice", map[string]any{"critical_bump_pct": float64(-3)}, 12, 12, true},
+		{"null is not a choice", map[string]any{"critical_bump_pct": nil}, 12, 12, true},
+		{"string is not a choice", map[string]any{"critical_bump_pct": "0"}, 12, 12, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bump, escalate := paramCriticalBump(c.params, c.fallback, 15)
+			if bump != c.wantBump || escalate != c.wantEscalate {
+				t.Errorf("paramCriticalBump = (%d, %v); want (%d, %v)", bump, escalate, c.wantBump, c.wantEscalate)
+			}
+		})
+	}
+}
+
+func TestCriticalAt(t *testing.T) {
+	if got := criticalAt(map[string]any{"critical_bump_pct": float64(0)}, 80, 15, 15); got != 0 {
+		t.Errorf("bump 0: criticalAt = %d; want 0 (never critical)", got)
+	}
+	if got := criticalAt(map[string]any{}, 80, 15, 15); got != 95 {
+		t.Errorf("absent bump: criticalAt = %d; want 95", got)
+	}
+	if got := criticalAt(map[string]any{"critical_bump_pct": float64(5)}, 80, 15, 15); got != 85 {
+		t.Errorf("bump 5: criticalAt = %d; want 85", got)
+	}
+}
+
+func TestBuildResourceHighViolation_NoEscalation(t *testing.T) {
+	row := resourceRow{exporter: "10.0.0.5", component: "Processor 1", pct: 100}
+	v := buildResourceHighViolation("CPU", "cpu_", row, 80, 0)
+	if v.Severity != SeverityWarning {
+		t.Errorf("severity = %q; want warning with escalation off, even at 100%%", v.Severity)
+	}
+	if !strings.Contains(v.Body, "no critical escalation") {
+		t.Errorf("body %q should say escalation is off", v.Body)
+	}
+}
+
+// TestStoredSeedParams_KeepDefaultBump: a seed instance stores the
+// template's DefaultParams, which carry the default bump, so it keeps
+// escalating.
+func TestStoredSeedParams_KeepDefaultBump(t *testing.T) {
+	for _, tpl := range []Template{
+		DeviceCPUHigh{ThresholdPct: 80, CriticalBumpPct: 15, LookbackSeconds: 1800},
+		DeviceMemoryHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 1800},
+		DeviceStorageHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 3600},
+	} {
+		// As stored and read back: JSON numbers.
+		params := map[string]any{}
+		for k, v := range tpl.DefaultParams() {
+			params[k] = float64(v.(int))
+		}
+		bump, escalate := paramCriticalBump(params, 0, 99)
+		if !escalate || bump <= 0 {
+			t.Errorf("%s: seed params (%v) → (%d, %v); want the template's bump", tpl.ID(), params, bump, escalate)
+		}
+	}
+}

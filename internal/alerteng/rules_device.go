@@ -22,7 +22,7 @@ package alerteng
 //
 // Severity escalates from warning to critical at ThresholdPct +
 // CriticalBumpPct, same single-knob pattern InterfaceUtilizationHigh
-// uses.
+// uses. critical_bump_pct 0 keeps them at warning (paramCriticalBump).
 
 import (
 	"context"
@@ -61,7 +61,8 @@ func (DeviceCPUHigh) Runbook() string {
 	return "Fires when an SNMP-polled CPU is at or above the configured percentage of its " +
 		"capacity. Common causes: runaway management process, hot path through the data " +
 		"plane, control-plane policer event. Cross-check the Devices summary for the CPU " +
-		"sparkline and inspect the `source` label to see which MIB drove the reading."
+		"sparkline and inspect the `source` label to see which MIB drove the reading. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceCPUHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -80,10 +81,7 @@ func (r DeviceCPUHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, sco
 	if threshold <= 0 {
 		threshold = 80
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 15
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 15)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 1800
@@ -95,7 +93,7 @@ func (r DeviceCPUHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, sco
 	out := make([]Violation, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, buildResourceHighViolation(
-			"CPU", "cpu_", row, threshold, threshold+bump,
+			"CPU", "cpu_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -129,7 +127,8 @@ func (DeviceMemoryHigh) Runbook() string {
 		"present; otherwise the device's reported value_percent is used. A device that " +
 		"reports \"RAM (Unavailable)\" (Arista EOS) is judged on that row alone: its plain " +
 		"\"RAM\" row counts the page cache as used and is ignored, as are buffers and cache. " +
-		"Common causes: memory leak in a daemon, stuck buffer queue, under-provisioned device."
+		"Common causes: memory leak in a daemon, stuck buffer queue, under-provisioned device. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceMemoryHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -148,10 +147,7 @@ func (r DeviceMemoryHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, 
 	if threshold <= 0 {
 		threshold = 85
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 10
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 10)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 1800
@@ -169,7 +165,7 @@ func (r DeviceMemoryHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, 
 			continue
 		}
 		out = append(out, buildResourceHighViolation(
-			"Memory", "mem_", row, threshold, threshold+bump,
+			"Memory", "mem_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -238,7 +234,8 @@ func (DeviceStorageHigh) Runbook() string {
 		"of its capacity. On network gear this is typically bootflash, flash, or harddisk; " +
 		"on Linux/BSD targets it is each mounted filesystem from hrStorageTable. Common " +
 		"causes: log directory growth, accumulated crashinfo, retained images from a " +
-		"prior upgrade."
+		"prior upgrade. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceStorageHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -257,10 +254,7 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	if threshold <= 0 {
 		threshold = 85
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 10
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 10)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 3600
@@ -272,7 +266,7 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	out := make([]Violation, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, buildResourceHighViolation(
-			"Storage", "stor_", row, threshold, threshold+bump,
+			"Storage", "stor_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -369,6 +363,19 @@ HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
 
 /* ----------------------------- shared plumbing ----------------------------- */
 
+// criticalAt is the percentage at which a percent rule escalates to
+// critical: threshold plus critical_bump_pct (paramCriticalBump, with
+// fallback the rule's own CriticalBumpPct and def the template
+// default), or 0 when critical_bump_pct is an explicit 0 and the rule
+// never escalates.
+func criticalAt(params map[string]any, threshold, fallback, def int) int {
+	bump, escalate := paramCriticalBump(params, fallback, def)
+	if !escalate {
+		return 0
+	}
+	return threshold + bump
+}
+
 // resourceRow bundles the columns the three percent-threshold rules
 // share. Pulled out so the SQL lives in one place; the Evaluate methods
 // only differ by kind / threshold / lookback / violation copy.
@@ -452,7 +459,8 @@ WHERE pct >= ?`
 // the three percent rules share. groupKeyPrefix is the dedup-key
 // namespace ("cpu_", "mem_", "stor_") so that simultaneous CPU + memory
 // breaches on the same (exporter, component) become two distinct
-// alerts rather than collapsing onto one.
+// alerts rather than collapsing onto one. critAt is the percentage at
+// which the violation is critical; 0 means it never is (criticalAt).
 func buildResourceHighViolation(
 	kindLabel, groupKeyPrefix string,
 	row resourceRow, warnAt, critAt int,
@@ -462,14 +470,18 @@ func buildResourceHighViolation(
 		component = "default"
 	}
 	severity := SeverityWarning
-	if row.pct >= critAt {
+	if critAt > 0 && row.pct >= critAt {
 		severity = SeverityCritical
 	}
 	scope := fmt.Sprintf("%s · %s", row.exporter, component)
 	title := fmt.Sprintf("%s at %d%% on %s · %s", kindLabel, row.pct, row.exporter, component)
+	limits := fmt.Sprintf("threshold %d%% warning / %d%% critical", warnAt, critAt)
+	if critAt <= 0 {
+		limits = fmt.Sprintf("threshold %d%% warning; no critical escalation", warnAt)
+	}
 	body := fmt.Sprintf(
-		"%s utilization on %s component %q is %d%% (threshold %d%% warning / %d%% critical). ",
-		kindLabel, row.exporter, component, row.pct, warnAt, critAt,
+		"%s utilization on %s component %q is %d%% (%s). ",
+		kindLabel, row.exporter, component, row.pct, limits,
 	)
 	if row.bytesTotal > 0 {
 		body += fmt.Sprintf("Bytes used: %s of %s. ", fmtBytes(row.bytesUsed), fmtBytes(row.bytesTotal))
