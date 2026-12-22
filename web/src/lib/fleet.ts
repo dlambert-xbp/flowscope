@@ -10,6 +10,7 @@ import { fmt, isEpoch } from '../api'
 import type { Alert, Device, ExporterHealthRow } from '../api'
 import { DEVICE_STATE_LABEL, deviceState, type DeviceState } from './deviceState'
 import { deviceVendorModel, vendorModelLabel } from './oidModels'
+import { EVENTS_PARAM } from './chartMarkers'
 import { DEVICE_LOG_PARAMS } from './deviceLogs'
 
 /* --------------------------------- Rows --------------------------------- */
@@ -553,10 +554,12 @@ export const TOPOLOGY_PARAMS: readonly string[] = [
 
 // Every parameter that belongs to the Devices tab: the selected device
 // (an interface of it, and its Logs sub-tab with that tab's filter),
-// the Discovered inbox, the fleet table's view, and the Topology pane.
+// the Discovered inbox, the fleet table's view, the Topology pane, and
+// the switch for the event markers on its charts.
 export const DEVICES_TAB_PARAMS: readonly string[] = [
   'device',
   DEVICE_IFACE_PARAM,
+  EVENTS_PARAM,
   ...DEVICE_LOG_PARAMS,
   'discovered',
   ...FLEET_PARAMS,

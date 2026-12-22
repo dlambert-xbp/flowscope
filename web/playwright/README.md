@@ -306,6 +306,24 @@ notice immediately if broken:
     walked every 15 minutes ten minutes after its last walk, and is
     gone from one walked every minute.
 
+35. Event markers on an interface's rate chart
+    (`35-chart-markers.spec.ts`). The first test runs against whatever
+    the stack holds and is skipped with no device or no interface: the
+    "Events" switch is on by default and out of the address, the count
+    under the chart (or the note that it could not be read) renders,
+    no glyph is drawn when the count is zero and the glyphs never hold
+    more events than were counted, and switching it off writes
+    `events=0` and takes the markers and the count away. The others
+    stub every answer: three alerts and six anomalies in the window
+    are drawn as four glyphs (two clusters, with counts), an alert on
+    another device or from before the window is not; hover and
+    keyboard focus show what a glyph is, the first three of a cluster
+    and "+N more", and Escape puts the note away; a glyph for one
+    event and the counts link to Alerts and to Flows → Anomalies for
+    the device; the switch stays off across a reload; and a failed
+    lookup leaves the chart drawn with "anomalies unavailable" or
+    "events unavailable" beside it.
+
 Tests 4, 5, and 7's click-through path are skipped when the stack
 is empty (no exporters / no alerts). Synthetic flow injection is
 deferred to a follow-up task.
