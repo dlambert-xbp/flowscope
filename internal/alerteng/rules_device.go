@@ -22,7 +22,7 @@ package alerteng
 //
 // Severity escalates from warning to critical at ThresholdPct +
 // CriticalBumpPct, same single-knob pattern InterfaceUtilizationHigh
-// uses.
+// uses. critical_bump_pct 0 keeps them at warning (paramCriticalBump).
 
 import (
 	"context"
@@ -61,7 +61,8 @@ func (DeviceCPUHigh) Runbook() string {
 	return "Fires when an SNMP-polled CPU is at or above the configured percentage of its " +
 		"capacity. Common causes: runaway management process, hot path through the data " +
 		"plane, control-plane policer event. Cross-check the Devices summary for the CPU " +
-		"sparkline and inspect the `source` label to see which MIB drove the reading."
+		"sparkline and inspect the `source` label to see which MIB drove the reading. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceCPUHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -80,10 +81,7 @@ func (r DeviceCPUHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, sco
 	if threshold <= 0 {
 		threshold = 80
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 15
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 15)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 1800
@@ -95,7 +93,7 @@ func (r DeviceCPUHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, sco
 	out := make([]Violation, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, buildResourceHighViolation(
-			"CPU", "cpu_", row, threshold, threshold+bump,
+			"CPU", "cpu_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -129,7 +127,8 @@ func (DeviceMemoryHigh) Runbook() string {
 		"present; otherwise the device's reported value_percent is used. A device that " +
 		"reports \"RAM (Unavailable)\" (Arista EOS) is judged on that row alone: its plain " +
 		"\"RAM\" row counts the page cache as used and is ignored, as are buffers and cache. " +
-		"Common causes: memory leak in a daemon, stuck buffer queue, under-provisioned device."
+		"Common causes: memory leak in a daemon, stuck buffer queue, under-provisioned device. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceMemoryHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -148,10 +147,7 @@ func (r DeviceMemoryHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, 
 	if threshold <= 0 {
 		threshold = 85
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 10
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 10)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 1800
@@ -169,7 +165,7 @@ func (r DeviceMemoryHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, 
 			continue
 		}
 		out = append(out, buildResourceHighViolation(
-			"Memory", "mem_", row, threshold, threshold+bump,
+			"Memory", "mem_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -238,7 +234,8 @@ func (DeviceStorageHigh) Runbook() string {
 		"of its capacity. On network gear this is typically bootflash, flash, or harddisk; " +
 		"on Linux/BSD targets it is each mounted filesystem from hrStorageTable. Common " +
 		"causes: log directory growth, accumulated crashinfo, retained images from a " +
-		"prior upgrade."
+		"prior upgrade. " +
+		"It is critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning."
 }
 func (r DeviceStorageHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -257,10 +254,7 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	if threshold <= 0 {
 		threshold = 85
 	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 10
-	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 10)
 	lookback := paramInt(params, "lookback_seconds", r.LookbackSeconds)
 	if lookback <= 0 {
 		lookback = 3600
@@ -272,7 +266,7 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	out := make([]Violation, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, buildResourceHighViolation(
-			"Storage", "stor_", row, threshold, threshold+bump,
+			"Storage", "stor_", row, threshold, critAt,
 		))
 	}
 	return out, nil
@@ -282,16 +276,40 @@ func (r DeviceStorageHigh) EvaluateScoped(ctx context.Context, conn driver.Conn,
 
 // DeviceUnreachable fires for exporters that the snmp scheduler has
 // either walked unsuccessfully (latest poll_status = "error") or has
-// not walked at all within StaleSeconds. LookbackHours bounds the
+// not walked at all within their staleness. LookbackHours bounds the
 // universe: an exporter that has not been walked in the lookback
 // window drops out entirely (we don't want to alert forever on a
-// decommissioned device). VISION.md §6 lists "device unreachable"
-// alongside gNMI subscription drops; this rule is the SNMP-only slice
-// and will pair with a gNMI signal once that ingest path exists.
+// decommissioned device), and its alert closes. VISION.md §6 lists
+// "device unreachable" alongside gNMI subscription drops; this rule is
+// the SNMP-only slice and will pair with a gNMI signal once that ingest
+// path exists.
+//
+// A device's staleness is max(StaleSeconds, 3 × its walk interval).
+// The walk interval is its SNMP binding's interval_sec (the newest
+// binding row, as the scheduler and store.QueryDevices read it), or,
+// with no binding or an interval of 0, DefaultWalkInterval: the snmp
+// service's FLOWSCOPE_SNMP_INTERVAL, which cmd/alert reads too. Three
+// intervals leave room for the scheduler's dispatch tick (an interval
+// / 6) and a queue behind it, so a device walked hourly is not called
+// unreachable 45 minutes after its last walk. A device whose staleness
+// reaches LookbackHours can never fire, since it leaves the lookback
+// first.
 type DeviceUnreachable struct {
 	StaleSeconds  int
 	LookbackHours int
+	// DefaultWalkInterval is the snmp service's default walk interval;
+	// zero means defaultSNMPWalkInterval. Not a parameter: it is the
+	// deployment's, set with TemplateRegistry.WithSNMPWalkInterval.
+	DefaultWalkInterval time.Duration
 }
+
+// defaultSNMPWalkInterval is FLOWSCOPE_SNMP_INTERVAL's default in
+// cmd/snmp, used when DeviceUnreachable is not told the interval.
+const defaultSNMPWalkInterval = 15 * time.Minute
+
+// unreachableIntervals is how many walk intervals a device may go
+// without a walk before it is unreachable.
+const unreachableIntervals = 3
 
 func (DeviceUnreachable) ID() string              { return "device_unreachable" }
 func (DeviceUnreachable) Severity() string        { return SeverityCritical }
@@ -302,17 +320,77 @@ func (r DeviceUnreachable) DefaultClass() string { return alertclass.Default(r.I
 
 func (DeviceUnreachable) Runbook() string {
 	return "Fires when SNMP polling for a previously-seen device is failing or has gone " +
-		"silent. Common causes: device powered off, ACL or firewall change blocking " +
-		"161/udp, SNMP daemon crashed, or v3 credentials rotated server-side without " +
-		"updating the FlowScope binding. The Devices view shows the most recent walk's " +
-		"timestamp and poll_status."
+		"silent: no walk for stale_seconds (default 2700) or three of the device's walk " +
+		"intervals, whichever is longer (the interval of its SNMP credential binding, else the " +
+		"snmp service's default FLOWSCOPE_SNMP_INTERVAL). Common causes: device powered off, " +
+		"ACL or firewall change blocking 161/udp, SNMP daemon crashed, or v3 credentials " +
+		"rotated server-side without updating the FlowScope binding. A device not walked for " +
+		"lookback_hours (default 24) is dropped and its alert closes. The Devices view shows " +
+		"the most recent walk's timestamp and poll_status."
 }
 func (r DeviceUnreachable) DefaultParams() map[string]any {
 	return map[string]any{"stale_seconds": r.StaleSeconds, "lookback_hours": r.LookbackHours}
 }
 
+// WithSNMPWalkInterval returns a copy of reg whose device_unreachable
+// template knows the snmp service's default walk interval d
+// (FLOWSCOPE_SNMP_INTERVAL). Other templates are unchanged.
+func (reg TemplateRegistry) WithSNMPWalkInterval(d time.Duration) TemplateRegistry {
+	out := make(TemplateRegistry, len(reg))
+	for id, t := range reg {
+		if du, ok := t.(DeviceUnreachable); ok {
+			du.DefaultWalkInterval = d
+			t = du
+		}
+		out[id] = t
+	}
+	return out
+}
+
 func (r DeviceUnreachable) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
 	return r.EvaluateScoped(ctx, conn, ScopeSelector{}, r.DefaultParams())
+}
+
+// deviceUnreachableQuery is the rule's query. It binds lookback_hours,
+// the scope arguments, stale_seconds and the default walk interval in
+// seconds.
+//
+// A hidden sender (store.SQLHiddenExporters) is skipped: forgetting or
+// ignoring it, or leaving it pending approval, is what stopped its
+// walks, so its inventory going stale is the operator's doing, not an
+// outage.
+//
+// cred reads only the exporter, interval_sec and updated_at columns of
+// snmp_credentials: never a secret. An exporter with no binding gets
+// a_interval_sec 0 (LEFT JOIN default; ifNull covers join_use_nulls).
+func deviceUnreachableQuery(scopeFrag string) string {
+	return `
+SELECT
+    inv.exporter_ip                     AS a_exporter_ip,
+    inv.status                          AS a_status,
+    inv.sys_name                        AS a_sys_name,
+    inv.latest                          AS a_latest,
+    greatest(toUInt64(?), ` + fmt.Sprint(unreachableIntervals) + ` * toUInt64(if(ifNull(cred.a_interval_sec, toUInt32(0)) > 0,
+                                 ifNull(cred.a_interval_sec, toUInt32(0)), toUInt32(?)))) AS a_stale_sec,
+    toInt64(dateDiff('second', inv.latest, now())) AS a_age_sec
+FROM (
+    SELECT exporter,
+           IPv6NumToString(exporter)      AS exporter_ip,
+           argMax(poll_status, polled_at) AS status,
+           argMax(sys_name, polled_at)    AS sys_name,
+           max(polled_at)                 AS latest
+    FROM device_inventory
+    WHERE polled_at >= now() - INTERVAL ? HOUR
+      AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
+    GROUP BY exporter
+) AS inv
+LEFT JOIN (
+    SELECT exporter, argMax(interval_sec, updated_at) AS a_interval_sec
+    FROM snmp_credentials
+    GROUP BY exporter
+) AS cred ON inv.exporter = cred.exporter
+WHERE (a_status = 'error' AND a_age_sec <= a_stale_sec)
+   OR a_age_sec > a_stale_sec`
 }
 
 func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
@@ -324,26 +402,20 @@ func (r DeviceUnreachable) EvaluateScoped(ctx context.Context, conn driver.Conn,
 	if lookbackHours <= 0 {
 		lookbackHours = 24
 	}
+	interval := r.DefaultWalkInterval
+	if interval <= 0 {
+		interval = defaultSNMPWalkInterval
+	}
+	intervalSec := uint64(interval / time.Second)
+	if intervalSec == 0 {
+		intervalSec = 1
+	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "", scope)
-	// A hidden sender (store.SQLHiddenExporters) is skipped: forgetting
-	// or ignoring it, or leaving it pending approval, is what stopped
-	// its walks, so its inventory going stale is the operator's doing,
-	// not an outage.
-	q := `
-SELECT IPv6NumToString(exporter)      AS exporter_ip,
-       argMax(poll_status, polled_at) AS status,
-       argMax(sys_name, polled_at)    AS sys_name,
-       max(polled_at)                 AS latest
-FROM device_inventory
-WHERE polled_at >= now() - INTERVAL ? HOUR
-  AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
-GROUP BY exporter
-HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
-    OR latest < now() - INTERVAL ? SECOND`
-	args := []any{uint64(lookbackHours)}
+	// The bound order follows the text: stale_seconds and the default
+	// interval in the outer SELECT, then the lookback and the scope.
+	args := []any{uint64(stale), intervalSec, uint64(lookbackHours)}
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(stale), uint64(stale))
-	rows, err := conn.Query(ctx, q, args...)
+	rows, err := conn.Query(ctx, deviceUnreachableQuery(scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("device_unreachable: %w", err)
 	}
@@ -352,22 +424,37 @@ HAVING (status = 'error' AND latest >= now() - INTERVAL ? SECOND)
 	for rows.Next() {
 		var (
 			rawExporter, status, sysName string
-			latest                       time.Time
+			latest                       time.Time // DateTime64; scanned to keep the column order
+			staleSec                     uint64
+			age                          int64
 		)
-		if err := rows.Scan(&rawExporter, &status, &sysName, &latest); err != nil {
+		if err := rows.Scan(&rawExporter, &status, &sysName, &latest, &staleSec, &age); err != nil {
 			return nil, err
 		}
 		exporter := unmap4in6(rawExporter)
 		ageSec := uint64(0)
-		if d := time.Since(latest); d > 0 {
-			ageSec = uint64(d.Seconds())
+		if age > 0 {
+			ageSec = uint64(age)
 		}
-		out = append(out, buildUnreachableViolation(exporter, sysName, status, ageSec, stale))
+		out = append(out, buildUnreachableViolation(exporter, sysName, status, ageSec, int(staleSec)))
 	}
 	return out, rows.Err()
 }
 
 /* ----------------------------- shared plumbing ----------------------------- */
+
+// criticalAt is the percentage at which a percent rule escalates to
+// critical: threshold plus critical_bump_pct (paramCriticalBump, with
+// fallback the rule's own CriticalBumpPct and def the template
+// default), or 0 when critical_bump_pct is an explicit 0 and the rule
+// never escalates.
+func criticalAt(params map[string]any, threshold, fallback, def int) int {
+	bump, escalate := paramCriticalBump(params, fallback, def)
+	if !escalate {
+		return 0
+	}
+	return threshold + bump
+}
 
 // resourceRow bundles the columns the three percent-threshold rules
 // share. Pulled out so the SQL lives in one place; the Evaluate methods
@@ -452,7 +539,8 @@ WHERE pct >= ?`
 // the three percent rules share. groupKeyPrefix is the dedup-key
 // namespace ("cpu_", "mem_", "stor_") so that simultaneous CPU + memory
 // breaches on the same (exporter, component) become two distinct
-// alerts rather than collapsing onto one.
+// alerts rather than collapsing onto one. critAt is the percentage at
+// which the violation is critical; 0 means it never is (criticalAt).
 func buildResourceHighViolation(
 	kindLabel, groupKeyPrefix string,
 	row resourceRow, warnAt, critAt int,
@@ -462,14 +550,18 @@ func buildResourceHighViolation(
 		component = "default"
 	}
 	severity := SeverityWarning
-	if row.pct >= critAt {
+	if critAt > 0 && row.pct >= critAt {
 		severity = SeverityCritical
 	}
 	scope := fmt.Sprintf("%s · %s", row.exporter, component)
 	title := fmt.Sprintf("%s at %d%% on %s · %s", kindLabel, row.pct, row.exporter, component)
+	limits := fmt.Sprintf("threshold %d%% warning / %d%% critical", warnAt, critAt)
+	if critAt <= 0 {
+		limits = fmt.Sprintf("threshold %d%% warning; no critical escalation", warnAt)
+	}
 	body := fmt.Sprintf(
-		"%s utilization on %s component %q is %d%% (threshold %d%% warning / %d%% critical). ",
-		kindLabel, row.exporter, component, row.pct, warnAt, critAt,
+		"%s utilization on %s component %q is %d%% (%s). ",
+		kindLabel, row.exporter, component, row.pct, limits,
 	)
 	if row.bytesTotal > 0 {
 		body += fmt.Sprintf("Bytes used: %s of %s. ", fmtBytes(row.bytesUsed), fmtBytes(row.bytesTotal))
@@ -516,17 +608,18 @@ func buildUnreachableViolation(exporter, sysName, status string, ageSec uint64, 
 		Title:    fmt.Sprintf("Device %s unreachable: %s", label, reason),
 		Body: fmt.Sprintf(
 			"FlowScope has not collected a successful SNMP walk from %s recently. Last "+
-				"successful walk was %ds ago; the configured stale threshold is %ds. "+
+				"successful walk was %ds ago; its stale threshold is %ds (stale_seconds, or three of its walk intervals if longer). "+
 				"Most recent poll_status: %q. Check the device's reachability, the SNMP "+
 				"daemon, and the credential binding in Settings → SNMP.",
 			label, ageSec, staleAt, status,
 		),
 		Severity: SeverityCritical,
 		Labels: map[string]string{
-			"exporter": exporter,
-			"sys_name": sysName,
-			"status":   status,
-			"age_sec":  fmt.Sprintf("%d", ageSec),
+			"exporter":  exporter,
+			"sys_name":  sysName,
+			"status":    status,
+			"age_sec":   fmt.Sprintf("%d", ageSec),
+			"stale_sec": fmt.Sprintf("%d", staleAt),
 		},
 	}
 }

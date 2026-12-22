@@ -61,6 +61,16 @@ spec:
             # same master key as api and snmp (cmd/alert/main.go);
             # without it, endpoints that store a secret are skipped.
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
+            # device_unreachable waits three walk intervals for a device whose
+            # SNMP binding sets none, so alert reads the snmp service's
+            # default walk interval (cmd/alert/main.go). Taken from
+            # snmp.env unless alert.env sets it.
+            {{- $snmpEnv := .Values.snmp.env | default dict }}
+            {{- $alertEnv := .Values.alert.env | default dict }}
+            {{- if and (hasKey $snmpEnv "FLOWSCOPE_SNMP_INTERVAL") (not (hasKey $alertEnv "FLOWSCOPE_SNMP_INTERVAL")) }}
+            - name: FLOWSCOPE_SNMP_INTERVAL
+              value: {{ include "flowscope.envValue" (index $snmpEnv "FLOWSCOPE_SNMP_INTERVAL") }}
+            {{- end }}
             {{- range $k, $v := .Values.alert.env }}
             - name: {{ $k }}
               value: {{ include "flowscope.envValue" $v }}

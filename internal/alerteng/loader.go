@@ -345,3 +345,33 @@ func paramUint64(p map[string]any, key string, fallback uint64) uint64 {
 	}
 	return fallback
 }
+
+// paramCriticalBump reads critical_bump_pct: how many points above
+// threshold_pct a rule escalates from warning to critical. An explicit
+// 0 turns escalation off (escalate false): the Settings UI allows 0,
+// and turning it into the default left no way to keep such an alert at
+// warning. A positive number is used as it is. Absent, not a number or
+// negative, it is fallback, the rule's own value (which for a stored
+// instance is the template default it was seeded with), or def when
+// fallback is not positive.
+//
+// Params arrive decoded from JSON, so a number is a float64; paramInt
+// handles the other numeric types tests and DefaultParams use.
+func paramCriticalBump(p map[string]any, fallback, def int) (bump int, escalate bool) {
+	if v, ok := p["critical_bump_pct"]; ok {
+		switch v.(type) {
+		case float64, int, int64:
+			n := paramInt(p, "critical_bump_pct", 0)
+			if n == 0 {
+				return 0, false
+			}
+			if n > 0 {
+				return n, true
+			}
+		}
+	}
+	if fallback > 0 {
+		return fallback, true
+	}
+	return def, true
+}

@@ -32,20 +32,36 @@ import (
 
 /* ----------------------- InterfaceOperStatusChange ----------------------- */
 
-// InterfaceOperStatusChange fires when a polled interface transitions
-// between if_oper_status values (typically up<->down). Source:
-// device_snmp_interfaces — we look at the latest two snapshots per
-// (exporter, ifindex) and emit a violation when they disagree.
+// InterfaceOperStatusChange fires for an interface that is down now
+// after being up: admin up, its newest walked if_oper_status down or
+// lowerLayerDown, and seen up by some walk (iface_last_up, migration
+// 000036: any time within that table's 90-day retention). The violation
+// holds for as long as that is true, so the alert stays open until a
+// walk sees the interface up again (or admin down), however long the
+// link stays down, and the engine's stability window then closes it.
 //
-// DebounceSeconds is the lookback window: only transitions where the
-// most recent polled_at is within DebounceSeconds of now() count as
-// "currently violating". This makes flap-debouncing fall out of the
-// engine's existing stability-window auto-close — once the new state
-// has been the steady-state long enough that the prior snapshot ages
-// out of the window, the violation clears.
+//   - An admin-up port never seen up (an unused access port) does not
+//     fire.
+//   - LookbackHours bounds how old the device's newest walk may be: a
+//     device that stopped being walked for that long drops out and its
+//     alert closes. An interface the device no longer reports (missing
+//     from the device's newest walk) closes too.
+//   - DebounceSeconds is how long the interface must have been down
+//     before it fires, counted from the first walk after its last up
+//     walk. With walks minutes apart a flap shorter than the walk
+//     interval is not seen at all; a larger value (say two walk
+//     intervals) waits for more than one walk to see it down.
+//   - Hidden senders (store.SQLHiddenExporters) are left out.
+//
+// Only down interfaces cost more than one row: the current state comes
+// from device_snmp_interfaces_latest and the last up time from
+// iface_last_up (one row per interface each, once merged), and the
+// walk history in device_snmp_interfaces is read only for the
+// interfaces that are down now and were up once, by primary key, over
+// LookbackHours.
 type InterfaceOperStatusChange struct {
 	DebounceSeconds int
-	LookbackHours   int // history window for picking "previous" status; default 24
+	LookbackHours   int // how old the device's newest walk may be; default 24
 }
 
 func (InterfaceOperStatusChange) ID() string              { return "interface_oper_status_change" }
@@ -55,10 +71,23 @@ func (InterfaceOperStatusChange) DefaultSeverity() string { return SeverityWarni
 // DefaultClass: see alertclass for which templates are anomalies.
 func (r InterfaceOperStatusChange) DefaultClass() string { return alertclass.Default(r.ID()) }
 
+// MinInterval: the state changes only with a walk, and walks are at
+// least a minute apart (the scheduler's dispatch tick never goes below
+// 30 s and the default interval is 15 min), so evaluating every 10 s
+// tick read the same rows six times over. A minute adds at most that
+// to opening and closing.
+func (InterfaceOperStatusChange) MinInterval() time.Duration { return time.Minute }
+
 func (InterfaceOperStatusChange) Runbook() string {
-	return "Fires when an interface's SNMP if_oper_status changes between successive polls. " +
-		"Investigate the device's interface for a hardware fault, an admin shutdown, or upstream " +
-		"link failure. Auto-clears once the new state has held steady through the engine's stability window."
+	return "Fires (critical) when an admin-up interface's SNMP if_oper_status is down or " +
+		"lowerLayerDown in the device's newest walk, a walk saw it up at some point (within the " +
+		"last 90 days), and it has been down for debounce_seconds (default 60) since the first " +
+		"walk after the last one that saw it up. It stays open, however long the link stays " +
+		"down, until a walk sees the interface up again or admin down. A port that was never up " +
+		"(an unused access port) does not fire. The alert also closes when the device has not " +
+		"been walked for lookback_hours (default 24) or no longer reports the interface. " +
+		"Investigate the device's interface for a hardware fault, a cable or optic, or an upstream " +
+		"link failure."
 }
 func (r InterfaceOperStatusChange) DefaultParams() map[string]any {
 	return map[string]any{"debounce_seconds": r.DebounceSeconds, "lookback_hours": r.LookbackHours}
@@ -66,6 +95,75 @@ func (r InterfaceOperStatusChange) DefaultParams() map[string]any {
 
 func (r InterfaceOperStatusChange) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
 	return r.EvaluateScoped(ctx, conn, ScopeSelector{}, r.DefaultParams())
+}
+
+// operStatusDownQuery is the rule's query. It binds lookback_hours and
+// the scope arguments (for the down_ifaces CTE), lookback_hours again
+// (for the walk history) and debounce_seconds.
+//
+// down_ifaces is the interfaces down now that were up once. The current
+// state is each interface's newest row in device_snmp_interfaces_latest
+// (argMax: until parts merge a key can have a few rows, and the status
+// must be the newest row's, so it is filtered after the GROUP BY). An
+// interface missing from its device's newest walk is no longer reported
+// and is left out: every row of a walk carries the walk's polled_at, so
+// a_latest < a_walk says so. The INNER JOIN with iface_last_up drops
+// the interfaces never seen up.
+//
+// a_down_since is the first walk after the last up walk, read from
+// device_snmp_interfaces for the keys in down_ifaces only
+// ((exporter, ifindex) leads its ORDER BY), over lookback_hours. When
+// the last up walk is older than that window, the first walk inside it
+// stands in: the interface has been down at least since then, about
+// lookback_hours (one hour or more), which is past any debounce the
+// Settings UI allows (at most 3600 s).
+func operStatusDownQuery(scopeFrag string) string {
+	return `
+WITH down_ifaces AS (
+    SELECT exporter, ifindex, a_descr, a_oper, a_last_up
+    FROM (
+        SELECT exporter, ifindex, a_descr, a_oper
+        FROM (
+            SELECT
+                exporter,
+                ifindex,
+                argMax(if_descr, polled_at)                      AS a_descr,
+                argMax(if_admin_status, polled_at)               AS a_admin,
+                argMax(if_oper_status, polled_at)                AS a_oper,
+                max(polled_at)                                   AS a_latest,
+                max(max(polled_at)) OVER (PARTITION BY exporter) AS a_walk
+            FROM device_snmp_interfaces_latest
+            WHERE polled_at >= now() - INTERVAL ? HOUR
+              AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
+            GROUP BY exporter, ifindex
+        )
+        WHERE a_admin = 'up'
+          AND a_oper IN ('down', 'lowerLayerDown')
+          AND a_latest = a_walk
+    ) AS l
+    INNER JOIN (
+        SELECT exporter, ifindex, max(last_up) AS a_last_up
+        FROM iface_last_up
+        GROUP BY exporter, ifindex
+    ) AS u USING (exporter, ifindex)
+)
+SELECT
+    IPv6NumToString(d.exporter)                   AS o_exporter,
+    d.ifindex                                     AS o_ifindex,
+    any(d.a_descr)                                AS o_descr,
+    any(d.a_oper)                                 AS o_oper,
+    any(d.a_last_up)                              AS o_last_up,
+    minIf(r.polled_at, r.polled_at > d.a_last_up) AS o_down_since
+FROM (
+    SELECT exporter, ifindex, polled_at
+    FROM device_snmp_interfaces
+    WHERE polled_at >= now() - INTERVAL ? HOUR
+      AND (exporter, ifindex) IN (SELECT exporter, ifindex FROM down_ifaces)
+) AS r
+INNER JOIN down_ifaces AS d ON r.exporter = d.exporter AND r.ifindex = d.ifindex
+GROUP BY d.exporter, d.ifindex
+HAVING o_down_since > toDateTime64(0, 3, 'UTC')
+   AND o_down_since <= now() - INTERVAL ? SECOND`
 }
 
 func (r InterfaceOperStatusChange) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
@@ -77,45 +175,11 @@ func (r InterfaceOperStatusChange) EvaluateScoped(ctx context.Context, conn driv
 	if lookbackHours <= 0 {
 		lookbackHours = 24
 	}
-	// For each (exporter, ifindex) pull the latest polled_at and the
-	// status at the latest two snapshots in the lookback window. We
-	// emit a violation when those two statuses differ AND the latest
-	// snapshot is within the debounce window — the engine's stability
-	// window then auto-closes once the new state is steady.
-	//
-	// arraySort + arraySlice lets us pull the top-2 polled_at values
-	// reliably regardless of merge ordering. The status lookup uses
-	// argMax(... , polled_at) for the most recent and a filtered
-	// argMax with the prior polled_at for the second-most-recent.
 	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
-	q := `
-SELECT
-    IPv6NumToString(exporter) AS exporter_ip,
-    ifindex,
-    argMax(if_descr, polled_at) AS if_descr,
-    argMax(if_oper_status, polled_at) AS curr_status,
-    argMaxIf(if_oper_status, polled_at, polled_at < latest) AS prev_status,
-    latest
-FROM (
-    SELECT
-        exporter,
-        ifindex,
-        if_descr,
-        if_oper_status,
-        polled_at,
-        max(polled_at) OVER (PARTITION BY exporter, ifindex) AS latest
-    FROM device_snmp_interfaces
-    WHERE polled_at >= now() - INTERVAL ? HOUR` + scopeFrag + `
-)
-GROUP BY exporter, ifindex, latest
-HAVING curr_status != ''
-   AND prev_status != ''
-   AND curr_status != prev_status
-   AND latest >= now() - INTERVAL ? SECOND`
 	args := []any{uint64(lookbackHours)}
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(debounce))
-	rows, err := conn.Query(ctx, q, args...)
+	args = append(args, uint64(lookbackHours), uint64(debounce))
+	rows, err := conn.Query(ctx, operStatusDownQuery(scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("interface_oper_status_change: %w", err)
 	}
@@ -123,48 +187,52 @@ HAVING curr_status != ''
 	var out []Violation
 	for rows.Next() {
 		var (
-			rawExporter, ifDescr, curr, prev string
-			ifindex                          uint32
-			lastPolled                       time.Time // DateTime64; scanned to keep the column order, not rendered
+			rawExporter, ifDescr, curr string
+			ifindex                    uint32
+			lastUp, downSince          time.Time
 		)
-		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &curr, &prev, &lastPolled); err != nil {
+		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &curr, &lastUp, &downSince); err != nil {
 			return nil, err
 		}
-		exporter := unmap4in6(rawExporter)
-		v := buildOperStatusViolation(exporter, ifindex, ifDescr, prev, curr)
-		out = append(out, v)
+		out = append(out, buildOperStatusViolation(unmap4in6(rawExporter), ifindex, ifDescr, curr, lastUp, downSince))
 	}
 	return out, rows.Err()
 }
 
 // buildOperStatusViolation is split out so unit tests can verify the
-// formatting without touching ClickHouse.
-func buildOperStatusViolation(exporter string, ifindex uint32, ifDescr, prev, curr string) Violation {
+// formatting without touching ClickHouse. curr is the interface's
+// current status (down or lowerLayerDown); lastUp is the newest walk
+// that saw it up and downSince the first walk after that one (or, when
+// lastUp is older than lookback_hours, the oldest walk inside it).
+//
+// The group key is the one the rule has always used, so an alert opened
+// before the rule changed stays the same alert.
+func buildOperStatusViolation(exporter string, ifindex uint32, ifDescr, curr string, lastUp, downSince time.Time) Violation {
 	label := ifDescr
 	if label == "" {
 		label = fmt.Sprintf("ifindex %d", ifindex)
 	}
 	scope := fmt.Sprintf("%s · %s", exporter, label)
-	severity := SeverityWarning
-	if curr == "down" || curr == "lowerLayerDown" {
-		severity = SeverityCritical
-	}
 	return Violation{
 		Scope:    scope,
 		GroupKey: fmt.Sprintf("operstatus_%s_%d", exporter, ifindex),
-		Title:    fmt.Sprintf("Interface %s on %s changed: %s → %s", label, exporter, prev, curr),
+		Title:    fmt.Sprintf("Interface %s on %s is %s (up → %s)", label, exporter, curr, curr),
 		Body: fmt.Sprintf(
-			"SNMP if_oper_status for %s (ifindex %d) on %s transitioned from %q to %q. "+
-				"This usually indicates a link event — admin shutdown, cable pull, or upstream failure.",
-			label, ifindex, exporter, prev, curr,
+			"SNMP if_oper_status for %s (ifindex %d) on %s is %q while the interface is admin up. "+
+				"A walk last saw it up at %s; it has been down at least since the walk at %s. "+
+				"This usually indicates a link event: cable or optic, far-end shutdown, or upstream failure.",
+			label, ifindex, exporter, curr,
+			lastUp.UTC().Format(time.RFC3339), downSince.UTC().Format(time.RFC3339),
 		),
-		Severity: severity,
+		Severity: SeverityCritical,
 		Labels: map[string]string{
 			"exporter":    exporter,
 			"ifindex":     fmt.Sprintf("%d", ifindex),
 			"if_descr":    ifDescr,
-			"prev_status": prev,
+			"prev_status": "up",
 			"curr_status": curr,
+			"last_up":     lastUp.UTC().Format(time.RFC3339),
+			"down_since":  downSince.UTC().Format(time.RFC3339),
 		},
 	}
 }

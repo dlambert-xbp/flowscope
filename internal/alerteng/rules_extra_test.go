@@ -10,6 +10,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"github.com/dlambert-xbp/flowscope/internal/settings"
+	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
 // These tests exercise the pure-function violation builders that the
@@ -17,9 +18,11 @@ import (
 // coverage lives in the integration tests added in slice 5.
 
 func TestBuildOperStatusViolation_DownIsCritical(t *testing.T) {
-	v := buildOperStatusViolation("10.0.0.1", 3, "Gi0/0/3", "up", "down")
+	lastUp := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	downSince := lastUp.Add(15 * time.Minute)
+	v := buildOperStatusViolation("10.0.0.1", 3, "Gi0/0/3", "down", lastUp, downSince)
 	if v.Severity != SeverityCritical {
-		t.Errorf("severity = %q; want %q on transition to down", v.Severity, SeverityCritical)
+		t.Errorf("severity = %q; want %q for a down interface", v.Severity, SeverityCritical)
 	}
 	if !strings.Contains(v.Title, "up → down") {
 		t.Errorf("title %q missing transition arrow", v.Title)
@@ -27,22 +30,65 @@ func TestBuildOperStatusViolation_DownIsCritical(t *testing.T) {
 	if v.Labels["prev_status"] != "up" || v.Labels["curr_status"] != "down" {
 		t.Errorf("labels missing prev/curr: %v", v.Labels)
 	}
+	if v.Labels["last_up"] != "2026-12-01T10:00:00Z" || v.Labels["down_since"] != "2026-12-01T10:15:00Z" {
+		t.Errorf("last_up / down_since labels = %q / %q", v.Labels["last_up"], v.Labels["down_since"])
+	}
+	// The group key is the one the rule used before it held the alert
+	// open, so an alert opened by the older rule stays the same alert.
 	if v.GroupKey != "operstatus_10.0.0.1_3" {
 		t.Errorf("group_key = %q; want operstatus_10.0.0.1_3", v.GroupKey)
 	}
 }
 
-func TestBuildOperStatusViolation_UpIsWarning(t *testing.T) {
-	v := buildOperStatusViolation("10.0.0.1", 4, "Gi0/0/4", "down", "up")
-	if v.Severity != SeverityWarning {
-		t.Errorf("severity = %q; want %q on recovery", v.Severity, SeverityWarning)
+func TestBuildOperStatusViolation_LowerLayerDownIsCritical(t *testing.T) {
+	now := time.Now()
+	v := buildOperStatusViolation("10.0.0.1", 4, "Et4", "lowerLayerDown", now.Add(-time.Hour), now.Add(-30*time.Minute))
+	if v.Severity != SeverityCritical {
+		t.Errorf("severity = %q; want %q for lowerLayerDown", v.Severity, SeverityCritical)
+	}
+	if v.Labels["curr_status"] != "lowerLayerDown" {
+		t.Errorf("curr_status = %q; want lowerLayerDown", v.Labels["curr_status"])
 	}
 }
 
 func TestBuildOperStatusViolation_FallsBackToIfindex(t *testing.T) {
-	v := buildOperStatusViolation("10.0.0.1", 7, "", "up", "down")
+	now := time.Now()
+	v := buildOperStatusViolation("10.0.0.1", 7, "", "down", now.Add(-time.Hour), now)
 	if !strings.Contains(v.Scope, "ifindex 7") {
 		t.Errorf("scope %q should include ifindex fallback", v.Scope)
+	}
+}
+
+// TestOperStatusDownQuery_Binds checks the query's placeholders line up
+// with the arguments EvaluateScoped binds, for a scope that uses both
+// dimensions, and that the walk history is read only for the
+// interfaces that are down now.
+func TestOperStatusDownQuery_Binds(t *testing.T) {
+	scope := ScopeSelector{Exporters: []string{"10.0.0.1", "10.0.0.2"}, IfIndex: []uint32{7, 3}}
+	frag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
+	q := operStatusDownQuery(frag)
+	// lookback, the scope, lookback again, debounce.
+	if got, want := strings.Count(q, "?"), 1+len(scopeArgs)+2; got != want {
+		t.Fatalf("placeholders = %d; want %d", got, want)
+	}
+	if !strings.Contains(q, "FROM device_snmp_interfaces_latest") {
+		t.Error("current state must come from device_snmp_interfaces_latest")
+	}
+	if !strings.Contains(q, "(exporter, ifindex) IN (SELECT exporter, ifindex FROM down_ifaces)") {
+		t.Error("walk history must be read only for the interfaces down now")
+	}
+	if !strings.Contains(q, store.SQLHiddenExporters) {
+		t.Error("hidden senders must be left out")
+	}
+	if !strings.Contains(q, "FROM iface_last_up") {
+		t.Error("whether an interface was ever up must come from iface_last_up")
+	}
+}
+
+func TestInterfaceOperStatusChange_MinInterval(t *testing.T) {
+	var r Rule = InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24}
+	if got := minIntervalOf(r); got != time.Minute {
+		t.Errorf("MinInterval = %v; want 1m", got)
 	}
 }
 

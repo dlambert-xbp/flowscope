@@ -155,6 +155,10 @@ services:
       FLOWSCOPE_CLICKHOUSE_DSN: "clickhouse://flowscope:flowscope@clickhouse:9000/flowscope"
       FLOWSCOPE_ALERT_TICK: "10s"
       FLOWSCOPE_METRICS_ADDR: ":9101"
+      # The snmp service's default walk interval: keep it equal to
+      # FLOWSCOPE_SNMP_INTERVAL under snmp. device_unreachable waits three
+      # walk intervals for a device whose SNMP binding sets none.
+      FLOWSCOPE_SNMP_INTERVAL: "15m"
       # Webhook dispatcher needs the same master key as snmp + api to
       # decrypt endpoint secret_ct. Mount via the same file: ref.
       FLOWSCOPE_SNMP_KEY_REF: "file:/run/secrets/snmp_master"
