@@ -43,8 +43,8 @@
      NetFlow and IPFIX tell apart at a glance. Not states. */
   --color-src-netflow: #e6d04a;
   --color-src-netflow-wash: rgba(230, 208, 74, 0.12);
-  --color-src-ipfix: #f06aa8;
-  --color-src-ipfix-wash: rgba(240, 106, 168, 0.12);
+  --color-src-ipfix: #4a98fe;
+  --color-src-ipfix-wash: rgba(74, 152, 254, 0.12);
 
   --font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
@@ -94,8 +94,8 @@
 
   --color-src-netflow: #564600;
   --color-src-netflow-wash: rgba(235, 205, 30, 0.40);
-  --color-src-ipfix: #8a1050;
-  --color-src-ipfix-wash: rgba(232, 72, 150, 0.24);
+  --color-src-ipfix: #04467c;
+  --color-src-ipfix-wash: rgba(40, 120, 220, 0.24);
 
   /* Marks: dots, bars, borders and chart strokes. The state colours
      above are dark enough to read as text on this ground, which makes
