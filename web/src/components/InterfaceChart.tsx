@@ -11,11 +11,19 @@ import {
 } from '../timeRange'
 import { useTheme } from '../theme'
 import { TimeseriesChart, resolveColor } from './TimeseriesChart'
+import { EventsCount, EventsToggle, useChartEvents, useEventsOn } from './ChartEvents'
 
 // Per-interface ingress/egress line chart on the Devices tab. The
 // data shaping + section chrome stays here; the actual rendering
 // (uPlot wrapper, drag-to-zoom, theme awareness, reset affordance)
 // lives in the shared TimeseriesChart primitive.
+//
+// The chart also marks the device's events in the window: the alerts
+// that opened in it and the anomalies seen in it (ChartEvents). They
+// are the device's, not this interface's alone: an alert on a
+// neighbouring port, or on the device itself, is often why this rate
+// moved. A lookup that fails leaves the chart as it is and says so in
+// the line under it.
 export function InterfaceChart({
   exporter,
   ifindex,
@@ -44,6 +52,8 @@ export function InterfaceChart({
         ? prev
         : undefined,
   })
+  const [eventsOn, setEventsOn] = useEventsOn()
+  const events = useChartEvents(exporter, range, rangeKey, eventsOn)
   const points = ts.data?.points ?? []
   const meta = ts.data
   const exporterLabel =
@@ -74,8 +84,11 @@ export function InterfaceChart({
         title={`${ifaceLabel} · ${exporterLabel}`}
         sub={aliasLabel ? aliasLabel : `${fromFlows ? 'estimated from flow records' : 'counter timeseries'} · ${winLabel}`}
         right={
-          <span data-testid="iface-chart-source">
-            <SourceBadge>{fromFlows ? 'SOURCE · FLOWS · ESTIMATE' : 'SOURCE · COUNTERS · 1s SAMPLE'}</SourceBadge>
+          <span className="inline-flex items-baseline gap-3">
+            <EventsToggle on={eventsOn} onChange={setEventsOn} />
+            <span data-testid="iface-chart-source">
+              <SourceBadge>{fromFlows ? 'SOURCE · FLOWS · ESTIMATE' : 'SOURCE · COUNTERS · 1s SAMPLE'}</SourceBadge>
+            </span>
           </span>
         }
       />
@@ -89,14 +102,15 @@ export function InterfaceChart({
           loading={ts.isLoading}
           error={ts.error as Error | undefined}
           emptyLabel="no points yet · waiting for the next sample interval"
+          markers={eventsOn ? events.markers : undefined}
         />
-        <Legend points={points} />
+        <Legend points={points} right={eventsOn ? <EventsCount events={events} /> : null} />
       </div>
     </div>
   )
 }
 
-function Legend({ points }: { points: InterfaceTimeseriesPoint[] }) {
+function Legend({ points, right }: { points: InterfaceTimeseriesPoint[]; right?: ReactNode }) {
   const last = points[points.length - 1]
   return (
     <div className="mt-2 flex gap-5 font-mono text-[11px] text-dim tabular">
@@ -108,6 +122,7 @@ function Legend({ points }: { points: InterfaceTimeseriesPoint[] }) {
         <span className="inline-block w-3 h-0.5 bg-ok" />
         out · <strong className="text-text">{last ? fmt.bps(last.out_bps) : '—'}</strong>
       </span>
+      {right}
     </div>
   )
 }
