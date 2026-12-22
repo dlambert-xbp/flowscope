@@ -6,7 +6,7 @@ The full rules are in [CLAUDE.md](CLAUDE.md#working-agreement); build detail is 
 
 ## Prerequisites
 
-Go 1.25+, Node.js 20+, and Docker with Compose v2 for the local stack, integration tests and the end-to-end suite.
+Go 1.26+, Node.js 20+, and Docker with Compose v2 for the local stack, integration tests and the end-to-end suite.
 
 ## Build and test
 

@@ -28,10 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Matrix kept narrow on purpose: go.mod pins 1.25.0 and CLAUDE.md
-        # says "Go 1.25+". Add another version here only if we actually
+        # Matrix kept narrow on purpose: go.mod pins 1.26.0 and CLAUDE.md
+        # says "Go 1.26+". Add another version here only if we actually
         # ship on it.
-        go: ['1.25.x']
+        go: ['1.26.x']
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -90,7 +90,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25.x'
+          go-version: '1.26.x'
           cache: true
 
       - name: Verify docker daemon

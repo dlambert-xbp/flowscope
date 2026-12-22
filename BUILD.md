@@ -6,7 +6,7 @@ There are three levels you can build at, in increasing fidelity:
 
 | Level | What you get | Time | Needs |
 |---|---|---|---|
-| **1 — Native** | Go binaries + tests + React bundle, no DB | seconds | Go 1.25+, Node 20+ |
+| **1 — Native** | Go binaries + tests + React bundle, no DB | seconds | Go 1.26+, Node 20+ |
 | **2 — Local Docker stack** | ClickHouse + all four Go services + the SPA, real end-to-end | ~1 min | Docker Desktop |
 | **3 — Self-hosted ClickHouse on Azure** | Production data tier on a Premium SSD VM | 3–5 min | Azure CLI, an Azure subscription |
 
@@ -180,7 +180,7 @@ The two static design mocks in [`mock/`](mock/) are historical — they were the
 - **SNMP walks end `partial` and the snmp service logs `replies in a row lost`.** The device answers, but some of its replies never reach the collector. A reply larger than the path MTU leaves the device as IP fragments, and a firewall, NAT or load-balancing hop that mishandles fragments drops the whole reply. The walker asks for pages whose replies should fit in one packet of about 1,200 bytes, resends a lost one with a smaller page, and gives up on the walk after three losses in a row. `flowscope_snmp_replies_lost_total{exporter}` on the snmp service's `/metrics` counts every lost reply, and a partial walk keeps the last complete interface list rather than writing an incomplete one. A CPU, memory, storage or sensor table that cannot be read whole is left out of that walk the same way, and counted in `flowscope_snmp_walk_failures_total{stage="resources"}`; the device keeps its last readings. If a device stays partial, find the hop that drops its replies: compare the path MTU between the device and the collector with the reply sizes, and check the firewalls in between for fragment handling.
 - **Webhooks stop arriving.** The alert service posts each opened or closed alert to every enabled webhook. It tries a post up to three times (a 4xx answer other than 408 or 429 is not retried) and writes one that still fails to the audit log; `flowscope_webhook_dispatch_failures_total{kind,reason}` on the alert service's `/metrics` (port 9101) counts those. If ClickHouse errors stop the dispatcher reading new alerts or its delivery ledger, it posts nothing until it can, counting each try in `flowscope_webhook_dispatcher_errors_total{stage}`, and then carries on from where it stopped. A delivery it could not record in the ledger is counted there too, as `stage="ledger_write"`; that alert may be posted twice.
 - **Race detector unavailable on Windows.** `go test -race` requires cgo + a C compiler. CI on Linux runs it; locally on Windows, install MSYS2 / mingw-w64 or use WSL.
-- **`docker compose build` fails on Go version mismatch.** The Dockerfiles expect `golang:1.25-alpine` matching `go.mod`'s directive. If you bump dependencies that require a newer Go, update both.
+- **`docker compose build` fails on Go version mismatch.** The Dockerfiles expect `golang:1.26-alpine` matching `go.mod`'s directive. If you bump dependencies that require a newer Go, update both.
 - **ClickHouse memory pressure on small dev hosts.** The official image wants ~1 GiB minimum. If Docker Desktop is starved, raise its memory limit in Settings → Resources.
 - **`cmd/api` exits immediately with `FLOWSCOPE_CLICKHOUSE_DSN is required`.** Unlike `cmd/ingest`, the API does not have a no-DB mode. Set the DSN env var or run via compose.
 

@@ -6,7 +6,7 @@ This document is the developer-facing companion to [VISION.md](VISION.md). VISIO
 
 ## Stack at a glance
 
-- **Backend services**: Go 1.25+ — `ingest`, `api`, `alert`, `snmp`, plus the one-shot `init` job and the `synth` traffic generator. `gnmi` is planned (VISION.md Phase 3) and not in the tree yet. One module, multiple internal packages, multiple binaries built from `cmd/<service>/main.go`.
+- **Backend services**: Go 1.26+ — `ingest`, `api`, `alert`, `snmp`, plus the one-shot `init` job and the `synth` traffic generator. `gnmi` is planned (VISION.md Phase 3) and not in the tree yet. One module, multiple internal packages, multiple binaries built from `cmd/<service>/main.go`.
 - **Frontend**: React 19 + TypeScript + Vite. Tailwind + TanStack Query + uPlot. Lives in `web/`.
 - **Storage**: ClickHouse (warm + cold via TTL tiering). In-process Go ring buffer per ingest replica for sub-second hot views.
 - **Deployment**: Helm chart targeting AKS or Azure Container Apps, and a docker compose stack for single-host installs. Bicep for the Azure substrate — today that is the ClickHouse VM only (`deploy/infra/`).
