@@ -86,9 +86,9 @@ const (
 	// 7/8 (just before a table grows) and 7/16 (just after), so 38-75
 	// bytes of live heap; 2M entries is 75-150 MB, and up to about twice
 	// that in RSS with the default GOGC. TestCumulative_MemoryPerEntry
-	// measures it (1M entries) and fails above 120 bytes; the range above
-	// is computed, not yet measured (the test could not run where this
-	// was written).
+	// measures it (1M entries) and fails above 120 bytes; on linux/amd64
+	// with Go 1.26 it measured 84 bytes per entry (about 170 MB of heap
+	// at the 2M cap).
 	DefaultCumulativeMaxEntries = 2_000_000
 
 	// DefaultCumulativePeriod is the generation rotation period, and
