@@ -257,7 +257,10 @@ notice immediately if broken:
     the hops selector, the search box and the unmonitored toggle
     change what is drawn and are in the address,
     survive a reload and leave the address with the tab; a pair with
-    parallel links lists each; a graph of more than 60 devices says
+    parallel links lists each; a link and a device are buttons that
+    name themselves, Enter or Space picks the one the keyboard is on,
+    Escape lets go of a link, and the keyboard stays on a device the
+    map was centred on with it; a graph of more than 60 devices says
     how many it left out; a failed graph is an error and never an
     empty map. A trace opened from the address asks for the flow and
     the page's time range once, shows the hops, the inferred steps,

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, fmt } from '../api'
 import type {
   TopologyEdge,
@@ -14,16 +14,19 @@ import { toApi, type TimeRange } from '../timeRange'
 import { DataTable, Th } from './sortable'
 import {
   HOP_KIND_LABEL,
+  MAP_NODE_R,
+  MAP_PANE,
   TOPO_NODE_CAP,
   TRACE_NODE_H,
   TRACE_NODE_W,
   groupPairs,
   ifaceText,
   isStale,
-  layoutRadial,
+  layoutFocused,
   layoutTrace,
   layoutWhole,
   neighbourhood,
+  pairLabel,
   parseTraceForm,
   protoLabel,
   sameTrace,
@@ -34,6 +37,7 @@ import {
   traceFormOf,
   traceHighlight,
   traceRows,
+  type LabelPlace,
   type LinkPair,
   type WholeMap,
   type Point,
@@ -51,8 +55,12 @@ const WARN = 'var(--color-warn-mark, var(--color-warn))'
 const ACCENT = 'var(--color-accent)'
 const LINE = 'var(--color-faint)'
 
-const NODE_R = 15
+const NODE_R = MAP_NODE_R
 const MAP_HEIGHT = 540
+// The map's width is measured to the nearest this many pixels, so that
+// dragging the window's edge does not lay the picture out again at
+// every pixel.
+const PANE_STEP = 40
 const ZOOM_MIN = 0.5
 const ZOOM_MAX = 4
 const ZOOM_STEP = 1.4
@@ -279,9 +287,15 @@ function MapBody({
   // With no device named the map is the whole network; with one, that
   // device and what is within reach of it.
   const focus = state.focus
+  // The box the map is drawn in. The layout is fitted to it, so that
+  // names are a readable size on this screen and not only on a wide
+  // one. Until it has been measured it is taken to be a wide one.
+  const paneRef = useRef<HTMLDivElement>(null)
+  const [paneW, setPaneW] = useState(MAP_PANE.w)
+  const pane = useMemo(() => ({ w: paneW, h: MAP_HEIGHT }), [paneW])
   const whole = useMemo(
-    () => (focus === null ? layoutWhole(data, TOPO_NODE_CAP, state.unmonitored) : null),
-    [data, focus, state.unmonitored],
+    () => (focus === null ? layoutWhole(data, TOPO_NODE_CAP, state.unmonitored, pane) : null),
+    [data, focus, state.unmonitored, pane],
   )
   const hood = useMemo(
     () =>
@@ -293,8 +307,8 @@ function MapBody({
   const shown = whole ?? hood
   const pairs = useMemo(() => groupPairs(shown.edges), [shown.edges])
   const layout = useMemo(
-    () => whole ?? layoutRadial(focus ?? '', hood.nodes, pairs),
-    [whole, focus, hood.nodes, pairs],
+    () => whole ?? layoutFocused(focus ?? '', hood.nodes, pairs, pane),
+    [whole, focus, hood.nodes, pairs, pane],
   )
   const direction = state.trace ? shownDirection(trace.data, state.reverse) : null
   const highlight = useMemo(() => traceHighlight(direction), [direction])
@@ -310,8 +324,28 @@ function MapBody({
     setSelection(null)
     onChange({ ...state, view: 'map', focus: id })
   }
+  // The device a key press centred the map on. The picture is drawn
+  // again around it, and the keyboard's place must not be lost with the
+  // old one: the new picture takes it from here.
+  const refocus = useRef<string | null>(null)
 
   const focusMissing = state.focus !== null && hood.nodes.length === 0
+  // Measured before the first paint, so the picture is not seen laid
+  // out for a pane it is not in. The box is absent while the centre is
+  // not in the graph, hence the dependency.
+  useLayoutEffect(() => {
+    const el = paneRef.current
+    if (!el) return
+    const read = () => {
+      const w = el.getBoundingClientRect().width
+      if (w > 0) setPaneW(Math.max(PANE_STEP, Math.round(w / PANE_STEP) * PANE_STEP))
+    }
+    read()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(read)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [focusMissing])
   const shownHops = direction ? direction.hops.filter((h) => layout.positions.has(h.id)).length : 0
 
   return (
@@ -358,8 +392,19 @@ function MapBody({
           .
         </div>
       ) : (
-        <div className="grid gap-4" style={{ gridTemplateColumns: 'minmax(0, 1fr) 300px' }}>
-          <div className="min-w-0">
+        <div
+          className="grid gap-4"
+          style={{ gridTemplateColumns: 'minmax(0, 1fr) 300px' }}
+          // Escape lets go of the link that was picked, from the map or
+          // from the panel that describes it.
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && selection !== null) {
+              e.stopPropagation()
+              setSelection(null)
+            }
+          }}
+        >
+          <div className="min-w-0" ref={paneRef}>
             <MapCanvas
               // A new centre is a new picture: pan and zoom start over.
               key={focus ?? ''}
@@ -372,6 +417,7 @@ function MapBody({
               selected={selected}
               onNode={focusOn}
               onPair={(id) => setSelection({ kind: 'pair', id })}
+              refocus={refocus}
             />
             <div className="mt-2 font-mono text-[11px] text-faint flex flex-wrap gap-x-4 gap-y-1">
               <span data-testid="topology-count">
@@ -546,7 +592,7 @@ function MapLegend() {
         </svg>
         on the traced path
       </span>
-      <span>click a device to centre on it · drag to move</span>
+      <span>click a device to centre on it · drag to move · Tab, then Enter, picks a link or a device</span>
     </div>
   )
 }
@@ -565,18 +611,34 @@ function MapCanvas({
   selected,
   onNode,
   onPair,
+  refocus,
 }: {
   focus: string
   nodes: readonly TopologyNode[]
   pairs: readonly LinkPair[]
-  layout: { positions: Map<string, Point>; viewBox: ViewBox }
+  layout: { positions: Map<string, Point>; viewBox: ViewBox; labels: Map<string, LabelPlace>; labelSize: number }
   generatedAt: string
   highlight: { nodeIds: Set<string>; edgeIds: Set<string> }
   selected: Selection | null
   onNode: (id: string) => void
   onPair: (id: string) => void
+  // Names the device the keyboard should be on when this picture is
+  // first drawn; see MapBody.
+  refocus: { current: string | null }
 }) {
   const svgRef = useRef<SVGSVGElement>(null)
+  useEffect(() => {
+    const id = refocus.current
+    if (id === null) return
+    refocus.current = null
+    const marks = svgRef.current?.querySelectorAll<SVGGElement>('[data-testid="topology-node"]') ?? []
+    for (const el of marks) {
+      if (el.getAttribute('data-node-id') === id) {
+        el.focus()
+        break
+      }
+    }
+  }, [refocus])
   // Pan (in drawing units) and zoom of this picture. Local on purpose:
   // where the operator dragged the map to is not something a link to
   // the page should carry.
@@ -629,8 +691,16 @@ function MapCanvas({
     }
     act()
   }
+  // Enter and Space do what a click does. Space would otherwise scroll
+  // the pane.
+  const keyed = (act: () => void) => (e: React.KeyboardEvent) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    e.preventDefault()
+    act()
+  }
 
   const byId = new Map(nodes.map((n) => [n.id, n]))
+  const nameOf = (id: string) => byId.get(id)?.label || id
   const zoomButton = 'w-7 h-7 border border-line bg-surface text-dim hover:text-text font-mono text-[13px] leading-none'
 
   return (
@@ -638,8 +708,10 @@ function MapCanvas({
       <svg
         ref={svgRef}
         data-testid="topology-svg"
-        role="img"
-        aria-label={focus === '' ? 'Link map of the whole network' : `Link map centred on ${byId.get(focus)?.label || focus}`}
+        // A group, not an image: the links and devices in it can be
+        // reached and picked from the keyboard.
+        role="group"
+        aria-label={focus === '' ? 'Link map of the whole network' : `Link map centred on ${nameOf(focus)}`}
         viewBox={`${x} ${y} ${w} ${h}`}
         preserveAspectRatio="xMidYMid meet"
         width="100%"
@@ -661,8 +733,15 @@ function MapCanvas({
               data-pair-id={p.id}
               data-on-trace={onTrace ? '1' : '0'}
               data-stale={stale ? '1' : '0'}
+              role="button"
+              tabIndex={0}
+              aria-pressed={picked}
+              aria-label={`${pairLabel(p, nameOf)}${stale ? ', not seen for 30 min' : ''}${
+                onTrace ? ', on the traced path' : ''
+              }`}
               onClick={clicked(() => onPair(p.id))}
-              className="cursor-pointer"
+              onKeyDown={keyed(() => onPair(p.id))}
+              className="topo-key cursor-pointer"
             >
               <title>
                 {`${byId.get(p.source)?.label || p.source} – ${byId.get(p.target)?.label || p.target}: ${p.edges.length} ${
@@ -671,6 +750,19 @@ function MapCanvas({
               </title>
               {/* A wide line nobody sees: a 1.5px line is too thin to click. */}
               <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="transparent" strokeWidth={14} />
+              {/* Shown while the keyboard is on this link (index.css). */}
+              <line
+                className="topo-ring"
+                data-testid="topology-link-ring"
+                x1={a.x}
+                y1={a.y}
+                x2={b.x}
+                y2={b.y}
+                stroke={ACCENT}
+                strokeWidth={9}
+                strokeOpacity={0.55}
+                strokeLinecap="round"
+              />
               <line
                 x1={a.x}
                 y1={a.y}
@@ -703,6 +795,12 @@ function MapCanvas({
           const isFocus = n.id === focus
           const stroke = onTrace ? ACCENT : n.discovered ? LINE : n.reachable ? OK : LINE
           const state = n.discovered ? 'not monitored' : n.reachable ? 'heard from in the last 5 min' : 'not heard from'
+          const full = n.label || n.id
+          const centre = () => {
+            // The picture is drawn again only when the centre changes.
+            if (!isFocus) refocus.current = n.id
+            onNode(n.id)
+          }
           return (
             <g
               key={n.id}
@@ -711,16 +809,33 @@ function MapCanvas({
               data-on-trace={onTrace ? '1' : '0'}
               data-focus={isFocus ? '1' : '0'}
               data-state={n.discovered ? 'unmonitored' : n.reachable ? 'reachable' : 'unreachable'}
+              role="button"
+              tabIndex={0}
+              aria-label={`${full}${n.address && n.address !== n.label ? ` (${n.address})` : ''}: ${state}${
+                onTrace ? ', on the traced path' : ''
+              }${isFocus ? '; the map is centred on it' : '; centre the map on it'}`}
               onClick={clicked(() => onNode(n.id))}
-              className="cursor-pointer"
+              onKeyDown={keyed(centre)}
+              className="topo-key cursor-pointer"
               // Not heard from is dimmed; the legend and the panel say
               // it in words too.
               opacity={!n.discovered && !n.reachable && !onTrace ? 0.55 : 1}
             >
-              <title>{`${n.label || n.id}${n.address && n.address !== n.label ? ` (${n.address})` : ''}: ${state}${
+              <title>{`${full}${n.address && n.address !== n.label ? ` (${n.address})` : ''}: ${state}${
                 onTrace ? ', on the traced path' : ''
               }`}</title>
               {isFocus && <circle cx={p.x} cy={p.y} r={NODE_R + 6} fill="none" stroke={ACCENT} strokeWidth={1} />}
+              {/* Shown while the keyboard is on this device (index.css). */}
+              <circle
+                className="topo-ring"
+                data-testid="topology-node-ring"
+                cx={p.x}
+                cy={p.y}
+                r={NODE_R + 3.5}
+                fill="none"
+                stroke={ACCENT}
+                strokeWidth={3}
+              />
               <circle
                 cx={p.x}
                 cy={p.y}
@@ -730,17 +845,46 @@ function MapCanvas({
                 strokeWidth={onTrace ? 4 : n.discovered ? 1.5 : 2.5}
                 strokeDasharray={n.discovered ? '4 3' : undefined}
               />
-              <text
-                x={p.x}
-                y={p.y + NODE_R + 14}
-                textAnchor="middle"
-                fontSize={11}
-                fill="currentColor"
-                className="font-mono"
-              >
-                {shortLabel(n.label || n.id, 22)}
-              </text>
             </g>
+          )
+        })}
+        {/* Names are drawn last, over everything, and outside their
+            device's group: the group is then the circle alone, so its
+            middle is always on the circle. */}
+        {nodes.map((n) => {
+          const label = layout.labels.get(n.id)
+          if (!label) return null
+          const full = n.label || n.id
+          return (
+            // Where the layout put it: clear of this device's links. The
+            // outline in the page's colour keeps a name readable where
+            // something does pass behind it. A click on a name is a
+            // click on its device; the keyboard and a screen reader
+            // have the device itself.
+            <text
+              key={n.id}
+              data-testid="topology-node-label"
+              data-node-id={n.id}
+              data-side={label.side}
+              data-clear={label.clear ? '1' : '0'}
+              aria-hidden="true"
+              x={label.anchor === 'start' ? label.x - label.w / 2 : label.anchor === 'end' ? label.x + label.w / 2 : label.x}
+              y={label.y + layout.labelSize * 0.35}
+              textAnchor={label.anchor}
+              fontSize={layout.labelSize}
+              fill="currentColor"
+              stroke="var(--color-ink)"
+              strokeWidth={layout.labelSize * 0.28}
+              strokeLinejoin="round"
+              paintOrder="stroke"
+              opacity={!n.discovered && !n.reachable && !highlight.nodeIds.has(n.id) ? 0.55 : 1}
+              onClick={clicked(() => onNode(n.id))}
+              className="font-mono cursor-pointer"
+            >
+              {/* The whole name, when the one drawn is cut short. */}
+              <title>{full}</title>
+              {label.text}
+            </text>
           )
         })}
       </svg>

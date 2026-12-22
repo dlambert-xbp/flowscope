@@ -337,3 +337,11 @@ table.fs-pin > tbody > tr.bg-accent-wash > td:last-child:not([colspan]) {
   border-left: 1px solid var(--color-accent);
   border-right: 1px solid var(--color-accent);
 }
+
+/* Topology map: a link or a device that the keyboard is on. The browser's
+   own outline would be the box around a slanted line, so the map draws
+   a ring of its own (.topo-ring, in the accent colour) and shows it
+   only for keyboard focus. */
+.topo-key { outline: none; }
+.topo-key .topo-ring { opacity: 0; pointer-events: none; }
+.topo-key:focus-visible .topo-ring { opacity: 1; }

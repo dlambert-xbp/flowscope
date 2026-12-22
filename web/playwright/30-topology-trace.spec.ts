@@ -347,6 +347,56 @@ test('“Open device” leaves the topology for that device', async ({ page }) =
   expect(param(page, 'tfocus')).toBeNull()
 })
 
+test('a link and a device are picked from the keyboard, and Escape lets go of the link', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  await stubDevices(page)
+  await stubTopology(page)
+  await page.goto('/?tab=devices&topo=map')
+  await expect(page.getByTestId('topology-whole-summary')).toBeVisible()
+
+  // A link is a button that says both ends and both ports.
+  const link = page.locator(`[data-testid="topology-link"][data-pair-id="${CORE}<>${LEAF3}"]`)
+  await expect(link).toHaveAttribute('tabindex', '0')
+  await expect(link).toHaveAttribute('role', 'button')
+  await expect(link).toHaveAttribute('aria-label', 'Link between core-01 and leaf-03: Ethernet3 to Ethernet49')
+  await expect(link).toHaveAttribute('aria-pressed', 'false')
+
+  // Enter on it shows its details, as a click does.
+  await link.focus()
+  await expect(link).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('topology-selection-title')).toHaveText('core-01 – leaf-03')
+  await expect(page.getByTestId('topology-link-row')).toHaveCount(1)
+  await expect(link).toHaveAttribute('aria-pressed', 'true')
+
+  // Escape lets go of it; the keyboard stays where it was, and Space
+  // picks it again.
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('topology-whole-summary')).toBeVisible()
+  await expect(page.getByTestId('topology-link-row')).toHaveCount(0)
+  await expect(link).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('topology-link-row')).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('topology-link-row')).toHaveCount(0)
+
+  // A device is a button too. Enter centres the map on it, and the
+  // keyboard is still on it in the picture drawn around it.
+  const leaf = nodeOf(page, LEAF2)
+  await expect(leaf).toHaveAttribute('tabindex', '0')
+  await expect(leaf).toHaveAttribute('role', 'button')
+  await expect(leaf).toHaveAttribute('aria-label', /^leaf-02 .*centre the map on it$/)
+  await leaf.focus()
+  await page.keyboard.press('Enter')
+  await expect(nodeOf(page, LEAF2)).toHaveAttribute('data-focus', '1')
+  expect(param(page, 'tfocus')).toBe(LEAF2)
+  await expect(nodeOf(page, LEAF2)).toBeFocused()
+
+  // Every device drawn has its name next to it.
+  await expect(page.getByTestId('topology-node-label')).toHaveCount(4)
+  expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
+})
+
 test('a network larger than the map says how many devices it left out', async ({ page }) => {
   const errors = recordConsoleErrors(page)
   await stubDevices(page)
