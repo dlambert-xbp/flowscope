@@ -113,9 +113,10 @@ GROUP BY exporter, ifindex`
 // list and detail:
 //
 //   - interfaces with at least one counter sample in the range, read
-//     from the per-minute rollup (counter_rollup.go; tsPred is
-//     rollupBucketPredicate, the range widened to whole minutes, as the
-//     interface list reads it; only sFlow exporters send these), and
+//     from ctrTable with ctrPred (counterRangeSource: the per-minute
+//     rollup over the range widened to whole minutes, or the samples
+//     while the backfill has not reached the range), as the interface
+//     list reads them; only sFlow exporters send these, and
 //   - interfaces in the SNMP interface table: device_snmp_interfaces_latest,
 //     over the 7 days every reader of that table uses.
 //
@@ -126,13 +127,13 @@ GROUP BY exporter, ifindex`
 // compare as they are.
 //
 // exporterPred is "" or a predicate starting with " AND ", applied to
-// both halves: its placeholders bind after tsPred's, and once more for
+// both halves: its placeholders bind after ctrPred's, and once more for
 // the second half.
-func sqlKnownInterfaces(tsPred, exporterPred string) string {
+func sqlKnownInterfaces(ctrTable, ctrPred, exporterPred string) string {
 	return `
     SELECT exporter, ifindex
-    FROM ` + counterRollupTable + `
-    WHERE ` + tsPred + exporterPred + `
+    FROM ` + ctrTable + `
+    WHERE ` + ctrPred + exporterPred + `
     UNION ALL
     SELECT exporter, ifindex
     FROM device_snmp_interfaces_latest
@@ -482,8 +483,13 @@ WHERE ` + pred + `
 // about a 1-minute average, and latest is the rate of the newest span,
 // the one ending at the interface's newest sample. An interface whose
 // only sample in the range is one is listed with no rate.
-func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
-	bucketPred, args := rollupBucketPredicate(tr)
+//
+// With rollup false (counterRollupCovers: the backfill has not reached
+// the start of the range yet), it reads the samples instead, one rate
+// per sample step, as it did before the rollup
+// (counterInterfacesSamplesSQL).
+func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string, rollup bool) (rows []InterfaceRow, total uint64, err error) {
+	_, rangePred, args := counterRangeSource(tr, rollup)
 	exporterPredicate := ""
 	if exporter != "" {
 		addr, err := netip.ParseAddr(exporter)
@@ -497,22 +503,15 @@ func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange,
 	if exporter == "" {
 		limit = fmt.Sprintf("\nLIMIT %d", interfacesListLimit)
 	}
+	where := rangePred + exporterPredicate + `
+      AND ` + sqlNotHidden("")
+	aggSQL := counterInterfacesRollupSQL(where)
+	if !rollup {
+		aggSQL = counterInterfacesSamplesSQL(where)
+	}
 	q := `
 WITH
-spans AS (` + counterSpansSQL(bucketPred+exporterPredicate+`
-      AND `+sqlNotHidden("")) + `),
-agg AS (
-    SELECT
-        exporter,
-        ifindex,
-        max(l_ts) AS last_seen,
-        toUInt64(argMaxIf(in_bps, bucket, dt_ms > 0))  AS in_latest,
-        toUInt64(argMaxIf(out_bps, bucket, dt_ms > 0)) AS out_latest,
-        toUInt64(maxIf(in_bps, dt_ms > 0))  AS in_peak,
-        toUInt64(maxIf(out_bps, dt_ms > 0)) AS out_peak
-    FROM spans
-    GROUP BY exporter, ifindex
-),
+` + aggSQL + `,
 inv AS (` + sqlLatestInventory + `),
 sif AS (` + sqlLatestSNMPInterfaces + `)
 SELECT
@@ -588,8 +587,9 @@ WHERE last_seen >= now64(3, 'UTC') - toIntervalMillisecond(?)
 // reboot) reads as 0.
 //
 // Up to counterSeriesRawMaxSeconds of range, there is a point per
-// sample step (StepSeconds 0), read from the samples. Over longer
-// ranges there is a point per minute, the rollup's spans
+// sample step (StepSeconds 0), read from the samples; also over a
+// longer range the rollup's backfill has not reached yet
+// (counterRollupCovers). Over longer ranges there is a point per minute, the rollup's spans
 // (counter_rollup.go), each an average over about a minute
 // (StepSeconds 60), so a day is 1 440 points rather than 43 200 and a
 // week of range does not read a week of samples.
@@ -602,7 +602,17 @@ func QueryInterfaceTimeseries(ctx context.Context, conn driver.Conn, exporter ne
 		args []any
 		step int
 	)
+	useRollup := false
 	if tr.Seconds() > counterSeriesRawMaxSeconds {
+		// Until the backfill reaches the start of the range, per sample,
+		// as before the rollup.
+		covers, err := counterRollupCovers(ctx, conn, tr)
+		if err != nil {
+			return nil, err
+		}
+		useRollup = covers
+	}
+	if useRollup {
 		bucketPred, bucketArgs := rollupBucketPredicate(tr)
 		step = int(counterRollupStep.Seconds())
 		q = `
@@ -779,7 +789,11 @@ func ServerNow(ctx context.Context, conn driver.Conn) (time.Time, error) {
 // ignored senders; and, in approval mode, senders still pending.
 func QueryDevices(ctx context.Context, conn driver.Conn, tr TimeRange) ([]Device, error) {
 	obsPred, obsArgs := tr.Predicate("observed")
-	tsPred, tsArgs := rollupBucketPredicate(tr)
+	rollup, err := counterRollupCovers(ctx, conn, tr)
+	if err != nil {
+		return nil, err
+	}
+	ctrTable, tsPred, tsArgs := counterRangeSource(tr, rollup)
 	q := `
 WITH
   inv AS (
@@ -807,7 +821,7 @@ WITH
   ),
   iface_agg AS (
     SELECT exporter, uniqExact(ifindex) AS iface_count
-    FROM (` + sqlKnownInterfaces(tsPred, "") + `)
+    FROM (` + sqlKnownInterfaces(ctrTable, tsPred, "") + `)
     GROUP BY exporter
   ),
   heard AS (
@@ -991,8 +1005,12 @@ GROUP BY exporter`
 	// The count always answers one row (zero when neither source knows
 	// the device), so an error here is a failed query, not a device
 	// without interfaces.
-	tsPred, tsArgs := rollupBucketPredicate(tr)
-	qi := `SELECT uniqExact(ifindex) FROM (` + sqlKnownInterfaces(tsPred, " AND exporter = ?") + `)`
+	rollup, err := counterRollupCovers(ctx, conn, tr)
+	if err != nil {
+		return nil, err
+	}
+	ctrTable, tsPred, tsArgs := counterRangeSource(tr, rollup)
+	qi := `SELECT uniqExact(ifindex) FROM (` + sqlKnownInterfaces(ctrTable, tsPred, " AND exporter = ?") + `)`
 	ifaceArgs := append([]any{}, tsArgs...)
 	ifaceArgs = append(ifaceArgs, expIP, expIP)
 	if err := conn.QueryRow(ctx, qi, ifaceArgs...).Scan(&d.IfaceCount); err != nil {

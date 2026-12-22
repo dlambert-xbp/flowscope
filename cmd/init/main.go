@@ -30,9 +30,11 @@
 //
 // Counter rollup backfill: after retention, init copies the counter
 // samples stored before migration 000035 into iface_counter_rollup_1m
-// (store.BackfillCounterRollup), once; later runs find it recorded and
-// skip it. On an install with weeks of samples this first run takes
-// longer than the others (one statement per day and exporter).
+// (store.BackfillCounterRollup), newest day first, for at most
+// FLOWSCOPE_INIT_BACKFILL_BUDGET (default 4m, 0 = no limit) per run.
+// Stopping at the budget is not a failure: init logs the days left at
+// WARN, exits 0, and the next run continues. Once done it is recorded
+// and later runs skip it.
 //
 // Audit: when the desired retention differs from the current TTL, an
 // audit_events row is written so operators can see "we shifted flow
@@ -101,18 +103,52 @@ func run() error {
 
 	// Copy the counter samples stored before migration 000035 into its
 	// per-minute rollup, which the interface list and long interface
-	// charts read, one statement per day and exporter. A no-op once done; a run
-	// stopped part way resumes after the last whole day it copied.
-	// The new api must not serve before this has finished: it reads the
-	// rollup, and history not yet copied would read as no traffic.
+	// charts read: one statement per day and exporter, newest day first,
+	// within FLOWSCOPE_INIT_BACKFILL_BUDGET per run, so an upgrade of a
+	// large install never holds init (and the rollout) for long. The next
+	// run carries on where this one stopped; until the backfill is done,
+	// readers read a range that starts before the oldest day copied from
+	// the samples, so nothing reads as no traffic. A no-op once done.
+	budget, err := parseBackfillBudget(os.Getenv("FLOWSCOPE_INIT_BACKFILL_BUDGET"))
+	if err != nil {
+		return err
+	}
 	start := time.Now()
-	if err := store.BackfillCounterRollup(ctx, conn, func(day time.Time, left int) {
+	left, err := store.BackfillCounterRollup(ctx, conn, budget, func(day time.Time, left int) {
 		slog.Info("counter rollup backfill: day copied", "day", day.Format("2006-01-02"), "days_left", left)
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("counter rollup backfill: %w", err)
 	}
-	slog.Info("counter rollup backfill done", "took", time.Since(start).Round(time.Millisecond).String())
+	took := time.Since(start).Round(time.Millisecond).String()
+	if left > 0 {
+		slog.Warn("counter rollup backfill stopped at its time budget; the next init run continues it. Until then, counter rates over ranges that reach the days not yet copied are read from the samples (slower)",
+			"days_left", left, "took", took, "budget", budget.String())
+		return nil
+	}
+	slog.Info("counter rollup backfill done", "took", took)
 	return nil
+}
+
+// defaultBackfillBudget bounds the counter rollup backfill of one init
+// run: well inside compose's one-shot timeout (600 s by default).
+const defaultBackfillBudget = 4 * time.Minute
+
+// parseBackfillBudget reads FLOWSCOPE_INIT_BACKFILL_BUDGET: a Go
+// duration, or "0" for no bound; empty is the default. Anything else is
+// an error, so a typo does not silently change how long init runs.
+func parseBackfillBudget(s string) (time.Duration, error) {
+	if s == "" {
+		return defaultBackfillBudget, nil
+	}
+	if s == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("FLOWSCOPE_INIT_BACKFILL_BUDGET: %q is not a duration like 4m or 0 for no limit", s)
+	}
+	return d, nil
 }
 
 // applyRetention runs through every entry in store.RetentionTargets,

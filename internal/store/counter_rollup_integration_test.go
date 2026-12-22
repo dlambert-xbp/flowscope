@@ -381,8 +381,12 @@ func TestCounterRollup_ViewAndBackfill(t *testing.T) {
 
 	sameRollup(t, "view", readRollup(ctx, t, conn), want)
 
+	// The helper recorded the backfill as done on the empty table, as
+	// init does on a fresh install: forget that.
+	forgetBackfill(ctx, t, conn)
+
 	// Over the view's rows: nothing changes.
-	if err := store.BackfillCounterRollup(ctx, conn, nil); err != nil {
+	if _, err := store.BackfillCounterRollup(ctx, conn, 0, nil); err != nil {
 		t.Fatalf("backfill: %v", err)
 	}
 	sameRollup(t, "backfill over the view", readRollup(ctx, t, conn), want)
@@ -398,7 +402,7 @@ func TestCounterRollup_ViewAndBackfill(t *testing.T) {
 
 	// Recorded: a second call copies nothing, even into an empty rollup.
 	integration.MustExec(ctx, t, conn, "TRUNCATE TABLE iface_counter_rollup_1m")
-	if err := store.BackfillCounterRollup(ctx, conn, nil); err != nil {
+	if _, err := store.BackfillCounterRollup(ctx, conn, 0, nil); err != nil {
 		t.Fatalf("second backfill: %v", err)
 	}
 	if got := readRollup(ctx, t, conn); len(got) != 0 {
@@ -408,7 +412,7 @@ func TestCounterRollup_ViewAndBackfill(t *testing.T) {
 	// From an empty rollup, as an upgrade finds it.
 	forgetBackfill(ctx, t, conn)
 	days := 0
-	if err := store.BackfillCounterRollup(ctx, conn, func(time.Time, int) { days++ }); err != nil {
+	if _, err := store.BackfillCounterRollup(ctx, conn, 0, func(time.Time, int) { days++ }); err != nil {
 		t.Fatalf("backfill from empty: %v", err)
 	}
 	sameRollup(t, "backfill from empty", readRollup(ctx, t, conn), want)
@@ -418,7 +422,7 @@ func TestCounterRollup_ViewAndBackfill(t *testing.T) {
 
 	// Twice, and after the parts merge: still the same.
 	forgetBackfill(ctx, t, conn)
-	if err := store.BackfillCounterRollup(ctx, conn, nil); err != nil {
+	if _, err := store.BackfillCounterRollup(ctx, conn, 0, nil); err != nil {
 		t.Fatalf("backfill again: %v", err)
 	}
 	sameRollup(t, "backfill twice", readRollup(ctx, t, conn), want)
@@ -431,7 +435,7 @@ func TestCounterRollup_ViewAndBackfill(t *testing.T) {
 	integration.MustExec(ctx, t, conn, "TRUNCATE TABLE iface_counter_rollup_1m")
 	integration.MustExec(ctx, t, conn, `INSERT INTO _flowscope_migrations (name, applied_at) VALUES (?, now64(3))`,
 		"000035_iface_counter_rollup.backfill."+t0.Add(-48*time.Hour).Format("20060102"))
-	if err := store.BackfillCounterRollup(ctx, conn, nil); err != nil {
+	if _, err := store.BackfillCounterRollup(ctx, conn, 0, nil); err != nil {
 		t.Fatalf("resumed backfill: %v", err)
 	}
 	got := readRollup(ctx, t, conn)
@@ -628,5 +632,205 @@ func TestCounterRollup_InterfaceChart(t *testing.T) {
 	ts, err = store.QueryInterfaceTimeseries(ctx, conn, exp, 3, store.TimeRange{From: from, To: to})
 	if err != nil || ts.Source != "counters" || len(ts.Points) != 0 {
 		t.Fatalf("one sample: err=%v source=%q points=%d, want counters and none", err, ts.Source, len(ts.Points))
+	}
+}
+
+// TestCounterRollup_BackfillBudget: a run stops once its budget is
+// spent, after the statement in flight, newest day first, and says how
+// many days are left; the next runs carry on (also inside a day, one
+// exporter at a time) until it is done, and the rollup is then the same
+// as from one run.
+func TestCounterRollup_BackfillBudget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	conn := h.Conn
+
+	t0 := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Minute)
+	by, all := rollupFixture(t0)
+	insertRollupFixture(ctx, t, conn, "192.0.2.83", by)
+	// A second exporter on t0's day, so that day takes two statements.
+	other := []rollupSample{
+		{at: t0.Add(30 * time.Second), ifindex: 7, in: 10, out: 20, k: 1},
+		{at: t0.Add(90 * time.Second), ifindex: 7, in: 1_010, out: 20, k: 2},
+	}
+	insertRollupSamples(ctx, t, conn, "192.0.2.84", 10, other)
+	want := expectedRollup(append(append([]rollupSample(nil), all...), other...))
+
+	forgetBackfill(ctx, t, conn)
+	integration.MustExec(ctx, t, conn, "TRUNCATE TABLE iface_counter_rollup_1m")
+
+	// From the day the view was created (today) back to the oldest
+	// sample's day, two days before t0's.
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	oldestDay := t0.Add(-48 * time.Hour).Truncate(24 * time.Hour)
+	days := int(today.Sub(oldestDay)/(24*time.Hour)) + 1
+
+	runs, prevLeft := 0, days+1
+	for {
+		runs++
+		if runs > 3*days+3 {
+			t.Fatalf("backfill not done after %d runs", runs)
+		}
+		left, err := store.BackfillCounterRollup(ctx, conn, time.Nanosecond, nil)
+		if err != nil {
+			t.Fatalf("run %d: %v", runs, err)
+		}
+		if left > prevLeft {
+			t.Fatalf("run %d: %d days left, more than the %d before", runs, left, prevLeft)
+		}
+		marks := backfillMarks(ctx, t, conn)
+		if runs == 1 {
+			// The newest day first.
+			if !marks["000035_iface_counter_rollup.backfill."+today.Format("20060102")] && today.After(t0.Truncate(24*time.Hour)) {
+				t.Errorf("first run did not copy today first: %v", marks)
+			}
+			if marks["000035_iface_counter_rollup.backfill."+oldestDay.Format("20060102")] {
+				t.Errorf("first run copied the oldest day: %v", marks)
+			}
+		}
+		if left == 0 {
+			if !marks["000035_iface_counter_rollup.backfill"] {
+				t.Fatalf("run %d left 0 days but did not record the backfill as done: %v", runs, marks)
+			}
+			break
+		}
+		if marks["000035_iface_counter_rollup.backfill"] {
+			t.Fatalf("run %d recorded done with %d days left", runs, left)
+		}
+		prevLeft = left
+	}
+	// One run per day at least, and one more for the day with two
+	// exporters.
+	if runs < days+1 {
+		t.Errorf("done in %d runs, want at least %d (one per day, and two for t0's day)", runs, days+1)
+	}
+	sameRollup(t, "budgeted backfill", readRollup(ctx, t, conn), want)
+}
+
+// TestCounterRollup_ReadersFallBackToSamples: while the backfill has not
+// reached the start of a range, the interface list, the device
+// interface count and the chart read that range from the samples, with
+// the values the per-sample query gives; a range inside the days copied
+// reads the rollup; once the backfill is done, every range does.
+func TestCounterRollup_ReadersFallBackToSamples(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	conn := h.Conn
+
+	const exporter = "192.0.2.85"
+	t0 := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Minute)
+	by, all := rollupFixture(t0)
+	insertRollupFixture(ctx, t, conn, exporter, by)
+	exp := netip.MustParseAddr(exporter)
+	t.Cleanup(store.ResetRollupCoverageForTest)
+
+	day := t0.Truncate(24 * time.Hour)
+	inside := store.TimeRange{From: t0, To: t0.Add(2 * time.Hour)}
+	before := store.TimeRange{From: day.Add(-time.Hour), To: t0.Add(2 * time.Hour)}
+
+	// list reads the list for r and returns interface -> [in latest, out
+	// latest, in peak, out peak].
+	list := func(step string, r store.TimeRange) map[uint32][4]uint64 {
+		t.Helper()
+		rows, total, err := store.QueryInterfaces(ctx, conn, r, exporter)
+		if err != nil {
+			t.Fatalf("%s: QueryInterfaces: %v", step, err)
+		}
+		if total != 3 {
+			t.Errorf("%s: total %d, want 3", step, total)
+		}
+		out := map[uint32][4]uint64{}
+		for _, row := range rows {
+			if row.Source != "counters" {
+				t.Errorf("%s: interface %d source %q", step, row.IfIndex, row.Source)
+			}
+			out[row.IfIndex] = [4]uint64{row.InBpsLatest, row.OutBpsLatest, row.InBpsPeak, row.OutBpsPeak}
+		}
+		return out
+	}
+	fromRollup := func(r store.TimeRange) map[uint32][4]uint64 {
+		out := map[uint32][4]uint64{}
+		for _, ifindex := range []uint32{1, 2, 3} {
+			inL, outL, inP, outP, _ := referenceRow(referenceSpans(all, ifindex, r.From, r.To))
+			out[ifindex] = [4]uint64{inL, outL, inP, outP}
+		}
+		return out
+	}
+	ifaceCount := func(step string, r store.TimeRange) {
+		t.Helper()
+		d, err := store.QueryDevice(ctx, conn, exp, r)
+		if err != nil {
+			t.Fatalf("%s: QueryDevice: %v", step, err)
+		}
+		if d.IfaceCount != 3 {
+			t.Errorf("%s: iface_count %d, want 3", step, d.IfaceCount)
+		}
+	}
+	chartStep := func(step string, r store.TimeRange) int {
+		t.Helper()
+		ts, err := store.QueryInterfaceTimeseries(ctx, conn, exp, 2, r)
+		if err != nil {
+			t.Fatalf("%s: chart: %v", step, err)
+		}
+		return ts.StepSeconds
+	}
+	setMarks := func(names ...string) {
+		t.Helper()
+		forgetBackfill(ctx, t, conn)
+		for _, n := range names {
+			integration.MustExec(ctx, t, conn, `INSERT INTO _flowscope_migrations (name, applied_at) VALUES (?, now64(3))`, n)
+		}
+		store.ResetRollupCoverageForTest()
+	}
+
+	// Nothing copied yet: every range from the samples.
+	setMarks()
+	for _, r := range []store.TimeRange{inside, before} {
+		if got, old := list("nothing copied", r), oldCounterInterfaces(ctx, t, conn, r.From, r.To); fmt.Sprint(got) != fmt.Sprint(old) {
+			t.Errorf("nothing copied, from %s: list %v, per-sample query %v", r.From, got, old)
+		}
+		ifaceCount("nothing copied", r)
+		if s := chartStep("nothing copied", r); s != 0 {
+			t.Errorf("nothing copied, from %s: chart step %d, want 0 (per sample)", r.From, s)
+		}
+	}
+	// Sanity: the two paths differ on this data (interface 2's latest).
+	if fromRollup(inside)[2] == list("nothing copied", inside)[2] {
+		t.Fatalf("the fixture does not tell the rollup from the samples")
+	}
+
+	// t0's day copied (and, by the newest-first order, every later one).
+	setMarks("000035_iface_counter_rollup.backfill." + day.Format("20060102"))
+	if got, want := list("partial, inside", inside), fromRollup(inside); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("partial, range inside the copied days: list %v, want the rollup's %v", got, want)
+	}
+	if s := chartStep("partial, inside", inside); s != 60 {
+		t.Errorf("partial, inside: chart step %d, want 60", s)
+	}
+	ifaceCount("partial, inside", inside)
+	if got, old := list("partial, before", before), oldCounterInterfaces(ctx, t, conn, before.From, before.To); fmt.Sprint(got) != fmt.Sprint(old) {
+		t.Errorf("partial, range from before the copied days: list %v, per-sample query %v", got, old)
+	}
+	if s := chartStep("partial, before", before); s != 0 {
+		t.Errorf("partial, before: chart step %d, want 0", s)
+	}
+	ifaceCount("partial, before", before)
+
+	// Done: the rollup for every range.
+	setMarks("000035_iface_counter_rollup.backfill")
+	for _, r := range []store.TimeRange{inside, before} {
+		if got, want := list("done", r), fromRollup(r); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("done, from %s: list %v, want the rollup's %v", r.From, got, want)
+		}
+		if s := chartStep("done", r); s != 60 {
+			t.Errorf("done, from %s: chart step %d, want 60", r.From, s)
+		}
+		ifaceCount("done", r)
 	}
 }

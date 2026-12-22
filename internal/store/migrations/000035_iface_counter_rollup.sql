@@ -40,9 +40,11 @@
 --
 -- Backfill: not here. The view below rolls up every insert from now
 -- on; cmd/init copies the existing samples in after the migrations,
--- one statement per day and exporter (store.BackfillCounterRollup).
--- One statement over a month of samples could outlast the client's
--- read timeout and hold a month of groups in memory at once.
+-- one statement per day and exporter, newest day first, within a time
+-- budget per init run (store.BackfillCounterRollup). One statement over
+-- a month of samples could outlast the client's read timeout and hold
+-- a month of groups in memory at once. Until it is done, readers read
+-- ranges it has not reached from the samples (counterRollupCovers).
 --
 -- Rollout: ingest is unchanged (the view hangs off its inserts). An api
 -- from before this migration keeps reading the samples.

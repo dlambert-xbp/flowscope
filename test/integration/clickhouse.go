@@ -80,6 +80,14 @@ func StartClickHouse(t testing.TB, ctx context.Context) *ClickHouseHandle {
 		_ = terminate(container)
 		t.Fatalf("integration: apply migrations: %v", err)
 	}
+	// As cmd/init does after the migrations: on an empty table the counter
+	// rollup backfill only records itself as done, so readers use the
+	// rollup. Tests of a partial backfill forget that record.
+	if _, err := store.BackfillCounterRollup(migCtx, conn, 0, nil); err != nil {
+		_ = conn.Close()
+		_ = terminate(container)
+		t.Fatalf("integration: counter rollup backfill: %v", err)
+	}
 
 	cleanup := func() {
 		_ = conn.Close()
