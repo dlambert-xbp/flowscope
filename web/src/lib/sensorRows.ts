@@ -19,7 +19,9 @@ export function powerIsState(comps: readonly { unit: string }[]): boolean {
 // (its light levels, laser bias, temperature and supply voltage, read
 // by digital optical monitoring), going by the name the device gives
 // it: Arista's all start "DOM ". An optic's readings describe a link,
-// not the health of the device.
+// not the health of the device. The device_hardware_fault rule uses the
+// same test in SQL (hwOpticComponentRE, internal/alerteng/rules_hardware.go):
+// change both together.
 export function isOpticSensor(component: string): boolean {
   return /^DOM\s/i.test(component) || /\b(xcvr|transceiver)\b/i.test(component)
 }

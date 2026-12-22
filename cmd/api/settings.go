@@ -841,6 +841,16 @@ func availableRules() any {
 			"default_severity": "critical",
 		},
 		{
+			"rule_id":     "device_hardware_fault",
+			"label":       "Device hardware fault",
+			"description": "Fires when the newest SNMP walk of a device reports a power supply in FAULT (critical) or a fan, temperature, voltage or current sensor that reports itself broken (warning). Only real power supplies count, not measured power such as an optic's light, and optics' own sensors are left out. temperature_c_max, in °C whatever unit the site shows, also fires at or above that temperature; 0 is off. A device that is not walked keeps its last state for lookback_hours (device_unreachable says it is down).",
+			"params": []map[string]any{
+				{"name": "lookback_hours", "kind": "int", "default": 24, "min": 1, "max": 168},
+				{"name": "temperature_c_max", "kind": "int", "default": 0, "min": 0, "max": 150},
+			},
+			"default_severity": "warning",
+		},
+		{
 			"rule_id":     "bgp_neighbor_down",
 			"label":       "BGP neighbor down",
 			"description": "Fires when an SNMP-polled BGP peer is in any state other than 'established' for at least the dwell window.",
@@ -859,7 +869,7 @@ func knownRule(id string) bool {
 		"interface_oper_status_change", "interface_utilization_high",
 		"interface_errors_rate", "top_talker_baseline_anomaly", "anomaly_burst",
 		"device_cpu_high", "device_memory_high", "device_storage_high",
-		"device_unreachable", "bgp_neighbor_down":
+		"device_unreachable", "device_hardware_fault", "bgp_neighbor_down":
 		return true
 	}
 	return false

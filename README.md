@@ -76,6 +76,7 @@ FlowScope collects **NetFlow v5/v9, IPFIX and sFlow v5** from your switches and 
 | `device_cpu_high` | warning | CPU above threshold |
 | `device_memory_high` | warning | Memory above threshold |
 | `device_storage_high` | warning | Storage above threshold |
+| `device_hardware_fault` | warning (critical for a power supply) | The newest walk reports a power supply in FAULT, or a fan or other sensor that reports itself broken; optionally a temperature over a threshold (°C, off by default). Optics are left out |
 | `interface_oper_status_change` | warning | An interface changes operational state (debounced) |
 | `interface_utilization_high` | warning | Utilisation above a percentage of ifSpeed |
 | `interface_errors_rate` | warning | Errors or discards per minute above threshold |

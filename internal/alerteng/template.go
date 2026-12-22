@@ -111,6 +111,7 @@ func ScopeKindsFor(templateID string) []ScopeKind {
 		"device_memory_high",
 		"device_storage_high",
 		"device_unreachable",
+		deviceHardwareFaultID,
 		anomalyBurstID:
 		return []ScopeKind{ScopeKindExporter}
 	case "bgp_neighbor_down":
@@ -292,6 +293,7 @@ func BuiltinTemplates() []Template {
 		DeviceMemoryHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 1800},
 		DeviceStorageHigh{ThresholdPct: 85, CriticalBumpPct: 10, LookbackSeconds: 3600},
 		DeviceUnreachable{StaleSeconds: 2700, LookbackHours: 24},
+		DeviceHardwareFault{LookbackHours: defaultHardwareLookbackHours},
 		BGPNeighborDown{EstablishedMinSeconds: 60, LookbackSeconds: 3600},
 	}
 }
