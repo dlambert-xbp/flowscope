@@ -1,8 +1,15 @@
 package alerteng
 
 import (
+	"context"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/dlambert-xbp/flowscope/internal/settings"
 )
 
 // These tests exercise the pure-function violation builders that the
@@ -133,15 +140,261 @@ func TestDefaultRules_IncludesNewRules(t *testing.T) {
 	}
 }
 
-// An unset or out-of-range min_baseline_days falls back to something
-// usable: rule instances saved before the parameter existed carry none.
-func TestClampBaselineDays(t *testing.T) {
-	for in, want := range map[int]int{-1: 3, 0: 3, 1: 1, 3: 3, 7: 7, 8: 7} {
-		if got := clampBaselineDays(in); got != want {
-			t.Errorf("clampBaselineDays(%d) = %d, want %d", in, got, want)
+// An unset or out-of-range minimum falls back to every day of its type
+// in the lookback: rule instances saved before the parameters existed
+// carry none. The defaults are one working week and one weekend, and
+// min_baseline_days is no longer a parameter.
+func TestClampBaselineMin(t *testing.T) {
+	for in, want := range map[int]int{-1: 5, 0: 5, 1: 1, 3: 3, 5: 5, 6: 5, 7: 5} {
+		if got := clampBaselineMin(in, defaultMinBaselineWeekdays); got != want {
+			t.Errorf("clampBaselineMin(%d, weekdays) = %d, want %d", in, got, want)
 		}
 	}
-	if got := (TopTalkerBaselineAnomaly{}).DefaultParams()["min_baseline_days"]; got != 3 {
-		t.Errorf("default min_baseline_days = %v, want 3", got)
+	for in, want := range map[int]int{0: 2, 1: 1, 2: 2, 3: 2} {
+		if got := clampBaselineMin(in, defaultMinBaselineWeekendDays); got != want {
+			t.Errorf("clampBaselineMin(%d, weekend) = %d, want %d", in, got, want)
+		}
 	}
+	p := (TopTalkerBaselineAnomaly{}).DefaultParams()
+	if p["min_baseline_weekdays"] != 5 || p["min_baseline_weekend_days"] != 2 {
+		t.Errorf("default minimums = %v / %v, want 5 / 2", p["min_baseline_weekdays"], p["min_baseline_weekend_days"])
+	}
+	if _, has := p["min_baseline_days"]; has {
+		t.Error("min_baseline_days is still a default param")
+	}
+	// The loader reads the new keys, and only them.
+	//nolint:staticcheck // the legacy override path still takes the deprecated type
+	r := applyOverride(TopTalkerBaselineAnomaly{}, settings.AlertRuleSetting{
+		RuleID: "top_talker_baseline_anomaly", Enabled: true,
+		Params: map[string]any{"min_baseline_weekdays": float64(4), "min_baseline_weekend_days": float64(1), "min_baseline_days": float64(1)},
+	}, true).(TopTalkerBaselineAnomaly)
+	if r.MinBaselineWeekdays != 4 || r.MinBaselineWeekendDays != 1 {
+		t.Errorf("loaded minimums = %d / %d, want 4 / 1", r.MinBaselineWeekdays, r.MinBaselineWeekendDays)
+	}
+}
+
+// Every candidate day in the 7-day lookback, for a weekday and a
+// weekend hour: 5 weekdays or 2 weekend days, newest first, each the
+// same local hour.
+func TestBaselineWindows_DayType(t *testing.T) {
+	cases := []struct {
+		name     string
+		now      time.Time
+		weekend  bool
+		daysBack []int
+	}{
+		// 2025-06-02 is a Monday: Fri, Thu, Wed, Tue and the Monday before.
+		{"monday", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), false, []int{3, 4, 5, 6, 7}},
+		// Tuesday: Monday, then back to the Tuesday before.
+		{"tuesday", time.Date(2025, 6, 3, 10, 30, 0, 0, time.UTC), false, []int{1, 4, 5, 6, 7}},
+		{"friday", time.Date(2025, 6, 6, 10, 30, 0, 0, time.UTC), false, []int{1, 2, 3, 4, 7}},
+		// Saturday: the Sunday and the Saturday before.
+		{"saturday", time.Date(2025, 6, 7, 10, 30, 0, 0, time.UTC), true, []int{6, 7}},
+		// Sunday: yesterday and the Sunday before.
+		{"sunday", time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC), true, []int{1, 7}},
+	}
+	for _, tc := range cases {
+		cur, base, weekend := baselineWindows(tc.now, time.UTC)
+		if weekend != tc.weekend {
+			t.Errorf("%s: weekend = %v, want %v", tc.name, weekend, tc.weekend)
+		}
+		if want := time.Date(2025, 6, tc.now.Day(), 10, 0, 0, 0, time.UTC); !cur.start.Equal(want) || cur.daysBack != 0 {
+			t.Errorf("%s: current hour %v (%d back), want %v", tc.name, cur.start, cur.daysBack, want)
+		}
+		var got []int
+		for _, w := range base {
+			got = append(got, w.daysBack)
+			if want := tc.now.Truncate(time.Hour).AddDate(0, 0, -w.daysBack); !w.start.Equal(want) {
+				t.Errorf("%s: %d days back starts %v, want %v", tc.name, w.daysBack, w.start, want)
+			}
+		}
+		if !reflect.DeepEqual(got, tc.daysBack) {
+			t.Errorf("%s: days back %v, want %v", tc.name, got, tc.daysBack)
+		}
+	}
+}
+
+// Days and hours are the site's: an instant that is Monday 02:30 UTC
+// is Sunday 22:30 in New York, a weekend hour whose baseline is 22:00
+// New York time on the Saturday before and the Sunday a week before.
+func TestBaselineWindows_SiteZone(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load zone: %v", err)
+	}
+	now := time.Date(2025, 6, 2, 2, 30, 0, 0, time.UTC)
+	cur, base, weekend := baselineWindows(now, ny)
+	if !weekend {
+		t.Fatal("Sunday evening in New York read as a weekday")
+	}
+	if want := time.Date(2025, 6, 2, 2, 0, 0, 0, time.UTC); !cur.start.Equal(want) {
+		t.Errorf("current hour %v, want %v", cur.start.UTC(), want)
+	}
+	want := []time.Time{
+		time.Date(2025, 6, 1, 2, 0, 0, 0, time.UTC),  // Sat 31 May 22:00 EDT
+		time.Date(2025, 5, 26, 2, 0, 0, 0, time.UTC), // Sun 25 May 22:00 EDT
+	}
+	if len(base) != len(want) {
+		t.Fatalf("%d baseline hours, want %d: %v", len(base), len(want), base)
+	}
+	for i, w := range base {
+		if !w.start.Equal(want[i]) {
+			t.Errorf("baseline %d starts %v, want %v", i, w.start.UTC(), want[i])
+		}
+	}
+
+	// A zone half an hour off UTC: the hour starts at local HH:00.
+	kolkata, err := time.LoadLocation("Asia/Kolkata")
+	if err != nil {
+		t.Fatalf("load zone: %v", err)
+	}
+	cur, _, _ = baselineWindows(time.Date(2025, 6, 2, 5, 10, 0, 0, time.UTC), kolkata) // 10:40 IST
+	if want := time.Date(2025, 6, 2, 4, 30, 0, 0, time.UTC); !cur.start.Equal(want) {
+		t.Errorf("Kolkata current hour %v, want %v (10:00 IST)", cur.start.UTC(), want)
+	}
+}
+
+// Daylight saving moves the baseline hours with the site's clock: each
+// is that day's HH:00 local, whatever the offset, and a day whose HH:00
+// did not exist has none.
+func TestBaselineWindows_DST(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load zone: %v", err)
+	}
+	// Sunday 2026-03-15 02:30 EDT. The weekend days before are Saturday
+	// 03-14 (02:00 EDT) and Sunday 03-08, when 02:00 was skipped.
+	now := time.Date(2026, 3, 15, 2, 30, 0, 0, ny)
+	_, base, weekend := baselineWindows(now, ny)
+	if !weekend {
+		t.Fatal("Sunday read as a weekday")
+	}
+	if len(base) != 1 || base[0].daysBack != 1 || !base[0].start.Equal(time.Date(2026, 3, 14, 6, 0, 0, 0, time.UTC)) {
+		t.Fatalf("baseline %v; want only Saturday 02:00 EDT (06:00 UTC)", base)
+	}
+
+	// Monday 2026-03-09 10:30 EDT: the Monday before was EST, so its
+	// 10:00 is 15:00 UTC, not 14:00.
+	now = time.Date(2026, 3, 9, 10, 30, 0, 0, ny)
+	_, base, _ = baselineWindows(now, ny)
+	if len(base) != 5 {
+		t.Fatalf("%d baseline hours, want 5", len(base))
+	}
+	last := base[len(base)-1]
+	if last.daysBack != 7 || !last.start.Equal(time.Date(2026, 3, 2, 15, 0, 0, 0, time.UTC)) {
+		t.Errorf("a week back: %d days, %v; want 7 days, 15:00 UTC", last.daysBack, last.start.UTC())
+	}
+	if first := base[0]; !first.start.Equal(time.Date(2026, 3, 6, 15, 0, 0, 0, time.UTC)) {
+		t.Errorf("Friday 10:00 EST = %v, want 15:00 UTC", first.start.UTC())
+	}
+}
+
+// The query binds every window twice (slot, then WHERE) and the three
+// thresholds, and reads nothing but those windows.
+func TestBaselineAnomalyQuery_Binds(t *testing.T) {
+	cur, base, _ := baselineWindows(time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), time.UTC)
+	windows := append([]baselineWindow{cur}, base...)
+	q := baselineAnomalyQuery(windows)
+	args := baselineAnomalyArgs(windows, 5, 1_000_000_000, 3)
+	if got := strings.Count(q, "?"); got != len(args) {
+		t.Fatalf("query has %d placeholders, args %d", got, len(args))
+	}
+	if len(args) != 4*len(windows)+3 {
+		t.Errorf("%d args for %d windows", len(args), len(windows))
+	}
+	if args[0] != cur.start.UnixMilli() || args[1] != cur.start.Add(time.Hour).UnixMilli() || args[2*len(windows)] != cur.start.UnixMilli() {
+		t.Errorf("current hour not bound first in both halves: %v", args)
+	}
+	if strings.Contains(q, "now()") || strings.Contains(q, "toHour") {
+		t.Error("query still reads the ClickHouse clock or its zone")
+	}
+}
+
+// Only baseline hours wholly inside flow retention are kept, and the
+// minimum is capped to what is left. At the default 7 days the hour a
+// week back is always partly past the TTL: a Monday keeps Tue–Fri and
+// needs those 4, a Sunday keeps Saturday and needs it. 8 days keeps
+// every hour and the full 5 / 2.
+func TestRetainedBaselineWindows(t *testing.T) {
+	daysBack := func(ws []baselineWindow) []int {
+		var out []int
+		for _, w := range ws {
+			out = append(out, w.daysBack)
+		}
+		return out
+	}
+	cases := []struct {
+		name      string
+		now       time.Time
+		retention int
+		want      []int
+		minDays   int // the default minimum, capped
+	}{
+		{"monday 7d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 7, []int{3, 4, 5, 6}, 4},
+		{"monday 8d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 8, []int{3, 4, 5, 6, 7}, 5},
+		// On the hour exactly, the week-old hour starts at the cutoff and
+		// holds nothing expired.
+		{"monday 7d on the hour", time.Date(2025, 6, 2, 10, 0, 0, 0, time.UTC), 7, []int{3, 4, 5, 6, 7}, 5},
+		{"monday 4d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 4, []int{3}, 1},
+		{"monday 2d", time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC), 2, nil, 0},
+		{"sunday 7d", time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC), 7, []int{1}, 1},
+		{"sunday 30d", time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC), 30, []int{1, 7}, 2},
+	}
+	for _, tc := range cases {
+		_, base, weekend := baselineWindows(tc.now, time.UTC)
+		kept := retainedBaselineWindows(base, tc.now, tc.retention)
+		if got := daysBack(kept); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: kept %v, want %v", tc.name, got, tc.want)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		def := defaultMinBaselineWeekdays
+		if weekend {
+			def = defaultMinBaselineWeekendDays
+		}
+		if got := capBaselineMin(def, len(kept)); got != tc.minDays {
+			t.Errorf("%s: minimum %d, want %d", tc.name, got, tc.minDays)
+		}
+	}
+	// A lower configured minimum stays; the cap never goes below 1.
+	if got := capBaselineMin(2, 4); got != 2 {
+		t.Errorf("capBaselineMin(2, 4) = %d, want 2", got)
+	}
+	if got := capBaselineMin(5, 0); got != 1 {
+		t.Errorf("capBaselineMin(5, 0) = %d, want 1", got)
+	}
+}
+
+// readBaselineSite reads the timezone and flow retention in one query,
+// with UTC and the flows target's default when they are unset or junk.
+func TestReadBaselineSite(t *testing.T) {
+	read := func(rows [][]any) baselineSite {
+		t.Helper()
+		site, err := readBaselineSite(context.Background(), &siteConn{rows: rows})
+		if err != nil {
+			t.Fatalf("readBaselineSite: %v", err)
+		}
+		return site
+	}
+	if s := read(nil); s.loc != time.UTC || s.retentionDays != 7 {
+		t.Errorf("unset: %v / %d, want UTC / 7", s.loc, s.retentionDays)
+	}
+	s := read([][]any{{"timezone", `"America/New_York"`}, {"flow_retention_days", `30`}})
+	if s.loc.String() != "America/New_York" || s.retentionDays != 30 {
+		t.Errorf("set: %v / %d, want America/New_York / 30", s.loc, s.retentionDays)
+	}
+	if s := read([][]any{{"timezone", `"Mars/Olympus"`}, {"flow_retention_days", `"junk"`}}); s.loc != time.UTC || s.retentionDays != 7 {
+		t.Errorf("junk: %v / %d, want UTC / 7", s.loc, s.retentionDays)
+	}
+}
+
+// siteConn answers readBaselineSite's query from rows (name, value_json).
+type siteConn struct {
+	driver.Conn
+	rows [][]any
+}
+
+func (c *siteConn) Query(context.Context, string, ...any) (driver.Rows, error) {
+	return &fixtureRows{rows: c.rows}, nil
 }
