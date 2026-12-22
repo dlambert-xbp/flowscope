@@ -121,7 +121,7 @@ func (r DeviceHardwareFault) EvaluateScoped(ctx context.Context, conn driver.Con
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", deviceHardwareFaultID, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Violation
 	for rows.Next() {
 		var hw hardwareRow
