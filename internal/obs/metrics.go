@@ -347,6 +347,44 @@ var (
 	)
 )
 
+// Running-total (cumulative) counter conversion for exporters that send
+// a connection's total so far in every update (Check Point, matched on
+// IE 346 privateEnterpriseNumber = 2620). See internal/netflow/cumulative.go.
+var (
+	// NetflowCumulativeRecords counts converted records by outcome:
+	// delta (difference from the previous update), first (first update
+	// of a new connection, emitted whole), first_prorated (first update
+	// of a long-lived connection, prorated to an estimate), reset (the
+	// counters went back down: emitted whole), zero_dropped (nothing
+	// new since the previous update: no row), stale_dropped (an update
+	// older than one already counted: no row).
+	NetflowCumulativeRecords = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_netflow_cumulative_records_total",
+			Help: "NetFlow v9 / IPFIX records whose counters are running totals, converted to deltas, by outcome.",
+		},
+		[]string{"outcome"},
+	)
+
+	// NetflowCumulativeEvictions counts connections forgotten by the
+	// converter: capacity (at its entry limit, least recently updated
+	// first) or idle (no update for the idle period).
+	NetflowCumulativeEvictions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_netflow_cumulative_evictions_total",
+			Help: "Connections forgotten by the running-total converter, by reason (capacity, idle).",
+		},
+		[]string{"reason"},
+	)
+
+	NetflowCumulativeEntries = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "flowscope_netflow_cumulative_entries",
+			Help: "Connections the running-total converter remembers on this replica.",
+		},
+	)
+)
+
 // Storage / batcher metrics.
 var (
 	BatchFlushesTotal = promauto.NewCounterVec(

@@ -66,27 +66,27 @@ const (
 // declared length. Field ID values are identical for v9 and IPFIX
 // for the basics; absolute-time fields (152, 153) are IPFIX-only.
 const (
-	fieldInBytes        = 1
-	fieldInPackets      = 2
-	fieldProtocol       = 4
-	fieldTOS            = 5
-	fieldTCPFlags       = 6
-	fieldL4SrcPort      = 7
-	fieldIPv4SrcAddr    = 8
-	fieldInputSnmp      = 10
-	fieldL4DstPort      = 11
-	fieldIPv4DstAddr    = 12
-	fieldOutputSnmp     = 14
-	fieldVlan           = 58
-	fieldLastSwitched   = 21 // ms since boot (v9 + IPFIX)
-	fieldFirstSwitched  = 22
-	fieldIPv6SrcAddr    = 27
-	fieldIPv6DstAddr    = 28
-	fieldFlowEndMillis  = 153 // absolute ms since epoch (IPFIX)
-	fieldOutBytes       = 23
-	fieldOutPackets     = 24
-	fieldSrcAS          = 16
-	fieldDstAS          = 17
+	fieldInBytes       = 1
+	fieldInPackets     = 2
+	fieldProtocol      = 4
+	fieldTOS           = 5
+	fieldTCPFlags      = 6
+	fieldL4SrcPort     = 7
+	fieldIPv4SrcAddr   = 8
+	fieldInputSnmp     = 10
+	fieldL4DstPort     = 11
+	fieldIPv4DstAddr   = 12
+	fieldOutputSnmp    = 14
+	fieldVlan          = 58
+	fieldLastSwitched  = 21 // ms since boot (v9 + IPFIX)
+	fieldFirstSwitched = 22
+	fieldIPv6SrcAddr   = 27
+	fieldIPv6DstAddr   = 28
+	fieldFlowEndMillis = 153 // absolute ms since epoch (IPFIX)
+	fieldOutBytes      = 23
+	fieldOutPackets    = 24
+	fieldSrcAS         = 16
+	fieldDstAS         = 17
 )
 
 // Sentinel errors for v9 / IPFIX parsing. Pre-existing errors from
@@ -163,23 +163,31 @@ func (c *TemplateCache) put(k templateKey, fields []TemplateField) {
 // dst. Data flowsets that hit a template miss are dropped silently
 // (the caller may instrument a counter — exposed for that purpose
 // via TemplateMissesObserved).
+//
+// cumulative turns the running totals some exporters send (Check Point,
+// see cumulative.go) into deltas; such a record with nothing new is not
+// appended. nil leaves every record as decoded.
+// decoded is the number of data records read, including any the
+// converter held back: IPFIX sequence numbers count records sent, so
+// loss tracking needs this rather than len(flows).
 func ParseV9OrIPFIX(
 	cache *TemplateCache,
+	cumulative *CumulativeTracker,
 	buf []byte,
 	exporter netip.Addr,
 	dst []record.Flow,
-) ([]record.Flow, error) {
+) (flows []record.Flow, decoded int, err error) {
 	if len(buf) < 4 {
-		return dst, ErrShortPacket
+		return dst, 0, ErrShortPacket
 	}
 	version := binary.BigEndian.Uint16(buf[0:2])
 	switch version {
 	case v9Version:
-		return parseV9(cache, buf, exporter, dst)
+		return parseV9(cache, cumulative, buf, exporter, dst)
 	case ipfixVersion:
-		return parseIPFIX(cache, buf, exporter, dst)
+		return parseIPFIX(cache, cumulative, buf, exporter, dst)
 	default:
-		return dst, ErrBadVersion
+		return dst, 0, ErrBadVersion
 	}
 }
 
@@ -214,9 +222,9 @@ func ReadIPFIXSequence(buf []byte) (uint32, bool) {
 
 // ---------- v9 ----------
 
-func parseV9(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []record.Flow) ([]record.Flow, error) {
+func parseV9(cache *TemplateCache, cumulative *CumulativeTracker, buf []byte, exporter netip.Addr, dst []record.Flow) (flows []record.Flow, decoded int, err error) {
 	if len(buf) < v9HeaderLenBytes {
-		return dst, ErrShortPacket
+		return dst, decoded, ErrShortPacket
 	}
 	count := binary.BigEndian.Uint16(buf[2:4])
 	sysUpTime := binary.BigEndian.Uint32(buf[4:8])
@@ -233,11 +241,11 @@ func parseV9(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []record
 		flowsetID := binary.BigEndian.Uint16(buf[off : off+2])
 		flowsetLen := binary.BigEndian.Uint16(buf[off+2 : off+4])
 		if flowsetLen < 4 {
-			return dst, ErrV9BadFlowsetLen
+			return dst, decoded, ErrV9BadFlowsetLen
 		}
 		end := off + int(flowsetLen)
 		if end > len(buf) {
-			return dst, ErrTruncated
+			return dst, decoded, ErrTruncated
 		}
 		body := buf[off+4 : end]
 		off = end
@@ -252,18 +260,22 @@ func parseV9(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []record
 			if flowsetID >= dataFlowsetMin {
 				key := templateKey{exporter: exporter, domainID: domainID, templateID: flowsetID}
 				if t, ok := cache.get(key); ok {
-					dst = decodeDataRecords(t, body, exporter, dst, decoderContext{
-						bootWall:  bootWall,
-						isIPFIX:   false,
+					var n int
+					dst, n = decodeDataRecords(t, body, exporter, dst, decoderContext{
+						bootWall:   bootWall,
+						isIPFIX:    false,
 						exportTime: time.Unix(int64(unixSecs), 0),
+						domainID:   domainID,
+						cumulative: cumulative,
 					})
+					decoded += n
 				}
 				// else: silent drop. Counter exposed via metrics layer.
 			}
 		}
 		flowSetIdx++
 	}
-	return dst, nil
+	return dst, decoded, nil
 }
 
 // parseV9Templates: a Template FlowSet body can hold multiple templates
@@ -291,19 +303,19 @@ func parseV9Templates(cache *TemplateCache, exporter netip.Addr, domainID uint32
 
 // ---------- IPFIX ----------
 
-func parseIPFIX(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []record.Flow) ([]record.Flow, error) {
+func parseIPFIX(cache *TemplateCache, cumulative *CumulativeTracker, buf []byte, exporter netip.Addr, dst []record.Flow) (flows []record.Flow, decoded int, err error) {
 	if len(buf) < ipfixHeaderLenBytes {
-		return dst, ErrShortPacket
+		return dst, decoded, ErrShortPacket
 	}
 	totalLen := binary.BigEndian.Uint16(buf[2:4])
 	exportTime := binary.BigEndian.Uint32(buf[4:8])
 	domainID := binary.BigEndian.Uint32(buf[12:16])
 
 	if int(totalLen) > len(buf) {
-		return dst, ErrTruncated
+		return dst, decoded, ErrTruncated
 	}
 	if int(totalLen) < ipfixHeaderLenBytes {
-		return dst, ErrV9BadHeader
+		return dst, decoded, ErrV9BadHeader
 	}
 
 	off := ipfixHeaderLenBytes
@@ -311,11 +323,11 @@ func parseIPFIX(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []rec
 		setID := binary.BigEndian.Uint16(buf[off : off+2])
 		setLen := binary.BigEndian.Uint16(buf[off+2 : off+4])
 		if setLen < 4 {
-			return dst, ErrV9BadFlowsetLen
+			return dst, decoded, ErrV9BadFlowsetLen
 		}
 		end := off + int(setLen)
 		if end > int(totalLen) {
-			return dst, ErrTruncated
+			return dst, decoded, ErrTruncated
 		}
 		body := buf[off+4 : end]
 		off = end
@@ -329,15 +341,19 @@ func parseIPFIX(cache *TemplateCache, buf []byte, exporter netip.Addr, dst []rec
 			if setID >= dataFlowsetMin {
 				key := templateKey{exporter: exporter, domainID: domainID, templateID: setID}
 				if t, ok := cache.get(key); ok {
-					dst = decodeDataRecords(t, body, exporter, dst, decoderContext{
+					var n int
+					dst, n = decodeDataRecords(t, body, exporter, dst, decoderContext{
 						isIPFIX:    true,
 						exportTime: time.Unix(int64(exportTime), 0),
+						domainID:   domainID,
+						cumulative: cumulative,
 					})
+					decoded += n
 				}
 			}
 		}
 	}
-	return dst, nil
+	return dst, decoded, nil
 }
 
 // IPFIX templates differ from v9: a field type with the high bit set
@@ -393,6 +409,31 @@ type decoderContext struct {
 	bootWall   time.Time // v9 only
 	isIPFIX    bool
 	exportTime time.Time
+	domainID   uint32
+	// cumulative converts running totals to deltas for the records
+	// that carry them (see cumulative.go). nil = no conversion.
+	cumulative *CumulativeTracker
+}
+
+// recordMeta holds what a record says beyond the canonical Flow: time
+// fields used to stamp Observed, and the fields the running-total
+// converter needs.
+type recordMeta struct {
+	lastSwitchedMs   uint32
+	flowEndMs        uint64
+	haveLastSwitched bool
+	haveFlowEnd      bool
+	cum              cumulativeMeta
+}
+
+// keep applies the running-total conversion to a decoded record when
+// the record calls for it, and says whether to emit it. Records from
+// any other exporter are returned untouched.
+func (ctx *decoderContext) keep(f *record.Flow, m *recordMeta) bool {
+	if ctx.cumulative == nil || !sendsCumulative(&m.cum) {
+		return true
+	}
+	return ctx.cumulative.convert(f, ctx.domainID, &m.cum)
 }
 
 // decodeDataRecords walks a data flowset body, producing one Flow per
@@ -406,7 +447,7 @@ func decodeDataRecords(
 	exporter netip.Addr,
 	dst []record.Flow,
 	ctx decoderContext,
-) []record.Flow {
+) ([]record.Flow, int) {
 	recordLen := 0
 	hasVar := false
 	for _, f := range template {
@@ -420,14 +461,20 @@ func decodeDataRecords(
 		return decodeVariableRecords(template, body, exporter, dst, ctx)
 	}
 	if recordLen == 0 {
-		return dst
+		return dst, 0
 	}
+	decoded := 0
 	for off := 0; off+recordLen <= len(body); off += recordLen {
-		if f, ok := decodeOneRecord(template, body[off:off+recordLen], exporter, ctx); ok {
+		f, m, ok := decodeOneRecord(template, body[off:off+recordLen], exporter, ctx)
+		if !ok {
+			continue
+		}
+		decoded++
+		if ctx.keep(&f, &m) {
 			dst = append(dst, f)
 		}
 	}
-	return dst
+	return dst, decoded
 }
 
 // decodeVariableRecords walks a data flowset whose template declares
@@ -443,28 +490,32 @@ func decodeVariableRecords(
 	exporter netip.Addr,
 	dst []record.Flow,
 	ctx decoderContext,
-) []record.Flow {
+) ([]record.Flow, int) {
+	decoded := 0
 	off := 0
 	for off < len(body) {
-		flow, consumed, ok := decodeOneVarRecord(template, body[off:], exporter, ctx)
+		flow, m, consumed, ok := decodeOneVarRecord(template, body[off:], exporter, ctx)
 		if !ok {
-			return dst
+			return dst, decoded
 		}
-		dst = append(dst, flow)
+		decoded++
+		if ctx.keep(&flow, &m) {
+			dst = append(dst, flow)
+		}
 		off += consumed
 		if consumed == 0 {
 			// Defensive: a zero-length record would loop forever.
-			return dst
+			return dst, decoded
 		}
 	}
-	return dst
+	return dst, decoded
 }
 
 // decodeOneVarRecord parses a single record whose template may contain
 // variable-length fields. Returns the produced Flow, the number of
 // bytes consumed, and an ok flag. ok=false means the record was
 // truncated and the caller should stop walking the flowset.
-func decodeOneVarRecord(template []TemplateField, rec []byte, exporter netip.Addr, ctx decoderContext) (record.Flow, int, bool) {
+func decodeOneVarRecord(template []TemplateField, rec []byte, exporter netip.Addr, ctx decoderContext) (record.Flow, recordMeta, int, bool) {
 	out := record.Flow{
 		Exporter: exporter,
 		Source:   record.SourceNetFlowV9,
@@ -475,22 +526,19 @@ func decodeOneVarRecord(template []TemplateField, rec []byte, exporter netip.Add
 	}
 
 	off := 0
-	var lastSwitchedMs uint32
-	var flowEndMs uint64
-	haveLastSwitched := false
-	haveFlowEnd := false
+	var m recordMeta
 
 	for _, f := range template {
 		var fieldLen int
 		if f.Length == ipfixVariableLength {
 			if off+1 > len(rec) {
-				return out, 0, false
+				return out, m, 0, false
 			}
 			l := int(rec[off])
 			off++
 			if l == 255 {
 				if off+2 > len(rec) {
-					return out, 0, false
+					return out, m, 0, false
 				}
 				l = int(binary.BigEndian.Uint16(rec[off : off+2]))
 				off += 2
@@ -500,7 +548,7 @@ func decodeOneVarRecord(template []TemplateField, rec []byte, exporter netip.Add
 			fieldLen = int(f.Length)
 		}
 		if off+fieldLen > len(rec) {
-			return out, 0, false
+			return out, m, 0, false
 		}
 		val := rec[off : off+fieldLen]
 		off += fieldLen
@@ -508,17 +556,17 @@ func decodeOneVarRecord(template []TemplateField, rec []byte, exporter netip.Add
 		if f.Enterprise != 0 {
 			continue
 		}
-		applyField(&out, f.Type, val, &lastSwitchedMs, &flowEndMs, &haveLastSwitched, &haveFlowEnd)
+		applyField(&out, f.Type, val, &m)
 	}
 
-	finalizeObserved(&out, ctx, lastSwitchedMs, flowEndMs, haveLastSwitched, haveFlowEnd)
-	return out, off, true
+	finalizeObserved(&out, ctx, &m)
+	return out, m, off, true
 }
 
 // decodeOneRecord walks one fixed-size record's bytes and pulls out
 // the canonical fields we care about. Unknown / unhandled fields are
 // skipped by their declared length.
-func decodeOneRecord(template []TemplateField, rec []byte, exporter netip.Addr, ctx decoderContext) (record.Flow, bool) {
+func decodeOneRecord(template []TemplateField, rec []byte, exporter netip.Addr, ctx decoderContext) (record.Flow, recordMeta, bool) {
 	out := record.Flow{
 		Exporter: exporter,
 		Source:   record.SourceNetFlowV9, // overwritten for IPFIX below
@@ -529,14 +577,11 @@ func decodeOneRecord(template []TemplateField, rec []byte, exporter netip.Addr, 
 	}
 
 	off := 0
-	var lastSwitchedMs uint32
-	var flowEndMs uint64
-	haveLastSwitched := false
-	haveFlowEnd := false
+	var m recordMeta
 
 	for _, f := range template {
 		if off+int(f.Length) > len(rec) {
-			return out, false
+			return out, m, false
 		}
 		val := rec[off : off+int(f.Length)]
 		off += int(f.Length)
@@ -545,24 +590,17 @@ func decodeOneRecord(template []TemplateField, rec []byte, exporter netip.Addr, 
 		if f.Enterprise != 0 {
 			continue
 		}
-		applyField(&out, f.Type, val, &lastSwitchedMs, &flowEndMs, &haveLastSwitched, &haveFlowEnd)
+		applyField(&out, f.Type, val, &m)
 	}
 
-	finalizeObserved(&out, ctx, lastSwitchedMs, flowEndMs, haveLastSwitched, haveFlowEnd)
-	return out, true
+	finalizeObserved(&out, ctx, &m)
+	return out, m, true
 }
 
 // applyField dispatches one decoded field value into the canonical
 // Flow record. Shared by the fixed-stride and variable-length walkers
 // so the field-ID switch lives in one place.
-func applyField(
-	out *record.Flow,
-	fieldType uint16,
-	val []byte,
-	lastSwitchedMs *uint32,
-	flowEndMs *uint64,
-	haveLastSwitched, haveFlowEnd *bool,
-) {
+func applyField(out *record.Flow, fieldType uint16, val []byte, m *recordMeta) {
 	switch fieldType {
 	case fieldInBytes:
 		out.Bytes = readUintBE(val)
@@ -623,11 +661,19 @@ func applyField(
 	case fieldDstAS:
 		out.DstAS = uint32(readUintBE(val))
 	case fieldLastSwitched:
-		*lastSwitchedMs = uint32(readUintBE(val))
-		*haveLastSwitched = true
+		m.lastSwitchedMs = uint32(readUintBE(val))
+		m.haveLastSwitched = true
 	case fieldFlowEndMillis:
-		*flowEndMs = readUintBE(val)
-		*haveFlowEnd = true
+		m.flowEndMs = readUintBE(val)
+		m.haveFlowEnd = true
+	case fieldPrivateEnterpriseNumber:
+		m.cum.pen = uint32(readUintBE(val))
+	case fieldFlowStartSeconds:
+		m.cum.flowStartSec = uint32(readUintBE(val))
+		m.cum.haveStart = true
+	case fieldFlowEndSeconds:
+		m.cum.flowEndSec = uint32(readUintBE(val))
+		m.cum.haveEnd = true
 	}
 }
 
@@ -636,17 +682,11 @@ func applyField(
 //   - IPFIX with absolute flowEndMillis → use it directly.
 //   - v9 with LAST_SWITCHED (ms since boot) → bootWall + ms.
 //   - Otherwise leave whatever default the caller stamped.
-func finalizeObserved(
-	out *record.Flow,
-	ctx decoderContext,
-	lastSwitchedMs uint32,
-	flowEndMs uint64,
-	haveLastSwitched, haveFlowEnd bool,
-) {
-	if haveFlowEnd {
-		out.Observed = time.UnixMilli(int64(flowEndMs)).UTC()
-	} else if haveLastSwitched && !ctx.isIPFIX {
-		out.Observed = ctx.bootWall.Add(time.Duration(lastSwitchedMs) * time.Millisecond)
+func finalizeObserved(out *record.Flow, ctx decoderContext, m *recordMeta) {
+	if m.haveFlowEnd {
+		out.Observed = time.UnixMilli(int64(m.flowEndMs)).UTC()
+	} else if m.haveLastSwitched && !ctx.isIPFIX {
+		out.Observed = ctx.bootWall.Add(time.Duration(m.lastSwitchedMs) * time.Millisecond)
 	} else if out.Observed.IsZero() {
 		out.Observed = ctx.exportTime
 	}

@@ -123,6 +123,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Running-total conversion state (Check Point IPFIX); see
+	// internal/netflow/cumulative.go. 0 = default.
+	cumulativeMax, err := envInt("FLOWSCOPE_NETFLOW_CUMULATIVE_MAX_ENTRIES", 0)
+	if err != nil {
+		return err
+	}
+	if cumulativeMax == 0 {
+		cumulativeMax = netflow.DefaultCumulativeMaxEntries
+	}
+	cumulativeIdle, err := envDuration("FLOWSCOPE_NETFLOW_CUMULATIVE_IDLE", netflow.DefaultCumulativeIdle)
+	if err != nil {
+		return err
+	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -216,6 +229,10 @@ func run() error {
 	// and counted, then let go.
 	logEmitter := syslogx.NewEmitter(logSinks...)
 	templateCache := netflow.NewTemplateCache()
+	// Shared by the netflow and ipfix listeners, like the template
+	// cache, and per replica for the same reason (an exporter stays on
+	// one replica).
+	cumulative := netflow.NewCumulativeTracker(cumulativeMax, cumulativeIdle)
 	tracker := seqtrack.New()
 
 	// Exporter allowlist gate. Defaults to accept-all so we never
@@ -253,7 +270,7 @@ func run() error {
 	}
 	netflowServe := func(name string) func(context.Context, *net.UDPConn) error {
 		return func(ctx context.Context, conn *net.UDPConn) error {
-			return serveNetFlow(ctx, name, conn, flowEmitter, templateCache, tracker, gate)
+			return serveNetFlow(ctx, name, conn, flowEmitter, templateCache, cumulative, tracker, gate)
 		}
 	}
 	startListener("netflow", netflowAddr, netflowServe("netflow"))
@@ -294,6 +311,8 @@ func run() error {
 		"udp_rcvbuf_bytes", rcvBuf,
 		"ring_capacity", ringCapacity,
 		"clickhouse", chDSN != "",
+		"netflow_cumulative_max_entries", cumulativeMax,
+		"netflow_cumulative_idle", cumulativeIdle.String(),
 	)
 	<-ctx.Done()
 	slog.Info("shutting down")
@@ -365,7 +384,7 @@ func serveUDP(ctx context.Context, name, addr string, rcvBuf int, stats *udpList
 //
 // gate enforces the exporter_allowlist BEFORE parse. Drops increment
 // flowscope_ingest_dropped_unauthorized_total inside Allow.
-func serveNetFlow(ctx context.Context, name string, conn *net.UDPConn, emitter *record.Emitter, cache *netflow.TemplateCache, tracker *seqtrack.Tracker, gate *allowlistGate) error {
+func serveNetFlow(ctx context.Context, name string, conn *net.UDPConn, emitter *record.Emitter, cache *netflow.TemplateCache, cumulative *netflow.CumulativeTracker, tracker *seqtrack.Tracker, gate *allowlistGate) error {
 	received := obs.UDPPacketsReceived.WithLabelValues(name)
 	buf := make([]byte, 65535)
 	scratch := make([]record.Flow, 0, 32)
@@ -392,6 +411,10 @@ func serveNetFlow(ctx context.Context, name string, conn *net.UDPConn, emitter *
 		version := binary.BigEndian.Uint16(buf[0:2])
 		scratch = scratch[:0]
 		var protocol string
+		// decoded: data records read from a v9 / IPFIX datagram, which
+		// can be more than len(scratch) when the running-total converter
+		// held some back (nothing new since the last update).
+		var decoded int
 		switch version {
 		case 5:
 			protocol = "netflow.v5"
@@ -401,19 +424,21 @@ func serveNetFlow(ctx context.Context, name string, conn *net.UDPConn, emitter *
 			if seq, ok := netflow.ReadV9Sequence(buf[:n]); ok {
 				tracker.Note(exporter, seqtrack.SourceNetFlowV9, seq)
 			}
-			scratch, err = netflow.ParseV9OrIPFIX(cache, buf[:n], exporter, scratch)
+			scratch, _, err = netflow.ParseV9OrIPFIX(cache, cumulative, buf[:n], exporter, scratch)
 		case 10:
 			protocol = "ipfix"
-			scratch, err = netflow.ParseV9OrIPFIX(cache, buf[:n], exporter, scratch)
+			scratch, decoded, err = netflow.ParseV9OrIPFIX(cache, cumulative, buf[:n], exporter, scratch)
 			// IPFIX seq increments by record count, not per
 			// datagram (RFC 7011 §3.1). Call after parsing so we
-			// have len(scratch) for an accurate expected-increment.
+			// have the record count for an accurate expected-increment:
+			// decoded, not len(scratch), which leaves out records the
+			// running-total converter held back.
 			// Skipped on parse failure — losing the seq for one bad
 			// datagram is acceptable; the parse error counter
 			// already records the failure.
 			if err == nil {
 				if seq, ok := netflow.ReadIPFIXSequence(buf[:n]); ok {
-					tracker.NoteRecords(exporter, seqtrack.SourceIPFIX, seq, uint32(len(scratch)))
+					tracker.NoteRecords(exporter, seqtrack.SourceIPFIX, seq, uint32(decoded))
 				}
 			}
 		default:
@@ -667,4 +692,19 @@ func parseLogLevel(s string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+// envDuration reads a positive Go duration (e.g. "15m") from key,
+// returning def when the variable is unset or empty. A malformed or
+// non-positive value is an error, like envInt.
+func envDuration(key string, def time.Duration) (time.Duration, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s=%q: want a positive duration such as 15m", key, v)
+	}
+	return d, nil
 }

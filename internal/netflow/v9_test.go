@@ -106,7 +106,7 @@ func TestParseV9_TemplateAndDataInOnePacket(t *testing.T) {
 	pkt = append(pkt, tpl...)
 	pkt = append(pkt, data...)
 
-	flows, err := ParseV9OrIPFIX(cache, pkt, exporter, nil)
+	flows, _, err := ParseV9OrIPFIX(cache, nil, pkt, exporter, nil)
 	if err != nil {
 		t.Fatalf("ParseV9OrIPFIX: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestParseV9_DataBeforeTemplate_Dropped(t *testing.T) {
 	pkt := makeV9Header(1, 1000, 1_700_000_000, 1, 0)
 	pkt = append(pkt, makeDataFlowSet(257, rec)...)
 
-	flows, err := ParseV9OrIPFIX(cache, pkt, exporter, nil)
+	flows, _, err := ParseV9OrIPFIX(cache, nil, pkt, exporter, nil)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -166,7 +166,7 @@ func TestParseV9_TwoTemplatesSameFlowset(t *testing.T) {
 	)
 	pkt := makeV9Header(1, 1000, 1_700_000_000, 1, 0)
 	pkt = append(pkt, tpl...)
-	if _, err := ParseV9OrIPFIX(cache, pkt, exporter, nil); err != nil {
+	if _, _, err := ParseV9OrIPFIX(cache, nil, pkt, exporter, nil); err != nil {
 		t.Fatal(err)
 	}
 	if cache.Len() != 2 {
@@ -185,10 +185,10 @@ func TestParseV9_DomainScope(t *testing.T) {
 		p := makeV9Header(1, 1000, 1_700_000_000, 1, domain)
 		return append(p, tpl...)
 	}
-	if _, err := ParseV9OrIPFIX(cache, mk(0), exporter, nil); err != nil {
+	if _, _, err := ParseV9OrIPFIX(cache, nil, mk(0), exporter, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ParseV9OrIPFIX(cache, mk(1), exporter, nil); err != nil {
+	if _, _, err := ParseV9OrIPFIX(cache, nil, mk(1), exporter, nil); err != nil {
 		t.Fatal(err)
 	}
 	if cache.Len() != 2 {
@@ -262,7 +262,7 @@ func TestParseIPFIX_TemplateAndData(t *testing.T) {
 	pkt := makeIPFIXHeader(len(sets), 1_700_000_000, 1, 0)
 	pkt = append(pkt, sets...)
 
-	flows, err := ParseV9OrIPFIX(cache, pkt, exporter, nil)
+	flows, _, err := ParseV9OrIPFIX(cache, nil, pkt, exporter, nil)
 	if err != nil {
 		t.Fatalf("ParseV9OrIPFIX: %v", err)
 	}
@@ -284,14 +284,14 @@ func TestParseIPFIX_TemplateAndData(t *testing.T) {
 func TestParseIPFIX_BadVersionDelegatesToV9(t *testing.T) {
 	cache := NewTemplateCache()
 	pkt := []byte{0, 8, 0, 0} // version 8
-	if _, err := ParseV9OrIPFIX(cache, pkt, netip.MustParseAddr("1.2.3.4"), nil); err != ErrBadVersion {
+	if _, _, err := ParseV9OrIPFIX(cache, nil, pkt, netip.MustParseAddr("1.2.3.4"), nil); err != ErrBadVersion {
 		t.Errorf("err = %v, want ErrBadVersion", err)
 	}
 }
 
 func TestParseV9OrIPFIX_ShortPacket(t *testing.T) {
 	cache := NewTemplateCache()
-	if _, err := ParseV9OrIPFIX(cache, []byte{0, 9}, netip.MustParseAddr("1.2.3.4"), nil); err != ErrShortPacket {
+	if _, _, err := ParseV9OrIPFIX(cache, nil, []byte{0, 9}, netip.MustParseAddr("1.2.3.4"), nil); err != ErrShortPacket {
 		t.Errorf("err = %v, want ErrShortPacket", err)
 	}
 }
@@ -335,12 +335,12 @@ func TestDecodeDataRecords_VarShort(t *testing.T) {
 		{Type: fieldProtocol, Length: 1},
 	}
 	body := []byte{}
-	name := []byte("eth0")          // 4 bytes
+	name := []byte("eth0") // 4 bytes
 	body = append(body, byte(len(name)))
 	body = append(body, name...)
 	body = append(body, 6) // protocol = TCP
 
-	flows := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
+	flows, _ := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
 	if len(flows) != 1 {
 		t.Fatalf("len(flows) = %d, want 1", len(flows))
 	}
@@ -369,7 +369,7 @@ func TestDecodeDataRecords_VarLong(t *testing.T) {
 	body = append(body, payload...)
 	body = append(body, 17) // protocol = UDP
 
-	flows := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
+	flows, _ := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
 	if len(flows) != 1 {
 		t.Fatalf("len(flows) = %d, want 1", len(flows))
 	}
@@ -387,15 +387,15 @@ func TestDecodeDataRecords_VarTruncated(t *testing.T) {
 		{Type: fieldProtocol, Length: 1},
 	}
 	body := []byte{}
-	body = append(body, 100)                  // claim 100 bytes
-	body = append(body, make([]byte, 50)...)  // only deliver 50
+	body = append(body, 100)                 // claim 100 bytes
+	body = append(body, make([]byte, 50)...) // only deliver 50
 
 	defer func() {
 		if r := recover(); r != nil {
 			t.Fatalf("decodeDataRecords panicked on truncated record: %v", r)
 		}
 	}()
-	flows := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
+	flows, _ := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
 	if len(flows) != 0 {
 		t.Errorf("len(flows) = %d, want 0 on truncated record", len(flows))
 	}
@@ -414,7 +414,7 @@ func TestDecodeDataRecords_VarMultipleRecords(t *testing.T) {
 	// Record 2: 5-byte name + proto 17
 	body = append(body, 5, 'e', 'n', 'p', '1', 's', 17)
 
-	flows := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
+	flows, _ := decodeDataRecords(template, body, netip.MustParseAddr("10.0.0.1"), nil, decoderContext{isIPFIX: true})
 	if len(flows) != 2 {
 		t.Fatalf("len(flows) = %d, want 2", len(flows))
 	}
