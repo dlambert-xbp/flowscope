@@ -975,21 +975,106 @@ func parseAnomalyAddr(raw string) (netip.Addr, error) {
 // alerts lists alerts in the supplied state bucket. Anomalies are not
 // among them in any state; /api/anomalies lists those.
 //
-//	GET /api/alerts?state=open|acknowledged|closed
+//	GET /api/alerts?state=open|acknowledged|closed|all&exporter=&from=&to=&limit=
 //
-// state defaults to "open+acknowledged" combined when omitted.
+// state defaults to "open+acknowledged" combined when omitted. See
+// parseAlertsQuery for the rest.
 func (h *handlers) alerts(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	rows, err := store.QueryAlerts(r.Context(), h.conn, state)
+	q, err := parseAlertsQuery(r.URL.Query())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rows, truncated, err := store.QueryAlertList(r.Context(), h.conn, q)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"count":  len(rows),
-		"alerts": rows,
-		"state":  state,
-	})
+	body := map[string]any{
+		"count":     len(rows),
+		"alerts":    rows,
+		"state":     r.URL.Query().Get("state"),
+		"truncated": truncated,
+	}
+	if !q.From.IsZero() {
+		body["from"], body["to"] = q.From, q.To
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// parseAlertsQuery reads the parameters of /api/alerts. With none of
+// them the query is the one /api/alerts has always run: state open,
+// acknowledged, closed (in the last 24 hours) or, omitted or unknown,
+// open and acknowledged together, every device, no limit.
+//
+// from and to (RFC 3339) name a window and come together: one without
+// the other, one that is not RFC 3339, to not after from, or a span
+// over store.AlertsMaxWindowHours is an error. An alert is in the
+// window when the time it was active overlaps it, and closed then
+// means closed alerts in the window instead of the last 24 hours.
+// state=all (opened, acknowledged and closed) needs a window.
+//
+// exporter is an IP address in any form (an IPv4-mapped address is the
+// IPv4 one); anything else is an error, not an unfiltered list. limit
+// is 1..store.AlertsMaxLimit and anything else, a non-number included,
+// is an error; left out it is no limit, or
+// store.AlertsDefaultWindowLimit with a window.
+func parseAlertsQuery(q url.Values) (store.AlertQuery, error) {
+	out := store.AlertQuery{State: q.Get("state")}
+	fromText, toText := strings.TrimSpace(q.Get("from")), strings.TrimSpace(q.Get("to"))
+	switch {
+	case fromText != "" && toText != "":
+		from, err := time.Parse(time.RFC3339, fromText)
+		if err != nil {
+			return out, fmt.Errorf("from must be an RFC 3339 time")
+		}
+		to, err := time.Parse(time.RFC3339, toText)
+		if err != nil {
+			return out, fmt.Errorf("to must be an RFC 3339 time")
+		}
+		if !to.After(from) {
+			return out, fmt.Errorf("to must be after from")
+		}
+		if to.Sub(from) > store.AlertsMaxWindowHours*time.Hour {
+			return out, fmt.Errorf("from and to must be at most %d hours apart", store.AlertsMaxWindowHours)
+		}
+		out.From, out.To = from.UTC(), to.UTC()
+		out.Limit = store.AlertsDefaultWindowLimit
+	case fromText != "" || toText != "":
+		return out, fmt.Errorf("from and to must be given together")
+	case out.State == store.AlertStateAll:
+		return out, fmt.Errorf("state=all needs from and to")
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > store.AlertsMaxLimit {
+			return out, fmt.Errorf("limit must be between 1 and %d", store.AlertsMaxLimit)
+		}
+		out.Limit = n
+	}
+	exp, err := parseAnomalyAddr(q.Get("exporter"))
+	if err != nil {
+		return out, fmt.Errorf("exporter must be an IP address")
+	}
+	out.Exporter = exp
+	return out, nil
+}
+
+// validAlertID reports whether id has the form the api renders alert
+// ids in: 16 hex digits.
+func validAlertID(id string) bool {
+	if len(id) != 16 {
+		return false
+	}
+	for _, c := range id {
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+	return true
 }
 
 // alertDetail returns the full timeline + linked flows for one alert.
@@ -1004,6 +1089,13 @@ func (h *handlers) alertDetail(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	// An id no alert can have is not found, without asking ClickHouse
+	// to unhex it. Links carry ids (?tab=alerts&alert=…), so a mangled
+	// one is an ordinary 404, not a 500.
+	if !validAlertID(id) {
+		writeError(w, http.StatusNotFound, "alert not found")
 		return
 	}
 	d, err := store.QueryAlertDetail(r.Context(), h.conn, id)

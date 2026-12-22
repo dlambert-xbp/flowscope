@@ -519,6 +519,31 @@ export type AnomaliesQuery = {
   offset?: number
 }
 
+// AlertsQuery narrows /api/alerts beyond its state. from and to come
+// together and name a window (at most 2160 hours): an alert is listed
+// when the time it was active overlaps it, and 'closed' is then every
+// closed alert in the window instead of the last 24 hours. 'all' (every
+// state) needs a window. exporter keeps the alerts about one device.
+// limit is 1..1000; left out it is no limit, or 500 with a window.
+export type AlertsQuery = {
+  from?: Date
+  to?: Date
+  exporter?: string
+  limit?: number
+}
+
+export type AlertListState = 'open' | 'acknowledged' | 'closed' | 'all'
+
+export type AlertsResponse = {
+  count: number
+  alerts: Alert[]
+  state: string
+  // The limit left alerts out.
+  truncated?: boolean
+  from?: string
+  to?: string
+}
+
 export type AlertSummary = {
   open_critical: number
   open_warning: number
@@ -1844,10 +1869,21 @@ export const api = {
     getJSON<DeviceBGPResponse>(
       `/api/devices/${encodeURIComponent(exporter)}/bgp`,
     ),
-  alerts: (state?: 'open' | 'acknowledged' | 'closed') =>
-    getJSON<{ count: number; alerts: Alert[]; state: string }>(
-      state ? `/api/alerts?state=${state}` : `/api/alerts`,
-    ),
+  // Alerts in one state (open and acknowledged when left out), newest
+  // opened first; opts narrows them (AlertsQuery). With no opts the
+  // address is the one every list has always polled.
+  alerts: (state?: AlertListState, opts: AlertsQuery = {}) => {
+    const q = new URLSearchParams()
+    if (state) q.set('state', state)
+    if (opts.from && opts.to) {
+      q.set('from', opts.from.toISOString())
+      q.set('to', opts.to.toISOString())
+    }
+    if (opts.exporter) q.set('exporter', opts.exporter)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    const qs = q.toString()
+    return getJSON<AlertsResponse>(qs ? `/api/alerts?${qs}` : `/api/alerts`)
+  },
   alertSummary: () => getJSON<AlertSummary>(`/api/alerts/summary`),
   // The anomaly-class alerts of a window, newest opened first; the
   // api's first page of 100 unless limit says more. The window is the
@@ -1867,6 +1903,8 @@ export const api = {
     if (opts.offset) q.set('offset', String(opts.offset))
     return getJSON<AnomaliesResponse>(`/api/anomalies?${q.toString()}`)
   },
+  // One alert by id, open or closed, anomalies too. Rejects with an
+  // HttpError of status 404 when no alert has the id.
   alertDetail: (id: string) =>
     getJSON<AlertDetail>(`/api/alerts/${encodeURIComponent(id)}`),
   // ackAlert / closeAlert reject with an HttpError carrying the status:

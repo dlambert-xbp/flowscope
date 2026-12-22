@@ -40,3 +40,26 @@ describe('dropOtherTabsParams', () => {
     expect(TAB_SCOPED_PARAMS.flows).toContain('anomalies')
   })
 })
+
+describe('the Alerts tab parameters', () => {
+  it('lists the open alert and the device filter under Alerts', () => {
+    expect(TAB_SCOPED_PARAMS.alerts).toContain('alert')
+    expect(TAB_SCOPED_PARAMS.alerts).toContain('alerts_device')
+  })
+
+  it('drops them on every other tab and keeps them on Alerts', () => {
+    const search = '?tab=alerts&alert=0123456789abcdef&alerts_device=192.0.2.10&exporter=192.0.2.10'
+    for (const tab of ['overview', 'flows', 'devices', 'settings'] as const) {
+      const sp = new URLSearchParams(search)
+      dropOtherTabsParams(sp, tab)
+      expect(sp.has('alert')).toBe(false)
+      expect(sp.has('alerts_device')).toBe(false)
+      // Investigate's device chip is not the Alerts tab's.
+      expect(sp.get('exporter')).toBe('192.0.2.10')
+    }
+    const sp = new URLSearchParams(search)
+    dropOtherTabsParams(sp, 'alerts')
+    expect(sp.get('alert')).toBe('0123456789abcdef')
+    expect(sp.get('alerts_device')).toBe('192.0.2.10')
+  })
+})

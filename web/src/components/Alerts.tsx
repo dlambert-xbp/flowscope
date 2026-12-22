@@ -4,9 +4,13 @@ import { api, fmt, HttpError } from '../api'
 import type { Alert, AlertSummary } from '../api'
 import {
   bySeverity,
+  readAlertId,
+  readAlertsDevice,
   readAlertView,
   severityCounts,
   SEVERITY_FILTERS,
+  withAlertId,
+  withAlertsDevice,
   withAlertView,
   type AlertState,
   type AlertView,
@@ -38,29 +42,59 @@ const STATE_PHRASE: Record<StateFilter, string> = {
 // The state and the severity are in the address (lib/alertFilter.ts).
 // The api returns every alert in a state, so the severity filter is
 // applied here and its counts are of the list on screen.
+//
+// Two more things live in the address: ?alerts_device= narrows the
+// list to one device (the api filters it, so the list is that device's
+// whole list), shown as a chip that clears it; and ?alert=<id> opens
+// that alert's detail, whether or not it is in the list on screen (the
+// detail fetches it by id), which is how a chart marker links to one
+// alert. Closing the detail takes ?alert= out of the address.
 export function Alerts() {
   const [view, setViewState] = useState<AlertView>(() => readAlertView(window.location.search))
-  // Back and forward restore the view the address names.
+  const [device, setDeviceState] = useState<string>(() => readAlertsDevice(window.location.search))
+  const [alertId, setAlertIdState] = useState<string>(() => readAlertId(window.location.search))
+  // Back and forward restore what the address names, and so does a link
+  // that lands here while the tab is already showing.
   useEffect(() => {
-    const onPop = () => setViewState(readAlertView(window.location.search))
+    const onPop = () => {
+      setViewState(readAlertView(window.location.search))
+      setDeviceState(readAlertsDevice(window.location.search))
+      setAlertIdState(readAlertId(window.location.search))
+    }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
-  // Render on state change: the view flips first, the address follows.
-  const setView = (next: AlertView) => {
-    setViewState(next)
-    const search = withAlertView(window.location.search, next)
+  const writeSearch = (search: string) => {
     if (search !== window.location.search) {
       window.history.replaceState(window.history.state, '', window.location.pathname + search + window.location.hash)
     }
   }
+  // Render on state change: the view flips first, the address follows.
+  const setView = (next: AlertView) => {
+    setViewState(next)
+    writeSearch(withAlertView(window.location.search, next))
+  }
+  const setDevice = (next: string) => {
+    setDeviceState(next)
+    writeSearch(withAlertsDevice(window.location.search, next))
+  }
   const state = view.state
   const setState = (s: StateFilter) => setView({ ...view, state: s })
-  // Selected alert for the detail modal. Setting this is the
-  // synchronous state flip the click handler does *before* the fetch
-  // — that's what makes the modal feel immediate (memory:
-  // render-on-state-change).
+  // Selected alert for the detail modal: the row's summary, so the
+  // modal shows it before the fetch returns (render-on-state-change).
+  // Which alert is open is alertId; selected is only the head start,
+  // and is ignored once it is not that alert.
   const [selected, setSelected] = useState<Alert | null>(null)
+  const openAlert = (a: Alert) => {
+    setSelected(a)
+    setAlertIdState(a.id)
+    writeSearch(withAlertId(window.location.search, a.id))
+  }
+  const closeAlert = () => {
+    setSelected(null)
+    setAlertIdState('')
+    writeSearch(withAlertId(window.location.search, ''))
+  }
 
   // Alerts are not time-windowed, so they poll on a plain interval
   // rather than useLiveInterval: pinning a fixed range on another tab
@@ -73,14 +107,25 @@ export function Alerts() {
     refetchInterval: 5000,
   })
   const list = useQuery({
-    queryKey: ['alerts', 'list', state],
-    queryFn: () => api.alerts(state),
+    queryKey: ['alerts', 'list', state, device],
+    queryFn: () => api.alerts(state, device ? { exporter: device } : {}),
     refetchInterval: 5000,
+    // Keep the rows of the same state while another device loads, so
+    // the list does not blank; never another state's.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[2] === state ? prev : undefined),
   })
   const counts = summary.data
   const totalOpen = counts ? counts.open_critical + counts.open_warning + counts.open_info : 0
   const all = list.data?.alerts ?? []
   const shown = bySeverity(all, view.sev)
+  // The summary counts every device. With a device chosen, the state
+  // tabs count only what is known of that device: the list on screen.
+  const listed = list.data && !list.isPlaceholderData ? all.length : null
+  const tabCount = (s: StateFilter, fleet: number | undefined): number | null =>
+    device ? (s === state ? listed : null) : (fleet ?? 0)
+  // The open alert's summary when the page already has it: the row
+  // clicked, or the same alert in the list (a link that landed here).
+  const head = alertId ? (selected?.id === alertId ? selected : (all.find((a) => a.id === alertId) ?? null)) : null
 
   return (
     <div>
@@ -88,27 +133,45 @@ export function Alerts() {
       <FilterTabs
         active={state}
         onChange={setState}
-        openCount={totalOpen}
-        ackCount={counts?.acknowledged ?? 0}
-        closedCount={counts?.closed_last_24h ?? 0}
+        openCount={tabCount('open', counts ? totalOpen : undefined)}
+        ackCount={tabCount('acknowledged', counts?.acknowledged)}
+        closedCount={tabCount('closed', counts?.closed_last_24h)}
         sev={view.sev}
         onSev={(sev) => setView({ ...view, sev })}
         sevCounts={list.data ? severityCounts(all) : null}
       />
+      {device && (
+        <div className="flex items-center gap-3 px-6 py-2 border-b border-line bg-ink">
+          <span
+            data-testid="alerts-device-chip"
+            className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2 h-7 border border-accent text-accent bg-accent-wash"
+          >
+            <span className="text-dim">device ·</span> {device}
+            <button
+              type="button"
+              onClick={() => setDevice('')}
+              aria-label={`Show alerts on every device, not only ${device}`}
+              title="Show every device"
+              data-testid="alerts-device-clear"
+              className="text-dim hover:text-text"
+            >
+              ✕
+            </button>
+          </span>
+          <span className="font-mono text-[11px] text-faint">the counts above are of every device</span>
+        </div>
+      )}
       <List
         alerts={shown}
         view={view}
+        device={device}
         hidden={all.length - shown.length}
         onShowAll={() => setView({ ...view, sev: 'all' })}
         loading={list.isLoading}
         error={list.error as Error | undefined}
-        onSelect={setSelected}
+        onSelect={openAlert}
       />
-      <AlertDetail
-        open={selected !== null}
-        alert={selected}
-        onClose={() => setSelected(null)}
-      />
+      <AlertDetail open={alertId !== ''} alertId={alertId} alert={head} onClose={closeAlert} />
     </div>
   )
 }
@@ -195,9 +258,9 @@ function FilterTabs({
 }: {
   active: StateFilter
   onChange: (s: StateFilter) => void
-  openCount: number
-  ackCount: number
-  closedCount: number
+  openCount: number | null
+  ackCount: number | null
+  closedCount: number | null
   sev: SeverityFilter
   onSev: (s: SeverityFilter) => void
   // How many alerts of the list on screen each severity has; null
@@ -261,7 +324,8 @@ function Tab({
   id: StateFilter
   active: StateFilter
   onChange: (s: StateFilter) => void
-  count: number
+  // null when not known (a device is chosen and this is not its tab).
+  count: number | null
   children: ReactNode
 }) {
   const selected = id === active
@@ -275,7 +339,7 @@ function Tab({
       }`}
     >
       {children}
-      <span className="ml-2 font-mono text-[11px] text-faint tabular">{count}</span>
+      <span className="ml-2 font-mono text-[11px] text-faint tabular">{count ?? '—'}</span>
       {selected && <span className="absolute left-0 right-0 -bottom-px h-0.5 bg-accent" />}
     </button>
   )
@@ -286,6 +350,7 @@ function Tab({
 function List({
   alerts,
   view,
+  device,
   hidden,
   onShowAll,
   loading,
@@ -294,6 +359,8 @@ function List({
 }: {
   alerts: Alert[]
   view: AlertView
+  // The device the list is narrowed to, '' for every device.
+  device: string
   // Alerts in this state that the severity filter is leaving out.
   hidden: number
   onShowAll: () => void
@@ -312,7 +379,8 @@ function List({
   if (alerts.length === 0 && view.sev !== 'all') {
     return (
       <div data-testid="alerts-empty-filtered" className="px-6 py-12 text-center text-[13px] font-mono text-dim">
-        no {view.sev} alerts {STATE_PHRASE[view.state]}
+        no {view.sev} alerts {device ? `on ${device} ` : ''}
+        {STATE_PHRASE[view.state]}
         {hidden > 0 && (
           <>
             {' · '}
@@ -326,6 +394,13 @@ function List({
             </button>
           </>
         )}
+      </div>
+    )
+  }
+  if (alerts.length === 0 && device) {
+    return (
+      <div data-testid="alerts-empty" className="px-6 py-12 text-center text-[13px] font-mono text-dim">
+        no alerts on {device} {STATE_PHRASE[view.state]}
       </div>
     )
   }

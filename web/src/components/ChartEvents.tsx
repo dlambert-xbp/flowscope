@@ -2,7 +2,8 @@ import { useQuery } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
 import { api } from '../api'
 import type { Alert } from '../api'
-import { withAlertView, type AlertState } from '../lib/alertFilter'
+import type { AlertState } from '../lib/alertFilter'
+import { alertsSearch } from '../lib/alertLinks'
 import { anomaliesSearch, rangeReaching } from '../lib/anomalyContext'
 import {
   alertCountText,
@@ -15,7 +16,6 @@ import {
   withEventsOn,
   type ChartMarker,
 } from '../lib/chartMarkers'
-import { dropOtherTabsParams } from '../lib/tabParams'
 import { rangeSeconds, useLiveInterval, type TimeRange } from '../timeRange'
 import { followAppLink } from './TimeseriesChart'
 
@@ -81,16 +81,9 @@ export function EventsToggle({ on, onChange }: { on: boolean; onChange: (on: boo
 // The most anomalies asked for: the api's page limit. A window with
 // more is counted in full (the api's total) and marked with the newest.
 const ANOMALY_PAGE = 500
-
-// alertsSearch is the query string of the Alerts tab on one state,
-// built from the current one: other tabs' parameters are dropped, the
-// page time range is kept.
-function alertsSearch(search: string, state: AlertState): string {
-  const sp = new URLSearchParams(search)
-  dropOtherTabsParams(sp, 'alerts')
-  sp.set('tab', 'alerts')
-  return withAlertView(`?${sp.toString()}`, { state, sev: 'all' })
-}
+// The most alerts asked for: the api's limit. A device with more alerts
+// active in one window shows the newest opened.
+const ALERT_PAGE = 1000
 
 const ALERT_STATE: Record<Alert['state'], AlertState> = {
   opened: 'open',
@@ -116,13 +109,14 @@ export type ChartEvents = {
 // useChartEvents reads the events of one device over the page's time
 // range. Nothing is asked while it is switched off.
 //
-// Alerts: /api/alerts takes neither a device nor a window, so the two
-// lists it has (unresolved, and closed in the last 24 hours) are read
-// whole and narrowed here to this device and the window by the time
-// each opened. They are the lists the Alerts tab and Overview already
-// poll, under the same keys. An alert closed more than 24 hours ago is
-// in neither list, so a window further back than that shows only the
-// alerts that are still unresolved.
+// Alerts: /api/alerts is asked once for this device and the window, in
+// every state (state=all): the alerts active at any time in it, open or
+// closed however long ago, up to ALERT_PAGE. A marker stands at the
+// time an alert opened, so those that opened before the window are
+// left out here, of the markers and the count alike. The api lists an
+// alert as its current (or last) episode: an alert that has opened
+// again since is marked at its newest opening, and an earlier episode
+// in the window has no marker.
 //
 // Anomalies: /api/anomalies is asked for this device and the window. It
 // never lists alerts and /api/alerts never lists anomalies, so nothing
@@ -131,17 +125,16 @@ export type ChartEvents = {
 // but has no marker, because its marker would be left of the chart.
 export function useChartEvents(exporter: string, range: TimeRange, rangeKey: unknown, enabled: boolean): ChartEvents {
   const live = useLiveInterval(30_000)
-  const unresolved = useQuery({
-    queryKey: ['alerts', 'list', 'unresolved'],
-    queryFn: () => api.alerts(),
-    refetchInterval: 30_000,
-    enabled,
-  })
-  const closed = useQuery({
-    queryKey: ['alerts', 'list', 'closed'],
-    queryFn: () => api.alerts('closed'),
-    refetchInterval: 30_000,
-    enabled,
+  const alerts = useQuery({
+    queryKey: ['alerts', 'chart', exporter, rangeKey],
+    // The window is read when the lookup runs, like the anomalies'.
+    queryFn: () => {
+      const w = windowOf(range, Date.now())
+      return api.alerts('all', { from: new Date(w.fromMs), to: new Date(w.toMs), exporter, limit: ALERT_PAGE })
+    },
+    refetchInterval: live,
+    enabled: enabled && exporter !== '',
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[2] === exporter ? prev : undefined),
   })
   const anomalies = useQuery({
     queryKey: ['alerts', 'anomalies', 'chart', exporter, rangeKey],
@@ -163,21 +156,21 @@ export function useChartEvents(exporter: string, range: TimeRange, rangeKey: unk
   const search = typeof window === 'undefined' ? '' : window.location.search
   const path = typeof window === 'undefined' ? '/' : window.location.pathname
 
-  const alertsReady = unresolved.data !== undefined && closed.data !== undefined
-  const alertsFailed = unresolved.isError || closed.isError
+  const alertsReady = alerts.data !== undefined
+  const alertsFailed = alerts.isError
   const anomaliesReady = anomalies.data !== undefined
   const anomaliesFailed = anomalies.isError
 
-  // One list, an alert once: the two answers are read at different
-  // moments, and an alert closed in between is in both.
-  const byId = new Map<string, Alert>()
-  for (const a of [...(closed.data?.alerts ?? []), ...(unresolved.data?.alerts ?? [])]) byId.set(a.id, a)
-  const inWindow = deviceAlerts([...byId.values()], exporter, Math.floor(w.fromMs / 1000), Math.ceil(w.toMs / 1000))
+  const inWindow = deviceAlerts(alerts.data?.alerts ?? [], exporter, Math.floor(w.fromMs / 1000), Math.ceil(w.toMs / 1000))
 
   const anomaliesHref = path + anomaliesSearch(search, { device: exporter, range: rangeReaching(w.fromMs, nowMs) })
+  // A glyph for one alert opens that alert, over the list of its state
+  // narrowed to this device.
+  const alertHref = (a: Alert) =>
+    path + alertsSearch(search, { state: ALERT_STATE[a.state] ?? 'open', device: exporter, alert: a.id })
   const markers: ChartMarker[] = enabled
     ? [
-        ...alertMarkers(inWindow, (a) => path + alertsSearch(search, ALERT_STATE[a.state] ?? 'open')),
+        ...alertMarkers(inWindow, alertHref),
         ...anomalyMarkers(anomalies.data?.anomalies ?? [], () => anomaliesHref),
       ]
     : []
@@ -196,7 +189,7 @@ export function useChartEvents(exporter: string, range: TimeRange, rangeKey: unk
           : anomaliesFailed
             ? 'anomalies unavailable'
             : '',
-    alertsHref: path + alertsSearch(search, alertsListState(inWindow)),
+    alertsHref: path + alertsSearch(search, { state: alertsListState(inWindow), device: exporter }),
     anomaliesHref,
   }
 }

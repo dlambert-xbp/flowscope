@@ -301,21 +301,137 @@ const alertColumns = `
 // opened and acknowledged alerts. Anomalies (SQLAnomalyOwner) are left
 // out in every state: QueryAnomalies lists those.
 func QueryAlerts(ctx context.Context, conn driver.Conn, state string) ([]Alert, error) {
+	out, _, err := QueryAlertList(ctx, conn, AlertQuery{State: state})
+	return out, err
+}
+
+// AlertStateAll is the AlertQuery state that keeps every state: opened,
+// acknowledged and closed. It is only for a query with a window (see
+// AlertQuery), where the window bounds what closed alerts it reads.
+const AlertStateAll = "all"
+
+// Bounds of an AlertQuery. 2160 hours is the 90 days the ledger and
+// alert_state_agg keep.
+const (
+	AlertsMaxWindowHours = 2160
+	// AlertsDefaultWindowLimit is the limit of a query with a window
+	// that names none.
+	AlertsDefaultWindowLimit = 500
+	AlertsMaxLimit           = 1000
+)
+
+// AlertQuery says which alerts QueryAlertList returns. The zero value
+// is the list /api/alerts has always returned: opened and acknowledged
+// alerts, every device, no limit.
+type AlertQuery struct {
+	// State is open, acknowledged, closed, AlertStateAll, or anything
+	// else for opened and acknowledged together. closed with no window
+	// means closed in the last 24 hours.
+	State string
+	// From and To are a window, used when both are set (the caller
+	// checks that To is after From and the span is at most
+	// AlertsMaxWindowHours). An alert is in it when the time it spans,
+	// from first_opened_at to last_active_at, overlaps it: an alert
+	// still open has a recent heartbeat, so it is in every window
+	// reaching back from now to after it opened. With a window, closed
+	// is every closed alert that overlaps it, not the last 24 hours.
+	//
+	// alert_state holds each alert's current (or last) episode only, so
+	// an earlier episode of an alert that has opened again since is not
+	// found in a window that held only that earlier episode.
+	From, To time.Time
+	// Exporter keeps only the alerts about this device (their exporter
+	// label, see alertExporter). The zero Addr keeps all; '::' matches
+	// nothing, as an absent label or one that is not an address reads
+	// as '::'.
+	Exporter netip.Addr
+	// Limit is the most alerts returned, newest opened first; 0 is no
+	// limit. The caller keeps it within 1..AlertsMaxLimit.
+	Limit int
+}
+
+func (q AlertQuery) windowed() bool { return !q.From.IsZero() && !q.To.IsZero() }
+
+// QueryAlertList returns the alerts the query selects, newest opened
+// first (id breaks ties), and whether Limit left any out. Anomalies
+// (SQLAnomalyOwner) are left out in every state: QueryAnomalies lists
+// those.
+func QueryAlertList(ctx context.Context, conn driver.Conn, aq AlertQuery) ([]Alert, bool, error) {
+	where, args := alertListWhere(aq)
 	q := "WITH " + AlertStateCTE + `
 SELECT` + alertColumns + `
 FROM alert_state
-WHERE ` + alertStatePredicate(state) + `
+WHERE ` + where + `
   AND NOT ` + sqlAlertIsAnomaly() + `
-ORDER BY opened_at DESC`
-	recs, err := scanAlerts(ctx, conn, q)
+ORDER BY opened_at DESC, id DESC`
+	if aq.Limit > 0 {
+		// One more than asked for tells whether the limit cut the list.
+		q += fmt.Sprintf(`
+LIMIT %d`, aq.Limit+1)
+	}
+	recs, err := scanAlerts(ctx, conn, q, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: query alerts: %w", err)
+		return nil, false, fmt.Errorf("store: query alerts: %w", err)
+	}
+	truncated := false
+	if aq.Limit > 0 && len(recs) > aq.Limit {
+		recs, truncated = recs[:aq.Limit], true
 	}
 	out := make([]Alert, 0, len(recs))
 	for _, r := range recs {
 		out = append(out, r.Alert)
 	}
-	return out, nil
+	return out, truncated, nil
+}
+
+// alertListWhere is QueryAlertList's WHERE over alert_state, anomalies
+// aside, and the arguments it binds, in order.
+func alertListWhere(aq AlertQuery) (string, []any) {
+	if !aq.windowed() {
+		cond, args := sqlExporterLabel(aq.Exporter)
+		return alertStatePredicate(aq.State) + cond, args
+	}
+	var state string
+	switch aq.State {
+	case "open":
+		state = "state = 'opened'"
+	case "acknowledged":
+		state = "state = 'acknowledged'"
+	case "closed":
+		state = "state = 'closed'"
+	case AlertStateAll:
+		state = "1"
+	default:
+		state = "state IN ('opened', 'acknowledged')"
+	}
+	// Bound as epoch milliseconds: clickhouse-go binds a time.Time to
+	// whole seconds.
+	cond := state + `
+  AND first_opened_at <= fromUnixTimestamp64Milli(toInt64(?), 'UTC')
+  AND last_active_at >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')`
+	args := []any{aq.To.UnixMilli(), aq.From.UnixMilli()}
+	exp, expArgs := sqlExporterLabel(aq.Exporter)
+	return cond + exp, append(args, expArgs...)
+}
+
+// sqlExporterLabel is the condition, starting with AND, that keeps the
+// rows of alert_state (or anomaly_episodes) about one device: their
+// exporter label is the address. Empty when addr is the zero Addr. A label
+// is text a rule wrote, parsed leniently: one that is not an address
+// compares as '::' instead of failing the query, and parsing lets
+// "192.0.2.1" match "::ffff:192.0.2.1". The label must be present too,
+// and a filter of '::' itself matches nothing.
+func sqlExporterLabel(addr netip.Addr) (string, []any) {
+	if addr == netip.IPv6Unspecified() {
+		return `
+  AND 0`, nil
+	}
+	if !addr.IsValid() {
+		return "", nil
+	}
+	return `
+  AND labels['exporter'] != ''
+  AND toIPv6OrDefault(labels['exporter']) = toIPv6(?)`, []any{filterAddrText(addr)}
 }
 
 // scanAlerts runs q, which must select alertColumns from alert_state,
@@ -644,10 +760,9 @@ func anomalyWhere(aq AnomalyQuery) (string, []any) {
   AND 0`, args
 	}
 	if aq.Exporter.IsValid() {
-		cond += `
-  AND labels['exporter'] != ''
-  AND toIPv6OrDefault(labels['exporter']) = toIPv6(?)`
-		args = append(args, filterAddrText(aq.Exporter))
+		exp, expArgs := sqlExporterLabel(aq.Exporter)
+		cond += exp
+		args = append(args, expArgs...)
 	}
 	if aq.Addr.IsValid() {
 		cond += `

@@ -76,8 +76,15 @@ function anomaly(id: string, exporter: string, openedMs: number) {
   }
 }
 
-// What the app asked /api/anomalies for, newest last.
-type Asked = { exporter: string | null; from: string | null; to: string | null; hours: string | null }
+// What the app asked /api/anomalies and /api/alerts for, newest last.
+type Asked = {
+  list: 'anomalies' | 'alerts'
+  state?: string
+  exporter: string | null
+  from: string | null
+  to: string | null
+  hours: string | null
+}
 
 // stubAll answers everything the device page reads. Times are set
 // against the clock of the run, in whole seconds, because the chart's
@@ -217,16 +224,34 @@ async function stubAll(page: Page, opts: { alertsFail?: boolean } = {}): Promise
     (url) => url.pathname === '/api/alerts',
     (route) => {
       if (opts.alertsFail) return route.fulfill({ status: 500, json: { error: 'clickhouse is away' } })
-      const state = new URL(route.request().url()).searchParams.get('state') ?? ''
-      const rows =
-        state === 'closed'
-          ? closed
-          : state === 'open'
-            ? unresolved.filter((a) => a.state === 'opened')
-            : state === 'acknowledged'
-              ? unresolved.filter((a) => a.state === 'acknowledged')
-              : unresolved
-      return route.fulfill({ json: { count: rows.length, alerts: rows, state } })
+      const q = new URL(route.request().url()).searchParams
+      const state = q.get('state') ?? ''
+      const exporter = q.get('exporter')
+      asked.push({ list: 'alerts', state, exporter, from: q.get('from'), to: q.get('to'), hours: null })
+      const inState =
+        state === 'all'
+          ? [...unresolved, ...closed]
+          : state === 'closed'
+            ? closed
+            : state === 'open'
+              ? unresolved.filter((a) => a.state === 'opened')
+              : state === 'acknowledged'
+                ? unresolved.filter((a) => a.state === 'acknowledged')
+                : unresolved
+      // The window is not applied: the chart keeps what opened in it,
+      // and the two-hour-old alert must stay off it whatever the api says.
+      const rows = exporter ? inState.filter((a) => a.exporter === exporter) : inState
+      return route.fulfill({ json: { count: rows.length, alerts: rows, state, truncated: false } })
+    },
+  )
+  // One alert by id, for the detail a marker opens.
+  await page.route(
+    (url) => /^\/api\/alerts\/a\d$/.test(url.pathname),
+    (route) => {
+      const id = new URL(route.request().url()).pathname.split('/').pop()
+      const found = [...unresolved, ...closed].find((a) => a.id === id)
+      if (!found) return route.fulfill({ status: 404, json: { error: 'alert not found' } })
+      return route.fulfill({ json: { alert: found, timeline: [], flows: [], flows_source: 'none' } })
     },
   )
   await page.route(
@@ -240,7 +265,7 @@ async function stubAll(page: Page, opts: { alertsFail?: boolean } = {}): Promise
     (url) => url.pathname === '/api/anomalies',
     (route) => {
       const q = new URL(route.request().url()).searchParams
-      const a: Asked = { exporter: q.get('exporter'), from: q.get('from'), to: q.get('to'), hours: q.get('hours') }
+      const a: Asked = { list: 'anomalies', exporter: q.get('exporter'), from: q.get('from'), to: q.get('to'), hours: q.get('hours') }
       asked.push(a)
       if (a.exporter === BROKEN) return route.fulfill({ status: 500, json: { error: 'clickhouse is away' } })
       const limit = Number(q.get('limit') ?? '100')
@@ -346,9 +371,15 @@ test("a chart marks its device's alerts and anomalies, and clusters those that a
   await expect(page.getByTestId('chart-events-unavailable')).toHaveCount(0)
 
   // The anomalies were asked for this device over a window of its own.
-  const lookups = asked.filter((a) => a.exporter === EDGE && a.from !== null && a.to !== null)
+  const lookups = asked.filter((a) => a.list === 'anomalies' && a.exporter === EDGE && a.from !== null && a.to !== null)
   expect(lookups.length).toBeGreaterThan(0)
   expect(lookups[0].hours).toBeNull()
+  // So were the alerts: one request, every state, this device, the window.
+  const alertLookups = asked.filter((a) => a.list === 'alerts' && a.exporter === EDGE)
+  expect(alertLookups.length).toBeGreaterThan(0)
+  expect(alertLookups[0].state).toBe('all')
+  expect(alertLookups[0].from).not.toBeNull()
+  expect(alertLookups[0].to).not.toBeNull()
 
   // Eleven events would be a wall; four glyphs, left to right.
   await expect(markers(page)).toHaveCount(4)
@@ -381,9 +412,12 @@ test("a chart marks its device's alerts and anomalies, and clusters those that a
   await page.keyboard.press('Escape')
   await expect(tip).toHaveCount(0)
 
-  // A glyph for one event links to where that event is listed.
+  // A glyph for one event links to that event: an alert's opens its
+  // detail over its state's list, narrowed to the device.
   await expect(markers(page).nth(2)).toHaveAttribute('href', /tab=alerts/)
   await expect(markers(page).nth(2)).toHaveAttribute('href', /alerts=closed/)
+  await expect(markers(page).nth(2)).toHaveAttribute('href', /[?&]alert=a3(&|$)/)
+  await expect(markers(page).nth(2)).toHaveAttribute('href', new RegExp(`alerts_device=${EDGE.replace(/\./g, '\\.')}`))
   await expect(markers(page).nth(3)).toHaveAttribute('href', new RegExp(`anomalies_device=${EDGE.replace(/\./g, '\\.')}`))
 
   expect(errors, `unexpected console errors:\n${errors.join('\n')}`).toEqual([])
@@ -424,6 +458,11 @@ test('the counts link to the lists', async ({ page }) => {
   // the open ones.
   await expect(page.getByTestId('chart-events-alerts-link')).toHaveAttribute('href', /tab=alerts/)
   await expect(page.getByTestId('chart-events-alerts-link')).not.toHaveAttribute('href', /alerts=closed/)
+  // Narrowed to the device the chart is of.
+  await expect(page.getByTestId('chart-events-alerts-link')).toHaveAttribute(
+    'href',
+    new RegExp(`alerts_device=${EDGE.replace(/\./g, '\\.')}`),
+  )
 
   await page.getByTestId('chart-events-anomalies-link').click()
   await expect(page.getByTestId('anomalies-view')).toBeVisible()
@@ -432,6 +471,44 @@ test('the counts link to the lists', async ({ page }) => {
   expect(param(page, 'anomalies_device')).toBe(EDGE)
   // The Devices tab's own parameters did not follow.
   expect(param(page, 'device')).toBeNull()
+})
+
+test("an alert's glyph opens that alert over the device's list", async ({ page }) => {
+  await stubAll(page)
+  await page.goto(`/?tab=devices&device=${EDGE}`)
+  await openChart(page)
+  await expect(markers(page)).toHaveCount(4)
+
+  await markers(page).nth(2).click()
+  await expect(page.getByTestId('tab-panel-alerts')).toBeVisible()
+  const detail = page.getByTestId('alert-detail-modal')
+  await expect(detail).toHaveAttribute('data-alert-id', 'a3')
+  await expect(detail).toContainText('e2e fan failed')
+  expect(param(page, 'alert')).toBe('a3')
+  expect(param(page, 'alerts')).toBe('closed')
+  expect(param(page, 'alerts_device')).toBe(EDGE)
+  expect(param(page, 'device')).toBeNull()
+
+  // Closing it leaves the list it was opened over.
+  await page.getByTestId('alert-detail-close').click()
+  await expect(detail).toHaveCount(0)
+  expect(param(page, 'alert')).toBeNull()
+  await expect(page.getByTestId('alerts-device-chip')).toContainText(EDGE)
+})
+
+test("a device's header links to its alerts", async ({ page }) => {
+  await stubAll(page)
+  await page.goto(`/?tab=devices&device=${EDGE}`)
+
+  // Three of the edge's alerts are unresolved (one is two hours old).
+  const link = page.getByTestId('device-alerts-link')
+  await expect(link).toHaveAttribute('data-count', '3')
+  await expect(link).toHaveText('3 open alerts →')
+  await link.click()
+  await expect(page.getByTestId('tab-panel-alerts')).toBeVisible()
+  expect(param(page, 'alerts_device')).toBe(EDGE)
+  expect(param(page, 'device')).toBeNull()
+  await expect(page.getByTestId('alerts-device-chip')).toContainText(EDGE)
 })
 
 test('a device with no events says so and draws none', async ({ page }) => {
