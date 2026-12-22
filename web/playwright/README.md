@@ -321,9 +321,12 @@ notice immediately if broken:
     are drawn as four glyphs (two clusters, with counts), an alert on
     another device or from before the window is not; hover and
     keyboard focus show what a glyph is, the first three of a cluster
-    and "+N more", and Escape puts the note away; a glyph for one
-    event and the counts link to Alerts and to Flows → Anomalies for
-    the device; the switch stays off across a reload; and a failed
+    and "+N more", and Escape puts the note away; the alerts are asked
+    for in one request (every state, the device, the window); a glyph
+    for one alert opens that alert's detail over the device's list
+    (`alert=`, `alerts_device=`), and the counts link to Alerts and to
+    Flows → Anomalies for the device; the device's header links to its
+    alerts; the switch stays off across a reload; and a failed
     lookup leaves the chart drawn with "anomalies unavailable" or
     "events unavailable" beside it.
 
@@ -334,6 +337,16 @@ notice immediately if broken:
     frames arrive; a query the stream is feeding is not polled over two
     of its intervals; the live tail's rows arrive as frames and pausing
     it unsubscribes.
+
+37. A link to one alert, and the Alerts tab on one device
+    (`37-alerts-deeplink.spec.ts`), with the alert answers stubbed:
+    `?tab=alerts&alert=<id>` opens that alert's detail on load,
+    closing it (the close button or Escape) takes `alert=` out of the
+    address and clicking a row puts it in; an alert closed days ago,
+    in no list on screen, is fetched by id; an id no alert has shows
+    "Alert not found" in the drawer; `?alerts_device=` is asked of the
+    api, shown as a chip, kept across states and cleared by the chip;
+    and both parameters are dropped when another tab opens.
 
 Every spec but 36 runs with the live stream switched off
 (`storageState` in `playwright.config.ts` sets `flowscope.stream` to

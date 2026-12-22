@@ -60,16 +60,40 @@ paths:
     get:
       operationId: listAlerts
       tags: [alerts]
-      summary: "Current alerts, optionally in one state."
-      description: "Anomalies (alerts whose rule instance has the class anomaly) are left out; /api/anomalies lists them."
+      summary: "Alerts, optionally in one state, about one device, in one window."
+      description: "Anomalies (alerts whose rule instance has the class anomaly) are left out; /api/anomalies lists them. Newest opened first. With no parameters: every open and acknowledged alert, no limit. With from and to an alert is listed when the time it was active (first_opened_at to last_active_at) overlaps the window. An alert is listed as it is now, its current or last episode: an earlier episode of an alert that has opened again since is not found by a window that held only that episode."
       x-flowscope-scope: read
       parameters:
         - name: state
           in: query
-          description: "open, acknowledged, or closed (in the last 24 hours). Omitted or anything else: open and acknowledged together."
+          description: "open, acknowledged, closed, or all. closed with no window is the last 24 hours; with from and to, every closed alert in the window. all (opened, acknowledged and closed) needs from and to, else 400. Omitted or anything else: open and acknowledged together."
           schema:
             type: string
-            enum: [open, acknowledged, closed]
+            enum: [open, acknowledged, closed, all]
+        - name: from
+          in: query
+          description: "Start of a window (RFC 3339). from and to come together: one without the other, either not RFC 3339, to not after from, or a span over 2160 hours (the 90 days alerts are kept) is a 400."
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: "End of the window; see from."
+          schema:
+            type: string
+            format: date-time
+        - name: exporter
+          in: query
+          description: "Only the alerts about this device: those whose exporter label is this address, in any form (an IPv4-mapped address is the IPv4 one). Not an IP address is a 400. An alert about no one device (a flow pair, say) matches none."
+          schema:
+            type: string
+        - name: limit
+          in: query
+          description: "Most alerts returned; outside 1..1000, or not a number, is a 400. Omitted: no limit, or 500 with from and to. truncated says whether it left any out."
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
       responses:
         "200":
           description: Alerts.
@@ -77,7 +101,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [count, alerts, state]
+                required: [count, alerts, state, truncated]
                 properties:
                   count:
                     type: integer
@@ -88,6 +112,19 @@ paths:
                   state:
                     type: string
                     description: The state parameter as sent.
+                  truncated:
+                    type: boolean
+                    description: The limit left alerts out.
+                  from:
+                    type: string
+                    format: date-time
+                    description: The window's start, in UTC; only with from and to.
+                  to:
+                    type: string
+                    format: date-time
+                    description: The window's end, in UTC; only with from and to.
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -347,6 +384,7 @@ paths:
       operationId: getAlert
       tags: [alerts]
       summary: One alert with its event timeline and linked flows.
+      description: "Any alert by id, anomalies too, open or closed, as long as alerts are kept (90 days). An id that is not 16 hex digits, or that no alert has, is a 404."
       x-flowscope-scope: read
       parameters:
         - $ref: "#/components/parameters/AlertId"

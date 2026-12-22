@@ -16,6 +16,7 @@ import { InterfaceChart } from './InterfaceChart'
 import { TimeseriesChart, resolveColor } from './TimeseriesChart'
 import { FlowsTopN, FlowsInvestigate } from './Flows'
 import { DeviceAnomalies } from './AnomalyContext'
+import { alertsSearch, openAlerts } from '../lib/alertLinks'
 import { NeighborsTable } from './NeighborsTable'
 import type { Filter } from '../filters'
 import {
@@ -1308,6 +1309,7 @@ function FeatureHeader({
           last seen {d && !discovered ? fmt.clock(d.last_seen) : '—'}
         </span>
         <WalkNowButton exporter={exporter} />
+        <DeviceAlertsLink exporter={exporter} />
         {i && (
           <span className="font-mono text-[10.5px] text-faint normal-case tracking-[0.02em]">
             snmp {fmt.clock(i.polled_at)}
@@ -1363,6 +1365,39 @@ function FeatureHeader({
       </p>
       <SpecRow d={d} i={i} range={range} />
     </header>
+  )
+}
+
+// DeviceAlertsLink is "N open alerts" on a device's header, a link to
+// the Alerts tab narrowed to this device (?alerts_device=). The count
+// is of the open and acknowledged alerts, from the list Overview and
+// the fleet table already poll; the link is there with none, since the
+// device's closed alerts are on the other side of it too.
+function DeviceAlertsLink({ exporter }: { exporter: string }) {
+  const q = useQuery({
+    queryKey: ['alerts', 'list', 'unresolved'],
+    queryFn: () => api.alerts(),
+    refetchInterval: 5000,
+  })
+  const n = q.data ? q.data.alerts.filter((a) => a.exporter === exporter).length : null
+  const href = window.location.pathname + alertsSearch(window.location.search, { device: exporter })
+  return (
+    <a
+      href={href}
+      data-testid="device-alerts-link"
+      data-count={n ?? ''}
+      title="The alerts about this device, in the Alerts tab"
+      onClick={(e) => {
+        if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+        e.preventDefault()
+        openAlerts({ device: exporter })
+      }}
+      className={`font-mono text-[10.5px] normal-case tracking-[0.02em] hover:underline ${
+        n ? 'text-crit' : 'text-accent'
+      }`}
+    >
+      {n === null ? 'alerts' : n === 0 ? 'no open alerts' : `${fmt.num(n)} open alert${n === 1 ? '' : 's'}`} →
+    </a>
   )
 }
 

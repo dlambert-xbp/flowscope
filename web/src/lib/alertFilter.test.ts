@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { bySeverity, readAlertView, severityCounts, withAlertView } from './alertFilter'
+import {
+  bySeverity,
+  readAlertId,
+  readAlertsDevice,
+  readAlertView,
+  severityCounts,
+  withAlertId,
+  withAlertsDevice,
+  withAlertsTarget,
+  withAlertView,
+} from './alertFilter'
 
 describe('readAlertView', () => {
   it('defaults to open, all severities', () => {
@@ -71,5 +81,55 @@ describe('bySeverity', () => {
 
   it('all keeps everything, a severity it does not know included', () => {
     expect(bySeverity(ALERTS, 'all').map((a) => a.id)).toEqual(['a', 'b', 'c', 'd', 'e'])
+  })
+})
+
+describe('the alert to open', () => {
+  it('reads the id, or nothing', () => {
+    expect(readAlertId('?tab=alerts&alert=0123456789abcdef')).toBe('0123456789abcdef')
+    expect(readAlertId('?alert=%20abc%20')).toBe('abc')
+    expect(readAlertId('?tab=alerts')).toBe('')
+    expect(readAlertId('?alert=')).toBe('')
+  })
+
+  it('writes it and takes it out, keeping the rest', () => {
+    expect(withAlertId('?tab=alerts&alerts=closed', '0123456789abcdef')).toBe('?tab=alerts&alerts=closed&alert=0123456789abcdef')
+    expect(withAlertId('?tab=alerts&alert=0123456789abcdef&sev=info', '')).toBe('?tab=alerts&sev=info')
+    expect(withAlertId('?alert=x', '')).toBe('')
+    expect(withAlertId('?tab=alerts&alert=a', 'b')).toBe('?tab=alerts&alert=b')
+  })
+})
+
+describe('the device filter', () => {
+  it('reads the device, or nothing', () => {
+    expect(readAlertsDevice('?tab=alerts&alerts_device=192.0.2.10')).toBe('192.0.2.10')
+    expect(readAlertsDevice('?alerts_device=%202001%3Adb8%3A%3A1%20')).toBe('2001:db8::1')
+    // Investigate's chip is not this filter.
+    expect(readAlertsDevice('?tab=alerts&exporter=192.0.2.10')).toBe('')
+  })
+
+  it('writes it and takes it out, keeping the rest', () => {
+    expect(withAlertsDevice('?tab=alerts', '192.0.2.10')).toBe('?tab=alerts&alerts_device=192.0.2.10')
+    expect(withAlertsDevice('?tab=alerts&alerts_device=192.0.2.10&alerts=closed', '')).toBe('?tab=alerts&alerts=closed')
+    expect(withAlertsDevice('?tab=alerts', '  ')).toBe('?tab=alerts')
+  })
+})
+
+describe('withAlertsTarget', () => {
+  it('writes the state, the device and the alert, the defaults left out', () => {
+    const q = new URLSearchParams(
+      withAlertsTarget('?tab=alerts&window=6h', { state: 'closed', device: '192.0.2.10', alert: '0123456789abcdef' }),
+    )
+    expect(q.get('tab')).toBe('alerts')
+    expect(q.get('window')).toBe('6h')
+    expect(q.get('alerts')).toBe('closed')
+    expect(q.has('sev')).toBe(false)
+    expect(q.get('alerts_device')).toBe('192.0.2.10')
+    expect(q.get('alert')).toBe('0123456789abcdef')
+  })
+
+  it('replaces what the address said about the Alerts tab', () => {
+    expect(withAlertsTarget('?tab=alerts&alerts=closed&sev=info&alert=x&alerts_device=192.0.2.9', {})).toBe('?tab=alerts')
+    expect(withAlertsTarget('?tab=alerts&sev=info', { device: '192.0.2.10' })).toBe('?tab=alerts&alerts_device=192.0.2.10')
   })
 })

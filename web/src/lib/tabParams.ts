@@ -10,7 +10,8 @@ export type AppTab = 'overview' | 'flows' | 'devices' | 'alerts' | 'settings'
 
 // ?device= is meaningful only on Devices, as are ?discovered= and the
 // fleet table's view; ?s= (Settings sub-section) only on Settings;
-// ?alerts= and ?sev= (the Alerts tab's state and severity) only on
+// ?alerts=, ?sev=, ?alert= and ?alerts_device= (the Alerts tab's state,
+// severity, open alert and device) only on
 // Alerts; ?anomalies= and ?anomalies_device= (the window and device of
 // Flows → Anomalies) only on Flows.
 export const TAB_SCOPED_PARAMS: Partial<Record<AppTab, readonly string[]>> = {

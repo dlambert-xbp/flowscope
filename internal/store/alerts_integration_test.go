@@ -12,6 +12,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -488,5 +489,89 @@ func TestAlerts_ExporterField(t *testing.T) {
 		if d.Alert.Exporter != want[a.Title] {
 			t.Errorf("detail: alert %q exporter = %q, want %q", a.Title, d.Alert.Exporter, want[a.Title])
 		}
+	}
+}
+
+// QueryAlertList: a window finds closed alerts older than the last 24
+// hours and every state with AlertStateAll, the exporter label narrows
+// the list, and a limit says when it cut it.
+func TestAlerts_ListWindowExporterLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const rule, inst = "exporter_silent", "seed_exporter_silent"
+	row := func(ts time.Time, state, scope, title, exporter string) alertRow {
+		return alertRow{ts: ts, ruleID: rule, instanceID: inst, state: state, scope: scope, groupKey: "g_" + scope, title: title,
+			labels: map[string]string{"exporter": exporter}}
+	}
+	insertAlertRows(ctx, t, h.Conn,
+		// Closed two days ago, on .10 (written mapped, read plain).
+		row(now.Add(-48*time.Hour), "opened", "a", "old-10", "::ffff:192.0.2.10"),
+		row(now.Add(-47*time.Hour), "closed", "a", "old-10", "::ffff:192.0.2.10"),
+		// Closed two days ago, on .11.
+		row(now.Add(-48*time.Hour), "opened", "c", "old-11", "192.0.2.11"),
+		row(now.Add(-46*time.Hour), "closed", "c", "old-11", "192.0.2.11"),
+		// Open for the last hour, on .10.
+		row(now.Add(-time.Hour), "opened", "b", "open-10", "192.0.2.10"),
+	)
+	titles := func(as []store.Alert) map[string]bool {
+		out := map[string]bool{}
+		for _, a := range as {
+			out[a.Title] = true
+		}
+		return out
+	}
+	list := func(q store.AlertQuery) ([]store.Alert, bool) {
+		t.Helper()
+		as, truncated, err := store.QueryAlertList(ctx, h.Conn, q)
+		if err != nil {
+			t.Fatalf("QueryAlertList(%+v): %v", q, err)
+		}
+		return as, truncated
+	}
+	ten := netip.MustParseAddr("192.0.2.10")
+	cases := []struct {
+		name string
+		q    store.AlertQuery
+		want []string
+	}{
+		{name: "closed, last 24 hours", q: store.AlertQuery{State: "closed"}},
+		{name: "default", q: store.AlertQuery{}, want: []string{"open-10"}},
+		{name: "default on .10", q: store.AlertQuery{Exporter: ten}, want: []string{"open-10"}},
+		{name: "default on .11", q: store.AlertQuery{Exporter: netip.MustParseAddr("192.0.2.11")}},
+		{name: "closed in a window", q: store.AlertQuery{State: "closed", From: now.Add(-50 * time.Hour), To: now.Add(-45 * time.Hour)}, want: []string{"old-10", "old-11"}},
+		{name: "closed in a window on .10", q: store.AlertQuery{State: "closed", From: now.Add(-50 * time.Hour), To: now.Add(-45 * time.Hour), Exporter: ten}, want: []string{"old-10"}},
+		{name: "every state", q: store.AlertQuery{State: store.AlertStateAll, From: now.Add(-50 * time.Hour), To: now}, want: []string{"old-10", "old-11", "open-10"}},
+		{name: "every state on .10", q: store.AlertQuery{State: store.AlertStateAll, From: now.Add(-50 * time.Hour), To: now, Exporter: ten}, want: []string{"old-10", "open-10"}},
+		// Between the closes and the open: nothing was active.
+		{name: "a quiet window", q: store.AlertQuery{State: store.AlertStateAll, From: now.Add(-30 * time.Hour), To: now.Add(-2 * time.Hour)}},
+		{name: "unresolved in a window", q: store.AlertQuery{From: now.Add(-50 * time.Hour), To: now}, want: []string{"open-10"}},
+		{name: "'::' matches nothing", q: store.AlertQuery{State: store.AlertStateAll, From: now.Add(-50 * time.Hour), To: now, Exporter: netip.IPv6Unspecified()}},
+	}
+	for _, c := range cases {
+		as, truncated := list(c.q)
+		got := titles(as)
+		if len(as) != len(c.want) || truncated {
+			t.Errorf("%s: %d alerts %v (truncated %v), want %v", c.name, len(as), got, truncated, c.want)
+			continue
+		}
+		for _, w := range c.want {
+			if !got[w] {
+				t.Errorf("%s: %v, want %v", c.name, got, c.want)
+			}
+		}
+	}
+
+	// Newest opened first, and the limit says it left two out.
+	as, truncated := list(store.AlertQuery{State: store.AlertStateAll, From: now.Add(-50 * time.Hour), To: now, Limit: 1})
+	if len(as) != 1 || as[0].Title != "open-10" || !truncated {
+		t.Errorf("limit 1: %+v (truncated %v), want open-10 and truncated", as, truncated)
+	}
+	if as, truncated := list(store.AlertQuery{State: store.AlertStateAll, From: now.Add(-50 * time.Hour), To: now, Limit: 3}); len(as) != 3 || truncated {
+		t.Errorf("limit 3: %d alerts, truncated %v; want 3, not truncated", len(as), truncated)
 	}
 }

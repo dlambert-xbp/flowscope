@@ -165,9 +165,10 @@ function eventLabel(e: EventLike): string {
 }
 
 // deviceAlerts keeps the alerts about one device that opened in
-// [from, to] (unix seconds). /api/alerts lists every device's alerts
-// and takes no window, so both are applied here. An alert that names
-// no device belongs to none.
+// [from, to] (unix seconds). The chart asks /api/alerts for the device
+// and the window, but the api lists the alerts active in it, some of
+// which opened before it, so both are applied here too. An alert that
+// names no device belongs to none.
 export function deviceAlerts<T extends EventLike>(alerts: readonly T[], exporter: string, from: number, to: number): T[] {
   return alerts.filter((a) => {
     if (!exporter || a.exporter !== exporter) return false
