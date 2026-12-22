@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { HttpError, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
+import { HttpError, IFACE_PEAK_TITLE, api, fmt, isEpoch, labelExporter, labelInterface } from '../api'
 import { snmpFreshSeconds } from '../lib/snmpFresh'
 import type {
   BGPPeerRow,
@@ -2707,8 +2707,8 @@ function InterfacesTab({
               <Th {...thProps('interface')}>interface</Th>
               <Th {...thProps('in_latest')} align="r">in (latest)</Th>
               <Th {...thProps('out_latest')} align="r">out (latest)</Th>
-              <Th {...thProps('in_peak')} align="r">in peak</Th>
-              <Th {...thProps('out_peak')} align="r">out peak</Th>
+              <Th {...thProps('in_peak')} align="r" title={IFACE_PEAK_TITLE}>in peak</Th>
+              <Th {...thProps('out_peak')} align="r" title={IFACE_PEAK_TITLE}>out peak</Th>
               <Th {...thProps('last_seen')} align="r">last seen</Th>
               <Th />
             </tr>

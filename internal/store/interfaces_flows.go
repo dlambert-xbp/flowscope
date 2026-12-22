@@ -41,8 +41,14 @@ func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, export
 		flowRows  []InterfaceRow
 		flowTotal uint64
 	)
+	// Both halves read counters the same way (rollup or samples), so an
+	// exporter is listed by one half or the other.
+	rollup, err := counterRollupCovers(ctx, conn, tr)
+	if err != nil {
+		return nil, 0, err
+	}
 	if exporter != "" {
-		rows, total, err = queryCounterInterfaces(ctx, conn, tr, exporter)
+		rows, total, err = queryCounterInterfaces(ctx, conn, tr, exporter, rollup)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -50,7 +56,7 @@ func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, export
 			// One exporter, and it sends counters: nothing to fall back for.
 			return rows, total, nil
 		}
-		flowRows, flowTotal, err = queryFlowInterfaces(ctx, conn, tr, exporter)
+		flowRows, flowTotal, err = queryFlowInterfaces(ctx, conn, tr, exporter, rollup)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -70,12 +76,12 @@ func QueryInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, export
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			flowRows, flowTotal, flowErr = queryFlowInterfaces(qctx, conn, tr, exporter)
+			flowRows, flowTotal, flowErr = queryFlowInterfaces(qctx, conn, tr, exporter, rollup)
 			if flowErr != nil {
 				cancel()
 			}
 		}()
-		rows, total, err = queryCounterInterfaces(qctx, conn, tr, exporter)
+		rows, total, err = queryCounterInterfaces(qctx, conn, tr, exporter, rollup)
 		if err != nil {
 			cancel()
 		}
@@ -136,7 +142,7 @@ func flowRateCut(tr TimeRange, step int) int64 {
 // input interface it is count as in, bytes whose output interface it is
 // as out, summed per flowRateStep bucket. The newest rate is that of
 // the newest whole bucket, or of the only bucket there is.
-func queryFlowInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) ([]InterfaceRow, uint64, error) {
+func queryFlowInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string, rollup bool) ([]InterfaceRow, uint64, error) {
 	step := flowRateStep(tr)
 	obsPred, args := tr.Predicate("observed")
 	exporterPredicate := ""
@@ -148,8 +154,12 @@ func queryFlowInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, ex
 		exporterPredicate = " AND exporter = ?"
 		args = append(args, toIPv6(addr))
 	}
-	tsPred, tsArgs := tr.Predicate("ts")
-	args = append(args, tsArgs...)
+	// "Has counters in the range" is read from the same source over the
+	// same range the counter half lists from (the rollup's whole minutes,
+	// or the samples), so an exporter is listed by one half or the other,
+	// never both or neither.
+	ctrTable, ctrPred, ctrArgs := counterRangeSource(tr, rollup)
+	args = append(args, ctrArgs...)
 	cut := flowRateCut(tr, step)
 	args = append(args, cut, cut, cut, cut, cut)
 	limit := ""
@@ -171,7 +181,7 @@ buckets AS (
     WHERE `+obsPred+exporterPredicate+`
       AND t.1 != 0
       AND `+sqlNotHidden("")+`
-      AND exporter NOT IN (SELECT DISTINCT exporter FROM iface_counter_samples WHERE `+tsPred+`)
+      AND exporter NOT IN (SELECT DISTINCT exporter FROM `+ctrTable+` WHERE `+ctrPred+`)
     GROUP BY exporter, ifindex, bucket
 ),
 agg AS (

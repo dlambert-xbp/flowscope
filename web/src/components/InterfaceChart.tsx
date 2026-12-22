@@ -63,6 +63,11 @@ export function InterfaceChart({
   // Counter samples are the measured rate. An interface with none (a
   // NetFlow or IPFIX device) is estimated from flow records.
   const fromFlows = meta?.source === 'flows'
+  // Up to an hour of range a point is one counter-sample step; over
+  // longer ranges it is the average over about a minute, read from the
+  // per-minute counter rollup (step_seconds 60).
+  const counterBadge =
+    (meta?.step_seconds ?? 0) >= 60 ? 'SOURCE · COUNTERS · 1-MIN AVG' : 'SOURCE · COUNTERS · PER SAMPLE'
 
   const xs = points.map((p) => Math.floor(new Date(p.ts).getTime() / 1000))
   const inSeries = {
@@ -87,7 +92,7 @@ export function InterfaceChart({
           <span className="inline-flex items-baseline gap-3">
             <EventsToggle on={eventsOn} onChange={setEventsOn} />
             <span data-testid="iface-chart-source">
-              <SourceBadge>{fromFlows ? 'SOURCE · FLOWS · ESTIMATE' : 'SOURCE · COUNTERS · 1s SAMPLE'}</SourceBadge>
+              <SourceBadge>{fromFlows ? 'SOURCE · FLOWS · ESTIMATE' : counterBadge}</SourceBadge>
             </span>
           </span>
         }

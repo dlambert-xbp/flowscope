@@ -128,7 +128,11 @@ func TestInterfaces_ValuesAndNames(t *testing.T) {
 	// The switch sends counter samples.
 	insertCounterValuesT(ctx, t, conn, sw,
 		// Interface 1: 125 kB in and 250 kB out over 10 s (100 and
-		// 200 kbit/s), then 12.5 kB in and nothing out (10 and 0).
+		// 200 kbit/s), then 12.5 kB in and nothing out (10 and 0). All
+		// three samples are in one minute, and a counter rate is an
+		// average over the minute rollup's span (counter_rollup.go):
+		// 137.5 kB in and 250 kB out over the 20 s from the first sample
+		// to the last, 55 and 100 kbit/s, both latest and peak.
 		counterSample{t0.Add(60 * time.Second), 1, 1_000, 1_000},
 		counterSample{t0.Add(70 * time.Second), 1, 126_000, 251_000},
 		counterSample{t0.Add(80 * time.Second), 1, 138_500, 251_000},
@@ -167,7 +171,7 @@ func TestInterfaces_ValuesAndNames(t *testing.T) {
 
 	want := map[ifaceKey]store.InterfaceRow{
 		{sw, 1}: {Exporter: sw, SysName: "sw-a", IfIndex: 1, IfDescr: "Ethernet1", IfAlias: "uplink-new",
-			LastSeen: t0.Add(80 * time.Second), InBpsLatest: 10_000, OutBpsLatest: 0, InBpsPeak: 100_000, OutBpsPeak: 200_000, Source: "counters"},
+			LastSeen: t0.Add(80 * time.Second), InBpsLatest: 55_000, OutBpsLatest: 100_000, InBpsPeak: 55_000, OutBpsPeak: 100_000, Source: "counters"},
 		{sw, 2}: {Exporter: sw, SysName: "sw-a", IfIndex: 2,
 			LastSeen: t0.Add(130 * time.Second), InBpsLatest: 0, OutBpsLatest: 20_000, InBpsPeak: 0, OutBpsPeak: 20_000, Source: "counters"},
 		{sw, 3}: {Exporter: sw, SysName: "sw-a", IfIndex: 3,
@@ -215,7 +219,7 @@ func TestInterfaces_ValuesAndNames(t *testing.T) {
 			t.Errorf("%s: total = %d, want 5", step, total)
 		}
 		checkRows(step, rows, ifaceKey{sw, 1}, ifaceKey{sw, 2}, ifaceKey{sw, 3}, ifaceKey{fw, 7}, ifaceKey{fw, 9})
-		// Busiest first by peak in + out: 300k, 20k, the two firewall
+		// Busiest first by peak in + out: 155k, 20k, the two firewall
 		// interfaces at 8k each, then the one with no rate.
 		order := [3]uint32{rows[0].IfIndex, rows[1].IfIndex, rows[4].IfIndex}
 		if order != [3]uint32{1, 2, 3} || rows[0].Exporter != sw || rows[1].Exporter != sw || rows[4].Exporter != sw {

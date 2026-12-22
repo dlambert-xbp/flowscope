@@ -80,6 +80,14 @@ func StartClickHouse(t testing.TB, ctx context.Context) *ClickHouseHandle {
 		_ = terminate(container)
 		t.Fatalf("integration: apply migrations: %v", err)
 	}
+	// As cmd/init does after the migrations: on an empty table the counter
+	// rollup backfill only records itself as done, so readers use the
+	// rollup. Tests of a partial backfill forget that record.
+	if _, err := store.BackfillCounterRollup(migCtx, conn, 0, nil); err != nil {
+		_ = conn.Close()
+		_ = terminate(container)
+		t.Fatalf("integration: counter rollup backfill: %v", err)
+	}
 
 	cleanup := func() {
 		_ = conn.Close()
@@ -169,6 +177,11 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// rows and count them, so a row left by another test would
 		// show up as a wrong page.
 		"device_logs",
+		// The per-minute counter rollup (000035), fed from
+		// iface_counter_samples by a materialized view; cleared with it
+		// so an interface can't outlive its samples in the interface
+		// list, the device interface count or a chart.
+		"iface_counter_rollup_1m",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.
