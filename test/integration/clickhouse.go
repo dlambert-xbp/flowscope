@@ -123,6 +123,9 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// a materialized view (000021); cleared with it so a truncated
 		// interface can't live on here.
 		"device_snmp_interfaces_latest",
+		// When each interface was last up (000036), fed from
+		// device_snmp_interfaces by a materialized view.
+		"iface_last_up",
 		// Per-exporter datagram counts (000006), and when each exporter
 		// was last heard from (000022), which materialized views fill
 		// from flows, iface_counter_samples and exporter_health; cleared

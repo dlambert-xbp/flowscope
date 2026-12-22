@@ -34,18 +34,18 @@ import (
 
 // InterfaceOperStatusChange fires for an interface that is down now
 // after being up: admin up, its newest walked if_oper_status down or
-// lowerLayerDown, and seen up by a walk within LookbackHours. The
-// violation holds for as long as that is true, so the alert stays open
-// until a walk sees the interface up again (or admin down), and the
-// engine's stability window then closes it.
+// lowerLayerDown, and seen up by some walk (iface_last_up, migration
+// 000036: any time within that table's 90-day retention). The violation
+// holds for as long as that is true, so the alert stays open until a
+// walk sees the interface up again (or admin down), however long the
+// link stays down, and the engine's stability window then closes it.
 //
-//   - An admin-up port never seen up within LookbackHours (an unused
-//     access port) does not fire.
-//   - A link that has been down for longer than LookbackHours no longer
-//     has an up walk to prove it was ever in use, and its alert closes.
-//     So does one whose device stopped being walked, once its newest
-//     walk is older than LookbackHours, and one that the device no
-//     longer reports (missing from the device's newest walk).
+//   - An admin-up port never seen up (an unused access port) does not
+//     fire.
+//   - LookbackHours bounds how old the device's newest walk may be: a
+//     device that stopped being walked for that long drops out and its
+//     alert closes. An interface the device no longer reports (missing
+//     from the device's newest walk) closes too.
 //   - DebounceSeconds is how long the interface must have been down
 //     before it fires, counted from the first walk after its last up
 //     walk. With walks minutes apart a flap shorter than the walk
@@ -54,12 +54,14 @@ import (
 //   - Hidden senders (store.SQLHiddenExporters) are left out.
 //
 // Only down interfaces cost more than one row: the current state comes
-// from device_snmp_interfaces_latest (one row per interface once
-// merged), and the walk history in device_snmp_interfaces is read only
-// for the interfaces that are down now, by primary key.
+// from device_snmp_interfaces_latest and the last up time from
+// iface_last_up (one row per interface each, once merged), and the
+// walk history in device_snmp_interfaces is read only for the
+// interfaces that are down now and were up once, by primary key, over
+// LookbackHours.
 type InterfaceOperStatusChange struct {
 	DebounceSeconds int
-	LookbackHours   int // how far back a walk must have seen the interface up; default 24
+	LookbackHours   int // how old the device's newest walk may be; default 24
 }
 
 func (InterfaceOperStatusChange) ID() string              { return "interface_oper_status_change" }
@@ -69,14 +71,21 @@ func (InterfaceOperStatusChange) DefaultSeverity() string { return SeverityWarni
 // DefaultClass: see alertclass for which templates are anomalies.
 func (r InterfaceOperStatusChange) DefaultClass() string { return alertclass.Default(r.ID()) }
 
+// MinInterval: the state changes only with a walk, and walks are at
+// least a minute apart (the scheduler's dispatch tick never goes below
+// 30 s and the default interval is 15 min), so evaluating every 10 s
+// tick read the same rows six times over. A minute adds at most that
+// to opening and closing.
+func (InterfaceOperStatusChange) MinInterval() time.Duration { return time.Minute }
+
 func (InterfaceOperStatusChange) Runbook() string {
 	return "Fires (critical) when an admin-up interface's SNMP if_oper_status is down or " +
-		"lowerLayerDown in the newest walk, after a walk within lookback_hours (default 24) saw it " +
-		"up, and it has been down for debounce_seconds (default 60) since the first walk that did " +
-		"not see it up. It stays open until a walk sees the interface up again or admin down. A port " +
-		"that was never up within lookback_hours (an unused access port) does not fire. The alert " +
-		"also closes when the link has been down for longer than lookback_hours, when the device " +
-		"stops being walked for that long, or when the device no longer reports the interface. " +
+		"lowerLayerDown in the device's newest walk, a walk saw it up at some point (within the " +
+		"last 90 days), and it has been down for debounce_seconds (default 60) since the first " +
+		"walk after the last one that saw it up. It stays open, however long the link stays " +
+		"down, until a walk sees the interface up again or admin down. A port that was never up " +
+		"(an unused access port) does not fire. The alert also closes when the device has not " +
+		"been walked for lookback_hours (default 24) or no longer reports the interface. " +
 		"Investigate the device's interface for a hardware fault, a cable or optic, or an upstream " +
 		"link failure."
 }
@@ -89,72 +98,72 @@ func (r InterfaceOperStatusChange) Evaluate(ctx context.Context, conn driver.Con
 }
 
 // operStatusDownQuery is the rule's query. It binds lookback_hours and
-// the scope arguments (for the down_ifaces CTE), lookback_hours again (for the
-// history) and debounce_seconds.
+// the scope arguments (for the down_ifaces CTE), lookback_hours again
+// (for the walk history) and debounce_seconds.
 //
-// down_ifaces is the interfaces down now, from each interface's newest row in
-// device_snmp_interfaces_latest (argMax: until parts merge a key can
-// have a few rows, and the status must be the newest row's, so it is
-// filtered after the GROUP BY). An interface missing from its device's
-// newest walk is no longer reported and is left out: every row of a
-// walk carries the walk's polled_at, so a_latest < a_walk says so.
+// down_ifaces is the interfaces down now that were up once. The current
+// state is each interface's newest row in device_snmp_interfaces_latest
+// (argMax: until parts merge a key can have a few rows, and the status
+// must be the newest row's, so it is filtered after the GROUP BY). An
+// interface missing from its device's newest walk is no longer reported
+// and is left out: every row of a walk carries the walk's polled_at, so
+// a_latest < a_walk says so. The INNER JOIN with iface_last_up drops
+// the interfaces never seen up.
 //
-// The history reads device_snmp_interfaces only for the keys in down_ifaces
-// ((exporter, ifindex) leads its ORDER BY), over lookback_hours: the
-// newest up walk (a_last_up), and the first walk after it (a_down_since).
-// A key with no up walk has no row and does not fire.
+// a_down_since is the first walk after the last up walk, read from
+// device_snmp_interfaces for the keys in down_ifaces only
+// ((exporter, ifindex) leads its ORDER BY), over lookback_hours. When
+// the last up walk is older than that window, the first walk inside it
+// stands in: the interface has been down at least since then, about
+// lookback_hours (one hour or more), which is past any debounce the
+// Settings UI allows (at most 3600 s).
 func operStatusDownQuery(scopeFrag string) string {
 	return `
 WITH down_ifaces AS (
-    SELECT exporter, ifindex, a_descr, a_oper
+    SELECT exporter, ifindex, a_descr, a_oper, a_last_up
     FROM (
-        SELECT
-            exporter,
-            ifindex,
-            argMax(if_descr, polled_at)                    AS a_descr,
-            argMax(if_admin_status, polled_at)             AS a_admin,
-            argMax(if_oper_status, polled_at)              AS a_oper,
-            max(polled_at)                                 AS a_latest,
-            max(max(polled_at)) OVER (PARTITION BY exporter) AS a_walk
-        FROM device_snmp_interfaces_latest
-        WHERE polled_at >= now() - INTERVAL ? HOUR
-          AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
+        SELECT exporter, ifindex, a_descr, a_oper
+        FROM (
+            SELECT
+                exporter,
+                ifindex,
+                argMax(if_descr, polled_at)                      AS a_descr,
+                argMax(if_admin_status, polled_at)               AS a_admin,
+                argMax(if_oper_status, polled_at)                AS a_oper,
+                max(polled_at)                                   AS a_latest,
+                max(max(polled_at)) OVER (PARTITION BY exporter) AS a_walk
+            FROM device_snmp_interfaces_latest
+            WHERE polled_at >= now() - INTERVAL ? HOUR
+              AND exporter NOT IN (` + store.SQLHiddenExporters + `)` + scopeFrag + `
+            GROUP BY exporter, ifindex
+        )
+        WHERE a_admin = 'up'
+          AND a_oper IN ('down', 'lowerLayerDown')
+          AND a_latest = a_walk
+    ) AS l
+    INNER JOIN (
+        SELECT exporter, ifindex, max(last_up) AS a_last_up
+        FROM iface_last_up
         GROUP BY exporter, ifindex
-    )
-    WHERE a_admin = 'up'
-      AND a_oper IN ('down', 'lowerLayerDown')
-      AND a_latest = a_walk
+    ) AS u USING (exporter, ifindex)
 )
 SELECT
-    IPv6NumToString(d.exporter) AS exporter_ip,
-    d.ifindex,
-    d.a_descr,
-    d.a_oper,
-    h.a_last_up,
-    h.a_down_since
-FROM down_ifaces AS d
-INNER JOIN (
-    SELECT
-        exporter,
-        ifindex,
-        max(w_up_at)                          AS a_last_up,
-        minIf(polled_at, polled_at > w_up_at) AS a_down_since
-    FROM (
-        SELECT
-            exporter,
-            ifindex,
-            polled_at,
-            max(if(if_oper_status = 'up', polled_at, toDateTime64(0, 3, 'UTC')))
-                OVER (PARTITION BY exporter, ifindex) AS w_up_at
-        FROM device_snmp_interfaces
-        WHERE polled_at >= now() - INTERVAL ? HOUR
-          AND (exporter, ifindex) IN (SELECT exporter, ifindex FROM down_ifaces)
-    )
-    GROUP BY exporter, ifindex
-    HAVING a_last_up > toDateTime64(0, 3, 'UTC')
-) AS h ON d.exporter = h.exporter AND d.ifindex = h.ifindex
-WHERE h.a_down_since > toDateTime64(0, 3, 'UTC')
-  AND h.a_down_since <= now() - INTERVAL ? SECOND`
+    IPv6NumToString(d.exporter)                   AS o_exporter,
+    d.ifindex                                     AS o_ifindex,
+    any(d.a_descr)                                AS o_descr,
+    any(d.a_oper)                                 AS o_oper,
+    any(d.a_last_up)                              AS o_last_up,
+    minIf(r.polled_at, r.polled_at > d.a_last_up) AS o_down_since
+FROM (
+    SELECT exporter, ifindex, polled_at
+    FROM device_snmp_interfaces
+    WHERE polled_at >= now() - INTERVAL ? HOUR
+      AND (exporter, ifindex) IN (SELECT exporter, ifindex FROM down_ifaces)
+) AS r
+INNER JOIN down_ifaces AS d ON r.exporter = d.exporter AND r.ifindex = d.ifindex
+GROUP BY d.exporter, d.ifindex
+HAVING o_down_since > toDateTime64(0, 3, 'UTC')
+   AND o_down_since <= now() - INTERVAL ? SECOND`
 }
 
 func (r InterfaceOperStatusChange) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
@@ -193,7 +202,8 @@ func (r InterfaceOperStatusChange) EvaluateScoped(ctx context.Context, conn driv
 // buildOperStatusViolation is split out so unit tests can verify the
 // formatting without touching ClickHouse. curr is the interface's
 // current status (down or lowerLayerDown); lastUp is the newest walk
-// that saw it up and downSince the first walk after that one.
+// that saw it up and downSince the first walk after that one (or, when
+// lastUp is older than lookback_hours, the oldest walk inside it).
 //
 // The group key is the one the rule has always used, so an alert opened
 // before the rule changed stays the same alert.
@@ -209,7 +219,7 @@ func buildOperStatusViolation(exporter string, ifindex uint32, ifDescr, curr str
 		Title:    fmt.Sprintf("Interface %s on %s is %s (up → %s)", label, exporter, curr, curr),
 		Body: fmt.Sprintf(
 			"SNMP if_oper_status for %s (ifindex %d) on %s is %q while the interface is admin up. "+
-				"A walk saw it up at %s; it has not been up since the walk at %s. "+
+				"A walk last saw it up at %s; it has been down at least since the walk at %s. "+
 				"This usually indicates a link event: cable or optic, far-end shutdown, or upstream failure.",
 			label, ifindex, exporter, curr,
 			lastUp.UTC().Format(time.RFC3339), downSince.UTC().Format(time.RFC3339),

@@ -747,7 +747,7 @@ func availableRules() any {
 		{
 			"rule_id":     "interface_oper_status_change",
 			"label":       "Interface oper-status change",
-			"description": "Fires (critical) while an admin-up interface is down or lowerLayerDown in its newest walk after a walk within lookback_hours saw it up, once it has been down for debounce_seconds (counted from the first walk after its last up walk). Stays open until a walk sees it up or admin down; a port never up within lookback_hours (an unused access port) does not fire.",
+			"description": "Fires (critical) while an admin-up interface is down or lowerLayerDown in its device's newest walk after some walk saw it up (within 90 days), once it has been down for debounce_seconds (counted from the first walk after its last up walk). Stays open, however long the link is down, until a walk sees it up or admin down; a port never up (an unused access port) does not fire. lookback_hours is how old the device's newest walk may be before its interfaces drop out.",
 			"params": []map[string]any{
 				{"name": "debounce_seconds", "kind": "int", "default": 60, "min": 10, "max": 3600},
 				{"name": "lookback_hours", "kind": "int", "default": 24, "min": 1, "max": 168},

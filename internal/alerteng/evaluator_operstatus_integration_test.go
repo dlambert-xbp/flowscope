@@ -3,8 +3,9 @@
 // Integration tests for InterfaceOperStatusChange: an interface that
 // was up and is down now stays in violation until a walk sees it up
 // again. Fixtures go through insertIfaces (evaluator_extra_integration_test.go),
-// which writes device_snmp_interfaces; its materialized view fills
-// device_snmp_interfaces_latest, where the rule reads the current state.
+// which writes device_snmp_interfaces; its materialized views fill
+// device_snmp_interfaces_latest, where the rule reads the current state,
+// and iface_last_up (000036), where it reads when each was last up.
 //
 //	go test -race -tags=integration -run OperStatus ./internal/alerteng/
 package alerteng
@@ -59,7 +60,7 @@ func operKeys(vs []Violation) string {
 }
 
 // TestEvaluator_InterfaceOperStatus_HoldsWhileDown: one device walked
-// five times. Only the interfaces that were up within the lookback, are
+// five times. Only the interfaces that were ever up, are
 // admin up and are down in the newest walk fire, and they fire however
 // many walks ago they went down (the rule before this one fired only
 // while the newest walk was the one that saw the change, so a link
@@ -145,7 +146,8 @@ func TestEvaluator_InterfaceOperStatus_HoldsWhileDown(t *testing.T) {
 
 // TestEvaluator_InterfaceOperStatus_DebounceAndLookback: debounce_seconds
 // is how long the interface has been down, from the first walk after
-// its last up walk; lookback_hours is how far back that up walk may be.
+// its last up walk; a link down for days stays in violation; and
+// lookback_hours bounds only how old the device's newest walk may be.
 func TestEvaluator_InterfaceOperStatus_DebounceAndLookback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -154,18 +156,24 @@ func TestEvaluator_InterfaceOperStatus_DebounceAndLookback(t *testing.T) {
 	t.Cleanup(h.Cleanup)
 	h.Truncate(ctx, t)
 
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Millisecond)
 	// Went down in a walk 20 seconds ago.
 	insertOperHistory(ctx, t, h.Conn, "10.0.0.1", 1, []operWalk{
 		{at: now.Add(-10 * time.Minute), oper: "up"},
 		{at: now.Add(-20 * time.Second), oper: "down"},
 	})
-	// Down for 20 hours, last up 30 hours ago.
+	// Down for two days, still walked: last up 50 hours ago, longer
+	// than the 24-hour lookback.
 	insertOperHistory(ctx, t, h.Conn, "10.0.0.2", 1, []operWalk{
-		{at: now.Add(-30 * time.Hour), oper: "up"},
-		{at: now.Add(-20 * time.Hour), oper: "down"},
+		{at: now.Add(-50 * time.Hour), oper: "up"},
+		{at: now.Add(-49 * time.Hour), oper: "down"},
 		{at: now.Add(-10 * time.Hour), oper: "down"},
 		{at: now.Add(-1 * time.Minute), oper: "down"},
+	})
+	// Down, but the device's newest walk is 30 hours old.
+	insertOperHistory(ctx, t, h.Conn, "10.0.0.3", 1, []operWalk{
+		{at: now.Add(-40 * time.Hour), oper: "up"},
+		{at: now.Add(-30 * time.Hour), oper: "down"},
 	})
 
 	rule := InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24}
@@ -173,8 +181,18 @@ func TestEvaluator_InterfaceOperStatus_DebounceAndLookback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	if len(violations) != 0 {
-		t.Fatalf("defaults: want no violations (down 20 s < 60 s; last up 30 h ago > 24 h), got %s", operKeys(violations))
+	// 10.0.0.1: down 20 s < 60 s. 10.0.0.3: not walked for 30 h > 24 h.
+	if got, want := operKeys(violations), "10.0.0.2/1"; got != want {
+		t.Fatalf("defaults: violations = %s, want %s", got, want)
+	}
+	v := violations[0]
+	if got, want := v.Labels["last_up"], now.Add(-50*time.Hour).Format(time.RFC3339); got != want {
+		t.Errorf("last_up = %s; want %s (older than the lookback, from iface_last_up)", got, want)
+	}
+	// The first walk after the last up one is outside the lookback; the
+	// oldest walk inside it stands in.
+	if got, want := v.Labels["down_since"], now.Add(-10*time.Hour).Format(time.RFC3339); got != want {
+		t.Errorf("down_since = %s; want %s", got, want)
 	}
 
 	// Params as they arrive from a stored instance: JSON numbers.
@@ -185,7 +203,7 @@ func TestEvaluator_InterfaceOperStatus_DebounceAndLookback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvaluateScoped: %v", err)
 	}
-	if got, want := operKeys(violations), "10.0.0.1/1,10.0.0.2/1"; got != want {
+	if got, want := operKeys(violations), "10.0.0.1/1,10.0.0.2/1,10.0.0.3/1"; got != want {
 		t.Fatalf("debounce 10 s, lookback 48 h: violations = %s, want %s", got, want)
 	}
 }

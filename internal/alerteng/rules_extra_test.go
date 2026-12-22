@@ -80,6 +80,16 @@ func TestOperStatusDownQuery_Binds(t *testing.T) {
 	if !strings.Contains(q, store.SQLHiddenExporters) {
 		t.Error("hidden senders must be left out")
 	}
+	if !strings.Contains(q, "FROM iface_last_up") {
+		t.Error("whether an interface was ever up must come from iface_last_up")
+	}
+}
+
+func TestInterfaceOperStatusChange_MinInterval(t *testing.T) {
+	var r Rule = InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24}
+	if got := minIntervalOf(r); got != time.Minute {
+		t.Errorf("MinInterval = %v; want 1m", got)
+	}
 }
 
 func TestBuildUtilizationViolation_CriticalAtBump(t *testing.T) {
