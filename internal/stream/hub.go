@@ -137,6 +137,13 @@ type Config struct {
 	// MaxPending caps connections that have not authenticated yet.
 	// Default 128.
 	MaxPending int
+
+	// beforeWrite, when set, is called by a connection's write loop
+	// before each queued frame is written, with the connection's
+	// handshake request and a channel closed when the connection is
+	// torn down. Tests use it to hold one client's writer, which is
+	// what a client that does not read looks like to the hub.
+	beforeWrite func(handshake *http.Request, done <-chan struct{})
 }
 
 func (c Config) withDefaults() Config {
@@ -603,6 +610,9 @@ func (c *client) writeLoop() {
 		case <-c.done:
 			return
 		case frame := <-c.send:
+			if h.cfg.beforeWrite != nil {
+				h.cfg.beforeWrite(c.req, c.done)
+			}
 			if !write(websocket.TextMessage, frame) {
 				return
 			}

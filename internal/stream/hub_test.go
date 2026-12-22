@@ -1,7 +1,6 @@
 package stream
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -290,8 +289,13 @@ func TestSourceErrorIsPushedWithItsStatus(t *testing.T) {
 	// A body that is not JSON still makes a valid frame.
 	subscribe(t, c, "h", "html", "")
 	f = next(t, c, "html")
-	if f.Status != 502 || string(f.Data) != `"<html>bad gateway</html>"` {
-		t.Fatalf("frame = %d %s, want 502 and the body as a JSON string", f.Status, f.Data)
+	// Decoded, so the check does not depend on how the string is escaped.
+	var body string
+	if err := json.Unmarshal(f.Data, &body); err != nil {
+		t.Fatalf("data = %s, want a JSON string: %v", f.Data, err)
+	}
+	if f.Status != 502 || body != "<html>bad gateway</html>" {
+		t.Fatalf("frame = %d %q, want 502 and the body as a JSON string", f.Status, body)
 	}
 
 	// A handler that panics is a 500, not a dead api.
@@ -301,22 +305,28 @@ func TestSourceErrorIsPushedWithItsStatus(t *testing.T) {
 	}
 }
 
-// A client that does not read is disconnected and counted; a client
-// that does read keeps getting frames.
+// A client whose frames are not being written is disconnected and
+// counted once its queue is full; a client that keeps up is not
+// affected. The slow client's writer is held by the beforeWrite hook,
+// so nothing here depends on how much the kernel buffers.
 func TestSlowClientIsDropped(t *testing.T) {
-	payload := []byte(`"` + strings.Repeat("x", 64<<10) + `"`)
 	_, url := start(t, Config{
-		SendBuffer: 8,
+		SendBuffer: 4,
 		Sources: map[string]Source{
-			"big": {Path: "/big", Interval: 10 * time.Millisecond, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write(payload)
-			})},
+			"tick": {Path: "/tick", Interval: 5 * time.Millisecond, Handler: &counter{}},
+		},
+		// Holds the writer of the connection that asked to be slow
+		// until that connection is torn down.
+		beforeWrite: func(handshake *http.Request, done <-chan struct{}) {
+			if handshake.Header.Get("X-Slow") != "" {
+				<-done
+			}
 		},
 	})
 	before := testutil.ToFloat64(obs.StreamSlowClientsDropped)
 
 	fast := connect(t, url, "")
-	subscribe(t, fast, "f", "big", "")
+	subscribe(t, fast, "f", "tick", "")
 	// connect left a read deadline on it; this reader runs for as long
 	// as the test does.
 	_ = fast.SetReadDeadline(time.Time{})
@@ -332,39 +342,15 @@ func TestSlowClientIsDropped(t *testing.T) {
 		}
 	}()
 
-	// The slow client asks for a small receive buffer, so the server's
-	// writes to it block soon, and then never reads.
-	d := websocket.Dialer{NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-		if tc, ok := c.(*net.TCPConn); ok {
-			_ = tc.SetReadBuffer(4096)
-		}
-		return c, err
-	}}
-	slow, _, err := d.Dial(url, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer slow.Close()
+	// Its "ready" is never written either, so it is not waited for.
+	slow := dial(t, url, http.Header{"X-Slow": {"1"}})
 	send(t, slow, map[string]string{"type": "auth"})
-	subscribe(t, slow, "s", "big", "")
+	subscribe(t, slow, "s", "tick", "")
 
 	eventually(t, "the slow client to be dropped", func() bool {
 		return testutil.ToFloat64(obs.StreamSlowClientsDropped) >= before+1
 	})
-
-	// The fast client is still being served.
-	mark := got.Load()
-	eventually(t, "the fast client to keep receiving", func() bool { return got.Load() >= mark+5 })
-	select {
-	case err := <-fastErr:
-		t.Fatalf("the fast client was disconnected: %v", err)
-	default:
-	}
-	if dropped := testutil.ToFloat64(obs.StreamSlowClientsDropped); dropped != before+1 {
-		t.Fatalf("dropped %v clients, want exactly the slow one", dropped-before)
-	}
-	// The slow client's socket was closed by the server.
+	// The server closed its socket: the read ends, and not by timing out.
 	_ = slow.SetReadDeadline(time.Now().Add(20 * time.Second))
 	for {
 		if _, _, err := slow.ReadMessage(); err != nil {
@@ -374,6 +360,18 @@ func TestSlowClientIsDropped(t *testing.T) {
 			}
 			break
 		}
+	}
+
+	// The fast client is still being served, and was not dropped.
+	mark := got.Load()
+	eventually(t, "the fast client to keep receiving", func() bool { return got.Load() >= mark+5 })
+	select {
+	case err := <-fastErr:
+		t.Fatalf("the fast client was disconnected: %v", err)
+	default:
+	}
+	if dropped := testutil.ToFloat64(obs.StreamSlowClientsDropped); dropped != before+1 {
+		t.Fatalf("dropped %v clients, want exactly the slow one", dropped-before)
 	}
 }
 
@@ -574,7 +572,7 @@ func TestPlainGetIsNotUpgraded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
@@ -776,14 +774,16 @@ func TestReadLimit(t *testing.T) {
 // answers pings stays connected past the read deadline.
 func TestHeartbeatKeepsAnIdleConnection(t *testing.T) {
 	_, url := start(t, Config{
-		PingInterval: 50 * time.Millisecond,
-		WriteTimeout: 200 * time.Millisecond,
+		PingInterval: 100 * time.Millisecond,
+		WriteTimeout: 2 * time.Second,
 		Sources:      map[string]Source{},
 	})
 	c := connect(t, url, "")
-	// 10 heartbeats is 500 ms, well over the 300 ms read deadline.
-	// Reading is what answers the pings.
-	for i := 0; i < 10; i++ {
+	// The read deadline is 2.2 s (two ping intervals plus the write
+	// timeout), wide enough that a stalled test machine does not trip
+	// it. 30 heartbeats is 3 s, past it: only the pongs keep the
+	// connection. Reading is what answers the pings.
+	for i := 0; i < 30; i++ {
 		next(t, c, "hb")
 	}
 }

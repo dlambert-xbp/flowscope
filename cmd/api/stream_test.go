@@ -72,7 +72,7 @@ func TestStreamRouteThroughRouter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		if err := conn.WriteJSON(map[string]string{"type": "auth", "token": "wrong"}); err != nil {
 			t.Fatal(err)
 		}
@@ -89,7 +89,7 @@ func TestStreamRouteThroughRouter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		if err := conn.WriteJSON(map[string]string{"type": "auth", "token": "the-token"}); err != nil {
 			t.Fatal(err)
 		}
