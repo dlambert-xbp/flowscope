@@ -4726,6 +4726,11 @@ components:
         iface_count:
           type: integer
           format: int64
+          description: >-
+            Distinct interfaces known for the device: those with a counter
+            sample in the time range (sFlow) and those in the SNMP
+            interface table (walked in the last 7 days). An interface
+            known from both counts once.
         last_walked:
           type: string
           format: date-time
