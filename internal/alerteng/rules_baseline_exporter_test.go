@@ -72,7 +72,7 @@ func TestPairsWhere(t *testing.T) {
 }
 
 // baselineConn serves the baseline rule's two queries from fixtures:
-// the pairs it judged anomalous, then the device lookup. Any other
+// the site timezone, the pairs it judged anomalous, then the device lookup. Any other
 // call panics through the nil embedded interface.
 type baselineConn struct {
 	driver.Conn
@@ -91,6 +91,11 @@ func (c *baselineConn) Query(_ context.Context, q string, args ...any) (driver.R
 			return nil, c.lookupErr
 		}
 		return &fixtureRows{rows: c.top}, nil
+	}
+	if strings.Contains(q, "app_settings") {
+		// The site timezone (the lookup above reads app_settings too,
+		// for the new-devices mode): never set here, so UTC.
+		return &fixtureRows{}, nil
 	}
 	return &fixtureRows{rows: c.pairs}, nil
 }
@@ -158,9 +163,9 @@ func TestBaselineAnomaly_NamesTheTopExporter(t *testing.T) {
 		t.Errorf("identity changed: %q / %q", vs[0].Scope, vs[0].GroupKey)
 	}
 	// One lookup for all the pairs, each bound as the first query
-	// printed it.
+	// printed it, after the bounds of the hour.
 	wantArgs := []any{"::ffff:198.51.100.7", "::ffff:203.0.113.9", "::ffff:198.51.100.8", "::ffff:203.0.113.9"}
-	if conn.lookups != 1 || !reflect.DeepEqual(conn.lookupArg, wantArgs) {
+	if conn.lookups != 1 || len(conn.lookupArg) != 2+len(wantArgs) || !reflect.DeepEqual(conn.lookupArg[2:], wantArgs) {
 		t.Errorf("%d lookups with %v; want 1 with %v", conn.lookups, conn.lookupArg, wantArgs)
 	}
 }

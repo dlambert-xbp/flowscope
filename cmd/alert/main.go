@@ -28,6 +28,11 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	// The zone database, embedded: top_talker_baseline_anomaly judges
+	// days and hours in the site's timezone (Settings → General), and
+	// which names that can be must not depend on the image having
+	// /usr/share/zoneinfo.
+	_ "time/tzdata"
 
 	"github.com/dlambert-xbp/flowscope/internal/alerteng"
 	"github.com/dlambert-xbp/flowscope/internal/audit"

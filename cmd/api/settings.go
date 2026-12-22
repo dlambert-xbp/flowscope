@@ -778,11 +778,12 @@ func availableRules() any {
 		{
 			"rule_id":     "top_talker_baseline_anomaly",
 			"label":       "Top-talker baseline anomaly",
-			"description": "Fires when a (src, dst) pair's last-hour bytes exceed the multiplier of its same-hour-of-day 7-day baseline. A pair is judged only once it was seen at this hour on min_baseline_days of those days.",
+			"description": "Fires when a (src, dst) pair's bytes this hour exceed the multiplier of its baseline: the same hour on the previous weekdays of the last 7 days for a weekday hour, on the previous weekend days for a weekend hour, in the site timezone. A pair is judged only once it was seen at this hour on min_baseline_weekdays of the 5 previous weekdays (one working week by default) or min_baseline_weekend_days of the 2 previous weekend days.",
 			"params": []map[string]any{
 				{"name": "multiplier", "kind": "float", "default": 3.0, "min": 1.5, "max": 100.0},
 				{"name": "min_baseline_bytes", "kind": "int", "default": 1000000000, "min": 1048576, "max": 1099511627776},
-				{"name": "min_baseline_days", "kind": "int", "default": 3, "min": 1, "max": 7},
+				{"name": "min_baseline_weekdays", "kind": "int", "default": 5, "min": 1, "max": 5},
+				{"name": "min_baseline_weekend_days", "kind": "int", "default": 2, "min": 1, "max": 2},
 			},
 			"default_severity": "warning",
 		},

@@ -479,14 +479,23 @@ func buildErrorsRateViolation(
 /* --------------------------- TopTalkerBaselineAnomaly --------------------------- */
 
 // TopTalkerBaselineAnomaly fires when a (src, dst) pair's bytes in the
-// trailing hour exceed Multiplier × the trailing 7-day baseline for the
-// same hour-of-day. MinBaselineBytes guards against the "everything
-// looks anomalous because the baseline is near zero" failure mode on
-// quiet exporters. MinBaselineDays is how many of the previous 7 days
-// must hold the pair at this hour before there is a baseline to judge
-// against: one earlier hour is a single observation, not a baseline,
-// and a pair seen once before would alert whenever it moved more the
-// next time. Zero means the default of 3.
+// current hour exceed Multiplier × its baseline: the average of the
+// same hour on the previous days of the same type. A weekday hour is
+// compared with that hour on the previous weekdays (Monday to Friday)
+// and a weekend hour with that hour on the previous weekend days, so a
+// Monday morning is not judged against a baseline that Saturday and
+// Sunday dragged down, nor a Sunday against working days. Days and
+// hours are the site's (Settings → General → timezone, see
+// siteLocation); baselineWindows picks the hours.
+//
+// The baseline looks back 7 calendar days, which always holds exactly 5
+// weekdays and 2 weekend days. A pair is judged only once it was seen
+// at this hour on MinBaselineWeekdays of the 5 (default 5: one working
+// week) or MinBaselineWeekendDays of the 2 (default 2). Until then it
+// has no baseline, however large it is: a pair seen on one earlier day
+// would alert whenever it moved more the next time. MinBaselineBytes
+// guards against the "everything looks anomalous because the baseline
+// is near zero" failure mode on quiet exporters.
 //
 // Pairs are judged across every exporter. Each violation is then given
 // the exporter that reported most of the pair in the current hour, as
@@ -494,14 +503,31 @@ func buildErrorsRateViolation(
 // found from a device. The label can name another exporter on a later
 // evaluation; scope and group key never include it.
 type TopTalkerBaselineAnomaly struct {
-	Multiplier       float64
-	MinBaselineBytes uint64
-	MinBaselineDays  int
+	Multiplier             float64
+	MinBaselineBytes       uint64
+	MinBaselineWeekdays    int
+	MinBaselineWeekendDays int
 }
 
-// defaultMinBaselineDays is used when MinBaselineDays is unset, which
-// includes every rule instance saved before the parameter existed.
-const defaultMinBaselineDays = 3
+// The minimums used when a parameter is unset (zero), which includes
+// every rule instance saved before the parameters existed. Each is also
+// the most the 7-day lookback can hold of its day type, and the bound
+// a larger value is held to.
+//
+// min_baseline_days, the parameter these replaced, counted days of
+// either type out of the previous 7. It is still accepted, so an
+// instance or a client that carries it is not refused, but it is not
+// read: a count of mixed days has no meaning once weekdays and weekend
+// days are judged apart, and the value instances carry is the old
+// default 3 (written into every instance created while it was the
+// template default), which would hold them below a working week without
+// anyone having chosen that. Its only other effect was to let an
+// operator judge a pair on fewer days; min_baseline_weekdays and
+// min_baseline_weekend_days do that now.
+const (
+	defaultMinBaselineWeekdays    = 5
+	defaultMinBaselineWeekendDays = 2
+)
 
 func (TopTalkerBaselineAnomaly) ID() string              { return "top_talker_baseline_anomaly" }
 func (TopTalkerBaselineAnomaly) Severity() string        { return SeverityWarning }
@@ -510,40 +536,36 @@ func (TopTalkerBaselineAnomaly) DefaultSeverity() string { return SeverityWarnin
 // DefaultClass: see alertclass for which templates are anomalies.
 func (r TopTalkerBaselineAnomaly) DefaultClass() string { return alertclass.Default(r.ID()) }
 
-
-// MinInterval: the query reads raw flows from 8 hours spread over the
-// last 7 days and its baseline has hour granularity, so evaluating it
-// every 10 s tick kept ClickHouse busy for no extra signal. 10 minutes
-// bounds detection latency well inside the hour it measures.
+// MinInterval: the query reads raw flows from up to 6 hours spread over
+// the last 7 days and its baseline has hour granularity, so evaluating
+// it every 10 s tick kept ClickHouse busy for no extra signal. 10
+// minutes bounds detection latency well inside the hour it measures.
 func (TopTalkerBaselineAnomaly) MinInterval() time.Duration { return 10 * time.Minute }
 func (TopTalkerBaselineAnomaly) Runbook() string {
-	return "Fires when a (src,dst) pair's bytes in the last hour are more than the configured " +
-		"multiplier of the same hour-of-day baseline averaged over the last 7 days. Investigate " +
-		"the destination — could be a backup window shifting, replication topology change, or " +
-		"data exfiltration. A pair is judged only once it was seen at this hour on at least " +
-		"min_baseline_days of those 7 days. Tune min_baseline_bytes upward if quiet exporters " +
-		"dominate the alert stream."
+	return "Fires when a (src,dst) pair's bytes in the current hour are more than the configured " +
+		"multiplier of its baseline: the average of the same hour on the previous days of the same " +
+		"type in the last 7 days, weekdays (Mon–Fri) for a weekday hour and Saturday and Sunday for " +
+		"a weekend hour, in the site timezone (Settings → General). A pair is judged only once it " +
+		"was seen at this hour on min_baseline_weekdays of the 5 previous weekdays (default 5, one " +
+		"working week) or min_baseline_weekend_days of the 2 previous weekend days (default 2). " +
+		"Investigate the destination — could be a backup window shifting, replication topology " +
+		"change, or data exfiltration. Tune min_baseline_bytes upward if quiet exporters dominate " +
+		"the anomaly list."
 }
 func (r TopTalkerBaselineAnomaly) DefaultParams() map[string]any {
 	return map[string]any{
-		"multiplier":         r.Multiplier,
-		"min_baseline_bytes": r.MinBaselineBytes,
-		"min_baseline_days":  r.minBaselineDays(),
+		"multiplier":                r.Multiplier,
+		"min_baseline_bytes":        r.MinBaselineBytes,
+		"min_baseline_weekdays":     clampBaselineMin(r.MinBaselineWeekdays, defaultMinBaselineWeekdays),
+		"min_baseline_weekend_days": clampBaselineMin(r.MinBaselineWeekendDays, defaultMinBaselineWeekendDays),
 	}
 }
 
-// minBaselineDays is MinBaselineDays held to 1..7, with the default
-// for an unset value.
-func (r TopTalkerBaselineAnomaly) minBaselineDays() int {
-	return clampBaselineDays(r.MinBaselineDays)
-}
-
-func clampBaselineDays(n int) int {
-	switch {
-	case n <= 0:
-		return defaultMinBaselineDays
-	case n > 7:
-		return 7
+// clampBaselineMin holds a minimum to 1..most, with most (every day of
+// that type in the lookback) for an unset or out-of-range value.
+func clampBaselineMin(n, most int) int {
+	if n <= 0 || n > most {
+		return most
 	}
 	return n
 }
@@ -553,6 +575,13 @@ func (r TopTalkerBaselineAnomaly) Evaluate(ctx context.Context, conn driver.Conn
 }
 
 func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn driver.Conn, _ ScopeSelector, params map[string]any) ([]Violation, error) {
+	return r.evaluateAt(ctx, conn, params, time.Now())
+}
+
+// evaluateAt is EvaluateScoped at the instant now, which picks the
+// current hour and the baseline hours. Tests pass a fixed instant so
+// the day of the week is theirs to choose.
+func (r TopTalkerBaselineAnomaly) evaluateAt(ctx context.Context, conn driver.Conn, params map[string]any, now time.Time) ([]Violation, error) {
 	mult := paramFloat64(params, "multiplier", r.Multiplier)
 	if mult < 1.0 {
 		mult = 3.0
@@ -561,28 +590,41 @@ func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn drive
 	if minBaseline == 0 {
 		minBaseline = 1_000_000_000 // 1 GB
 	}
-	minDays := clampBaselineDays(paramInt(params, "min_baseline_days", r.MinBaselineDays))
-	// Compare last hour's per-pair bytes against the average bytes per
-	// (src,dst) per hour-of-day across the trailing 7 days excluding
-	// the current hour. Restricting to the same hour-of-day captures
-	// diurnal patterns (e.g. nightly backups). We deliberately keep
-	// this expression simple — a more sophisticated baseline (median,
-	// stddev, exporter-scoped) is a follow-up.
+	loc, err := siteLocation(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("top_talker_baseline_anomaly: %w", err)
+	}
+	current, baseline, weekend := baselineWindows(now, loc)
+	minDays := clampBaselineMin(paramInt(params, "min_baseline_weekdays", r.MinBaselineWeekdays), defaultMinBaselineWeekdays)
+	if weekend {
+		minDays = clampBaselineMin(paramInt(params, "min_baseline_weekend_days", r.MinBaselineWeekendDays), defaultMinBaselineWeekendDays)
+	}
+	if len(baseline) < minDays {
+		// Only when a baseline day did not have this hour (the hour a
+		// daylight-saving change skipped): no pair can reach the
+		// minimum, so there is nothing to ask.
+		return nil, nil
+	}
+	// Compare the current hour's per-pair bytes with the average bytes
+	// per (src,dst) in the baseline hours. Restricting to the same hour
+	// captures diurnal patterns (e.g. nightly backups) and to the same
+	// day type the weekly one. We deliberately keep this expression
+	// simple — a more sophisticated baseline (median, stddev,
+	// exporter-scoped) is a follow-up.
 	//
-	// Implementation: bucket flows by toStartOfHour(observed), sum
-	// bytes per (src,dst,hour_bucket), then split rows into "this hour"
-	// (one bucket — the current hour) and "baseline" (prior buckets at
-	// the same hour-of-day). avg() over baseline rows yields one number
-	// per (src,dst) pair regardless of how many days landed in window.
+	// Implementation: the inner query sums bytes per (src, dst, slot),
+	// where slot is how many days back the hour is (0 for the current
+	// hour); the outer one splits the slots into "this hour" and
+	// "baseline". avg() over baseline rows yields one number per pair
+	// however many of its days are present, and count() is how many.
 	//
-	// Only 8 of the window's 168 hours can change the result: the
-	// current hour and the same hour on each of the previous 7 days.
-	// Rows from any other hour fall in buckets that neither sumIf nor
-	// avgIf counts, so the inner WHERE reads just those hours. It is
-	// written as ranges on observed itself so the primary key and the
-	// daily partitions skip the rest: on the test box this read 29M
-	// rows in 2.6 s instead of 650M rows in 41 s, with an identical
-	// result on the same data.
+	// Only the current hour and the baseline hours can change the
+	// result, so the inner WHERE reads just those, as ranges on
+	// observed itself so the primary key and the daily partitions skip
+	// the rest (reading the whole week instead was 650M rows in 41 s
+	// against 29M in 2.6 s on the test box, for 8 hours). The hours
+	// are site-local hours computed here, each one hour long, bound as
+	// UTC instants.
 	//
 	// sFlow rows written before migration 000026 hold one sampled
 	// packet each, not the traffic it stood for (sampling_rate = 0).
@@ -591,43 +633,9 @@ func (r TopTalkerBaselineAnomaly) EvaluateScoped(ctx context.Context, conn drive
 	// holds such a row is left out whole — the baseline hours, and the
 	// current hour too while it still spans the upgrade — so a partly
 	// scaled hour is never compared with a fully scaled one. The rows
-	// age out of flows with its 7-day TTL.
-	const q = `
-WITH
-    toStartOfHour(now()) AS this_hour,
-    toHour(now()) AS hod
-SELECT
-    IPv6NumToString(src_addr) AS src,
-    IPv6NumToString(dst_addr) AS dst,
-    sumIf(bucket_bytes, hour_bucket = this_hour)                                      AS bytes_now,
-    avgIf(bucket_bytes, hour_bucket <  this_hour AND toHour(hour_bucket) = hod)       AS baseline_avg
-FROM (
-    SELECT
-        src_addr,
-        dst_addr,
-        toStartOfHour(observed) AS hour_bucket,
-        sum(bytes) AS bucket_bytes
-    FROM flows
-    WHERE observed >= now() - INTERVAL 7 DAY
-      AND (observed >= toStartOfHour(now())
-        OR (observed >= toStartOfHour(now()) - INTERVAL 1 DAY AND observed < toStartOfHour(now()) - INTERVAL 1 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 2 DAY AND observed < toStartOfHour(now()) - INTERVAL 2 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 3 DAY AND observed < toStartOfHour(now()) - INTERVAL 3 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 4 DAY AND observed < toStartOfHour(now()) - INTERVAL 4 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 5 DAY AND observed < toStartOfHour(now()) - INTERVAL 5 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 6 DAY AND observed < toStartOfHour(now()) - INTERVAL 6 DAY + INTERVAL 1 HOUR)
-        OR (observed >= toStartOfHour(now()) - INTERVAL 7 DAY AND observed < toStartOfHour(now()) - INTERVAL 7 DAY + INTERVAL 1 HOUR))
-    GROUP BY src_addr, dst_addr, hour_bucket
-    HAVING countIf(source = 'sflow.v5' AND sampling_rate = 0) = 0
-)
-GROUP BY src_addr, dst_addr
-HAVING bytes_now > 0
-   AND countIf(hour_bucket < this_hour AND toHour(hour_bucket) = hod) >= ?
-   AND baseline_avg >= ?
-   AND toFloat64(bytes_now) >= toFloat64(baseline_avg) * ?
-ORDER BY bytes_now DESC
-LIMIT 25`
-	rows, err := conn.Query(ctx, q, uint64(minDays), minBaseline, mult)
+	// age out of flows with its TTL.
+	windows := append([]baselineWindow{current}, baseline...)
+	rows, err := conn.Query(ctx, baselineAnomalyQuery(windows), baselineAnomalyArgs(windows, minDays, minBaseline, mult)...)
 	if err != nil {
 		return nil, fmt.Errorf("top_talker_baseline_anomaly: %w", err)
 	}
@@ -667,7 +675,7 @@ LIMIT 25`
 	// anomaly: a failed lookup is counted and the violations go out
 	// without a device, rather than the whole evaluation failing and
 	// the open anomalies being held.
-	top, err := baselineTopExporters(ctx, conn, pairs)
+	top, err := baselineTopExporters(ctx, conn, current.start, pairs)
 	if err != nil {
 		slog.Warn("alerteng: baseline anomaly device lookup failed; anomalies are recorded without a device",
 			"rule", r.ID(), "err", err)
@@ -678,17 +686,74 @@ LIMIT 25`
 	return out, nil
 }
 
+// baselineAnomalyQuery is the rule's query for these windows, the
+// current hour first. It binds each window's start and end (Unix
+// milliseconds) twice over, once for the slot and once for the WHERE
+// (baselineAnomalyArgs), then the minimum day count, the minimum
+// baseline bytes and the multiplier.
+func baselineAnomalyQuery(windows []baselineWindow) string {
+	const (
+		from = "fromUnixTimestamp64Milli(toInt64(?), 'UTC')"
+		in   = "(observed >= " + from + " AND observed < " + from + ")"
+	)
+	var where, slot strings.Builder
+	for i, w := range windows {
+		if i > 0 {
+			where.WriteString("\n       OR ")
+			slot.WriteString(",\n            ")
+		}
+		where.WriteString(in)
+		fmt.Fprintf(&slot, "%s, %d", in, w.daysBack)
+	}
+	return `
+SELECT
+    IPv6NumToString(src_addr) AS src,
+    IPv6NumToString(dst_addr) AS dst,
+    sumIf(slot_bytes, slot = 0) AS bytes_now,
+    avgIf(slot_bytes, slot > 0) AS baseline_avg
+FROM (
+    SELECT
+        src_addr,
+        dst_addr,
+        toUInt8(multiIf(` + slot.String() + `,
+            255)) AS slot,
+        sum(bytes) AS slot_bytes
+    FROM flows
+    WHERE ` + where.String() + `
+    GROUP BY src_addr, dst_addr, slot
+    HAVING countIf(source = 'sflow.v5' AND sampling_rate = 0) = 0
+)
+GROUP BY src_addr, dst_addr
+HAVING bytes_now > 0
+   AND countIf(slot > 0) >= ?
+   AND baseline_avg >= ?
+   AND toFloat64(bytes_now) >= toFloat64(baseline_avg) * ?
+ORDER BY bytes_now DESC
+LIMIT 25`
+}
+
+// baselineAnomalyArgs binds baselineAnomalyQuery(windows).
+func baselineAnomalyArgs(windows []baselineWindow, minDays int, minBaseline uint64, mult float64) []any {
+	bounds := make([]any, 0, 2*len(windows))
+	for _, w := range windows {
+		bounds = append(bounds, w.start.UnixMilli(), w.start.Add(time.Hour).UnixMilli())
+	}
+	args := make([]any, 0, 2*len(bounds)+3)
+	args = append(args, bounds...) // the slot
+	args = append(args, bounds...) // the WHERE
+	return append(args, uint64(minDays), minBaseline, mult)
+}
+
 // flowPair is a source and destination address. Which text form the
 // two are in is up to the code that fills it.
 type flowPair struct{ src, dst string }
 
 // baselineTopExporters returns, for each of pairs (addresses as
 // IPv6NumToString prints them), the exporter that reported the most
-// bytes for it in the current hour, the hour the rule judged. The map
-// is keyed by the pair with IPv4-mapped addresses written as plain
-// IPv4, like the violations' labels, and holds the exporter the same
-// way. A pair with no rows left in the hour (the hour turned between
-// the two queries) is not in it.
+// bytes for it in the hour that starts at hourStart, the hour the rule
+// judged. The map is keyed by the pair with IPv4-mapped addresses
+// written as plain IPv4, like the violations' labels, and holds the
+// exporter the same way. A pair with no rows in the hour is not in it.
 //
 // Only senders that are devices right now are candidates
 // (store.SQLHiddenExporters): a pending or ignored sender's flows are
@@ -699,12 +764,13 @@ type flowPair struct{ src, dst string }
 // map.
 //
 // The pairs are matched one by one with OR, at most the 25 the rule
-// keeps, and only the current hour is read.
-func baselineTopExporters(ctx context.Context, conn driver.Conn, pairs []flowPair) (map[flowPair]string, error) {
+// keeps, and only the hour is read.
+func baselineTopExporters(ctx context.Context, conn driver.Conn, hourStart time.Time, pairs []flowPair) (map[flowPair]string, error) {
 	if len(pairs) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 0, 2*len(pairs))
+	args := make([]any, 0, 2+2*len(pairs))
+	args = append(args, hourStart.UnixMilli(), hourStart.Add(time.Hour).UnixMilli())
 	for _, p := range pairs {
 		args = append(args, p.src, p.dst)
 	}
@@ -716,7 +782,8 @@ SELECT
 FROM (
     SELECT src_addr, dst_addr, exporter, sum(bytes) AS pair_bytes
     FROM flows
-    WHERE observed >= toStartOfHour(now())
+    WHERE observed >= fromUnixTimestamp64Milli(toInt64(?), 'UTC')
+      AND observed <  fromUnixTimestamp64Milli(toInt64(?), 'UTC')
       AND exporter NOT IN (` + store.SQLHiddenExporters + `)
       AND (` + pairsWhere(len(pairs)) + `)
     GROUP BY src_addr, dst_addr, exporter
@@ -772,12 +839,13 @@ func buildBaselineAnomalyViolation(src, dst string, bytesNow, baselineBytes uint
 		Scope:    scope,
 		GroupKey: "baseline_" + src + "_" + dst,
 		Title: fmt.Sprintf(
-			"Baseline anomaly · %s moved %s in last hour (%.1f× the 7-day same-hour baseline)",
+			"Baseline anomaly · %s moved %s this hour (%.1f× its same-hour baseline)",
 			scope, fmtBytes(bytesNow), ratio,
 		),
 		Body: fmt.Sprintf(
-			"This src→dst pair moved %s in the last hour. The trailing 7-day baseline for the "+
-				"same hour-of-day is %s — current traffic is %.1f× that baseline (threshold %.1f×). "+
+			"This src→dst pair moved %s in the current hour. Its baseline, the average of the "+
+				"same hour on the previous weekdays (or, for a weekend hour, weekend days) of the "+
+				"last 7 days, is %s — current traffic is %.1f× that baseline (threshold %.1f×). "+
 				"Investigate before treating as malicious.",
 			fmtBytes(bytesNow), fmtBytes(baselineBytes), ratio, multiplier,
 		),

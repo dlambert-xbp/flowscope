@@ -101,7 +101,10 @@ func applyOverride(base Rule, o settings.AlertRuleSetting, hasOverride bool) Rul
 	case TopTalkerBaselineAnomaly:
 		r.Multiplier = paramFloat64(params, "multiplier", r.Multiplier)
 		r.MinBaselineBytes = paramUint64(params, "min_baseline_bytes", r.MinBaselineBytes)
-		r.MinBaselineDays = paramInt(params, "min_baseline_days", r.MinBaselineDays)
+		r.MinBaselineWeekdays = paramInt(params, "min_baseline_weekdays", r.MinBaselineWeekdays)
+		r.MinBaselineWeekendDays = paramInt(params, "min_baseline_weekend_days", r.MinBaselineWeekendDays)
+		// min_baseline_days is accepted and not read: see
+		// defaultMinBaselineWeekdays.
 		if o.Severity != "" {
 			return severityWrap{Rule: r, severity: o.Severity}
 		}

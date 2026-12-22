@@ -575,73 +575,93 @@ func TestEvaluator_InterfaceErrorsRate_ThresholdOverride(t *testing.T) {
 
 /* ----------------------- TopTalkerBaselineAnomaly ----------------------- */
 
-// baselineAnchorPair returns (now, this_hour) for the baseline-anomaly
-// fixture. now is `time.Now().UTC()`; this_hour is its start-of-hour
-// truncation. Tests anchor the "current hour" flow on `now` (so a small
-// drift between the test's wall clock and ClickHouse's `now()` still
-// lands the row inside whichever hour CH considers current) and anchor
-// the baseline buckets on `this_hour - N*24h` so they fall on the same
-// hour-of-day. The rule's SQL uses `toStartOfHour(now())` as its
-// pivot.
+// The baseline tests evaluate at fixed instants (evaluateAt), so the
+// day of the week is theirs: baselineMonday unless a test says
+// otherwise. Days back from a Monday: 1 and 2 are the weekend, 3 to 7
+// the five weekdays before it (Friday back to the Monday a week ago).
 //
-// Edge case: if test execution straddles a wall-clock hour boundary,
-// CH's `this_hour` may differ from the test's `this_hour` by one hour.
-// Each test seeds its current-hour row at `now()` directly (not at a
-// computed offset from `this_hour`), which keeps the current-hour
-// bucket inside CH's `this_hour` no matter which side of the boundary
-// wins.
-func baselineAnchorPair() (time.Time, time.Time) {
-	now := time.Now().UTC()
-	return now, now.Truncate(time.Hour)
+// The instants are in the past, further back than the flows TTL keeps,
+// so startBaselineCH removes the TTL from the test container's flows
+// table before anything is seeded.
+var baselineMonday = time.Date(2025, 6, 2, 10, 30, 0, 0, time.UTC)
+
+// baselineWeekdaysBack are the days back from baselineMonday that are
+// weekdays; baselineWeekendBack the ones that are weekend days.
+var (
+	baselineWeekdaysBack = []int{3, 4, 5, 6, 7}
+	baselineWeekendBack  = []int{1, 2}
+)
+
+// startBaselineCH starts an empty ClickHouse whose flows table keeps
+// rows of any age, and checks the instant a test will evaluate at is
+// the day it means.
+func startBaselineCH(ctx context.Context, t *testing.T, now time.Time, day time.Weekday) *integration.ClickHouseHandle {
+	t.Helper()
+	if now.Weekday() != day {
+		t.Fatalf("fixture instant %v is a %v, not a %v", now, now.Weekday(), day)
+	}
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+	integration.MustExec(ctx, t, h.Conn, `ALTER TABLE flows REMOVE TTL`)
+	return h
 }
 
+// hourBack is d days before now's hour, plus off into that hour (UTC).
+func hourBack(now time.Time, d int, off time.Duration) time.Time {
+	return now.Truncate(time.Hour).AddDate(0, 0, -d).Add(off)
+}
+
+// baselinePairRows is one (src, dst) pair: bytes on each of days back
+// at the evaluated hour, a minute in.
+func baselinePairRows(now time.Time, src, dst string, bytes uint64, days []int) []fixtureFlow {
+	var out []fixtureFlow
+	for _, d := range days {
+		out = append(out, fixtureFlow{
+			Observed: hourBack(now, d, time.Minute),
+			Exporter: "10.0.0.1", SrcAddr: src, DstAddr: dst, Bytes: bytes, Packets: 100,
+		})
+	}
+	return out
+}
+
+// currentRow is a pair's traffic in the evaluated hour, at now.
+func currentRow(now time.Time, src, dst string, bytes uint64) fixtureFlow {
+	return fixtureFlow{Observed: now, Exporter: "10.0.0.1", SrcAddr: src, DstAddr: dst, Bytes: bytes, Packets: 1000}
+}
+
+// baselineSrcs is the set of src_addr labels among violations.
+func baselineSrcs(vs []Violation) map[string]bool {
+	m := map[string]bool{}
+	for _, v := range vs {
+		m[v.Labels["src_addr"]] = true
+	}
+	return m
+}
+
+var defaultBaselineRule = TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
+
 // TestEvaluator_TopTalkerBaselineAnomaly_FiresOnAnomaly seeds:
-//   - 6 baseline buckets at the same hour-of-day across the prior 7 days,
-//     each with 1 GB of traffic for one (src,dst) pair (baseline_avg = 1 GB).
-//   - One bucket in the current hour with 5 GB for the same pair
-//     (5× the baseline, threshold 3× → fires).
-//   - One quiet pair below the min_baseline_bytes floor (must not fire).
+//   - one working week of baseline hours (the five weekdays before a
+//     Monday) with 1 GB each for one (src,dst) pair (baseline_avg = 1 GB);
+//   - 5 GB for the same pair in the current hour (5× the baseline,
+//     threshold 3× → fires);
+//   - one quiet pair below the min_baseline_bytes floor (must not fire).
 func TestEvaluator_TopTalkerBaselineAnomaly_FiresOnAnomaly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 
-	now, thisHour := baselineAnchorPair()
-
-	const (
-		baselineBytesPerDay uint64 = 1_000_000_000 // 1 GB — equals min_baseline_bytes floor
-		currentHourBytes    uint64 = 5_000_000_000 // 5× baseline
-		quietBytes          uint64 = 100_000_000   // 100 MB — under min_baseline floor
-	)
-
-	rows := []fixtureFlow{
-		// Current-hour traffic for the anomalous pair. Seeded at `now`
-		// so it co-locates with ClickHouse's `toStartOfHour(now())`.
-		{Observed: now, Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1", Bytes: currentHourBytes, Packets: 1000},
-	}
-	// Six prior-day baseline buckets at the same hour-of-day. Use
-	// `thisHour - d*24h + 1m` so each row lands cleanly inside its
-	// own hour bucket (not on the boundary).
-	for d := 1; d <= 6; d++ {
-		rows = append(rows, fixtureFlow{
-			Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(1 * time.Minute),
-			Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1",
-			Bytes: baselineBytesPerDay, Packets: 100,
-		})
-	}
-	// Quiet pair: baseline well under the 1 GB floor. Should be filtered
-	// out by `baseline_avg >= min_baseline_bytes`.
-	rows = append(rows,
-		fixtureFlow{Observed: now, Exporter: "10.0.0.1", SrcAddr: "10.3.0.1", DstAddr: "10.4.0.1", Bytes: quietBytes * 10, Packets: 10},
-		fixtureFlow{Observed: thisHour.Add(-24 * time.Hour).Add(2 * time.Minute), Exporter: "10.0.0.1", SrcAddr: "10.3.0.1", DstAddr: "10.4.0.1", Bytes: quietBytes, Packets: 10},
-	)
+	rows := append(baselinePairRows(now, "10.1.0.1", "10.2.0.1", 1_000_000_000, baselineWeekdaysBack),
+		currentRow(now, "10.1.0.1", "10.2.0.1", 5_000_000_000))
+	// Quiet pair: a full week too, but under the 1 GB floor.
+	rows = append(rows, baselinePairRows(now, "10.3.0.1", "10.4.0.1", 100_000_000, baselineWeekdaysBack)...)
+	rows = append(rows, currentRow(now, "10.3.0.1", "10.4.0.1", 1_000_000_000))
 	insertFlows(ctx, t, h.Conn, rows)
 
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
@@ -661,6 +681,9 @@ func TestEvaluator_TopTalkerBaselineAnomaly_FiresOnAnomaly(t *testing.T) {
 	if v.GroupKey != "baseline_10.1.0.1_10.2.0.1" {
 		t.Errorf("group_key = %q; want baseline_10.1.0.1_10.2.0.1", v.GroupKey)
 	}
+	if v.Labels["baseline_bytes"] != "1000000000" {
+		t.Errorf("baseline_bytes = %s; want 1000000000", v.Labels["baseline_bytes"])
+	}
 }
 
 // TestEvaluator_TopTalkerBaselineAnomaly_QuietBelowMultiplier confirms
@@ -670,28 +693,13 @@ func TestEvaluator_TopTalkerBaselineAnomaly_QuietBelowMultiplier(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
+	insertFlows(ctx, t, h.Conn, append(
+		baselinePairRows(now, "10.1.0.1", "10.2.0.1", 1_000_000_000, baselineWeekdaysBack),
+		currentRow(now, "10.1.0.1", "10.2.0.1", 2_000_000_000)))
 
-	now, thisHour := baselineAnchorPair()
-	const baselineBytesPerDay uint64 = 1_000_000_000
-	const currentHourBytes uint64 = 2_000_000_000 // 2× baseline, below 3× threshold
-
-	rows := []fixtureFlow{
-		{Observed: now, Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1", Bytes: currentHourBytes, Packets: 100},
-	}
-	for d := 1; d <= 6; d++ {
-		rows = append(rows, fixtureFlow{
-			Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(1 * time.Minute),
-			Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1",
-			Bytes: baselineBytesPerDay, Packets: 100,
-		})
-	}
-	insertFlows(ctx, t, h.Conn, rows)
-
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
@@ -703,23 +711,15 @@ func TestEvaluator_TopTalkerBaselineAnomaly_QuietBelowMultiplier(t *testing.T) {
 // TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets pins
 // the edges of the hour ranges the query reads: a baseline row at the
 // first instant of its hour and one at the last millisecond of its hour
-// must both count. They carry different byte counts, so dropping
-// either changes the baseline the violation reports.
+// must both count, and rows a millisecond outside an hour must not.
+// They carry different byte counts, so getting any edge wrong changes
+// the baseline the violation reports.
 func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
-
-	// The edge rows sit exactly on hour boundaries, so the test and
-	// ClickHouse must agree on the current hour: don't start in its
-	// last 20 seconds.
-	if left := time.Until(time.Now().Truncate(time.Hour).Add(time.Hour)); left < 20*time.Second {
-		time.Sleep(left + time.Second)
-	}
-	now, thisHour := baselineAnchorPair()
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 
 	pair := func(at time.Time, bytes uint64) fixtureFlow {
 		return fixtureFlow{Observed: at, Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1", Bytes: bytes, Packets: 100}
@@ -727,15 +727,22 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 	insertFlows(ctx, t, h.Conn, []fixtureFlow{
 		// Current hour: 5× the 2 GB baseline.
 		pair(now, 10_000_000_000),
-		// The first instant of yesterday's bucket.
-		pair(thisHour.Add(-24*time.Hour), 1_000_000_000),
-		// The last millisecond of the bucket two days ago.
-		pair(thisHour.Add(-48*time.Hour).Add(time.Hour-time.Millisecond), 3_000_000_000),
+		// The first instant of Friday's hour.
+		pair(hourBack(now, 3, 0), 1_000_000_000),
+		// The last millisecond of Thursday's hour.
+		pair(hourBack(now, 4, time.Hour-time.Millisecond), 3_000_000_000),
+		// The other three weekdays, 2 GB each: mean (1+3+2+2+2)/5 = 2 GB.
+		pair(hourBack(now, 5, time.Minute), 2_000_000_000),
+		pair(hourBack(now, 6, time.Minute), 2_000_000_000),
+		pair(hourBack(now, 7, time.Minute), 2_000_000_000),
+		// Just outside Friday's hour on either side, and the hour after
+		// the current one: none of them counts.
+		pair(hourBack(now, 3, -time.Millisecond), 100_000_000_000),
+		pair(hourBack(now, 3, time.Hour), 100_000_000_000),
+		pair(now.Truncate(time.Hour).Add(time.Hour), 100_000_000_000),
 	})
 
-	// Two baseline days are all this test seeds.
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000, MinBaselineDays: 2}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
@@ -743,69 +750,188 @@ func TestEvaluator_TopTalkerBaselineAnomaly_CountsWholeHourBuckets(t *testing.T)
 		t.Fatalf("expected 1 violation, got %d: %+v", len(violations), violations)
 	}
 	if got := violations[0].Labels["baseline_bytes"]; got != "2000000000" {
-		t.Errorf("baseline_bytes = %s; want 2000000000 (the mean of both edge buckets)", got)
+		t.Errorf("baseline_bytes = %s; want 2000000000 (the mean of the five weekday hours)", got)
 	}
 	if got := violations[0].Labels["bytes_now"]; got != "10000000000" {
 		t.Errorf("bytes_now = %s; want 10000000000", got)
 	}
 }
 
-// TestEvaluator_TopTalkerBaselineAnomaly_NeedsBaselineDays: a pair seen
-// at this hour on fewer days than min_baseline_days has no baseline and
-// must not fire, however large the jump. The default is 3 days; an
-// instance may ask for fewer.
-func TestEvaluator_TopTalkerBaselineAnomaly_NeedsBaselineDays(t *testing.T) {
+// TestEvaluator_TopTalkerBaselineAnomaly_NeedsWorkingWeek: a weekday
+// pair seen at this hour on fewer weekdays than min_baseline_weekdays
+// (default 5, one working week) has no baseline and must not fire,
+// however large the jump. Weekend days do not count towards it: every
+// pair here was also seen on Saturday and Sunday, so the 4-weekday pair
+// has six days, which the old 3-of-7 rule judged. An instance may ask
+// for fewer weekdays; min_baseline_days, the old parameter, is not read.
+func TestEvaluator_TopTalkerBaselineAnomaly_NeedsWorkingWeek(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
-
-	now, thisHour := baselineAnchorPair()
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 	var rows []fixtureFlow
-	seed := func(src string, days int) {
-		rows = append(rows, fixtureFlow{Observed: now, Exporter: "192.0.2.1", SrcAddr: src, DstAddr: "203.0.113.9", Bytes: 5_000_000_000, Packets: 1000})
-		for d := 1; d <= days; d++ {
-			rows = append(rows, fixtureFlow{
-				Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(time.Minute),
-				Exporter: "192.0.2.1", SrcAddr: src, DstAddr: "203.0.113.9",
-				Bytes: 1_000_000_000, Packets: 100,
-			})
-		}
+	seed := func(src string, weekdays []int) {
+		rows = append(rows, currentRow(now, src, "203.0.113.9", 5_000_000_000))
+		rows = append(rows, baselinePairRows(now, src, "203.0.113.9", 1_000_000_000, weekdays)...)
+		rows = append(rows, baselinePairRows(now, src, "203.0.113.9", 1_000_000_000, baselineWeekendBack)...)
 	}
-	seed("198.51.100.1", 1)
-	seed("198.51.100.2", 2)
-	seed("198.51.100.3", 3)
+	seed("198.51.100.3", []int{3, 4, 5})
+	// Friday back to Tuesday: everything but the Monday a week ago.
+	seed("198.51.100.4", []int{3, 4, 5, 6})
+	seed("198.51.100.5", baselineWeekdaysBack)
 	insertFlows(ctx, t, h.Conn, rows)
 
-	srcs := func(vs []Violation) map[string]bool {
-		m := map[string]bool{}
-		for _, v := range vs {
-			m[v.Labels["src_addr"]] = true
+	eval := func(params map[string]any) map[string]bool {
+		t.Helper()
+		violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, params, now)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
 		}
-		return m
+		return baselineSrcs(violations)
 	}
 
-	// Default: only the pair with three baseline days.
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	// Default: only the pair with a full working week.
+	if got := eval(defaultBaselineRule.DefaultParams()); len(got) != 1 || !got["198.51.100.5"] {
+		t.Fatalf("default minimum: fired for %v; want only 198.51.100.5", got)
+	}
+	// An instance that asks for four weekdays judges the 4-day pair too.
+	if got := eval(map[string]any{
+		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_weekdays": float64(4),
+	}); len(got) != 2 || !got["198.51.100.4"] || !got["198.51.100.5"] {
+		t.Fatalf("min_baseline_weekdays=4: fired for %v; want 198.51.100.4 and .5", got)
+	}
+	// An instance saved with the old parameter keeps its value, unread:
+	// the minimum is still a working week.
+	if got := eval(map[string]any{
+		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_days": float64(1),
+	}); len(got) != 1 || !got["198.51.100.5"] {
+		t.Fatalf("min_baseline_days=1: fired for %v; want only 198.51.100.5 (it is not read)", got)
+	}
+}
+
+// TestEvaluator_TopTalkerBaselineAnomaly_MondayNotJudgedOnWeekend: a
+// pair busy on weekdays and nearly idle at the weekend is compared, on
+// a Monday, with the weekdays alone. 7 GB is 2.3× its weekday hour (no
+// anomaly) but 3.3× the average of all seven days, which the old rule
+// flagged every Monday. 10 GB is 3.3× the weekdays and does fire, with
+// the weekday average as its baseline.
+func TestEvaluator_TopTalkerBaselineAnomaly_MondayNotJudgedOnWeekend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
+	var rows []fixtureFlow
+	for src, current := range map[string]uint64{"198.51.100.1": 7_000_000_000, "198.51.100.2": 10_000_000_000} {
+		rows = append(rows, currentRow(now, src, "203.0.113.9", current))
+		rows = append(rows, baselinePairRows(now, src, "203.0.113.9", 3_000_000_000, baselineWeekdaysBack)...)
+		rows = append(rows, baselinePairRows(now, src, "203.0.113.9", 10_000_000, baselineWeekendBack)...)
+	}
+	insertFlows(ctx, t, h.Conn, rows)
+
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	if got := srcs(violations); len(got) != 1 || !got["198.51.100.3"] {
-		t.Fatalf("default min_baseline_days: fired for %v; want only 198.51.100.3", got)
+	if len(violations) != 1 || violations[0].Labels["src_addr"] != "198.51.100.2" {
+		t.Fatalf("fired for %v; want only 198.51.100.2", baselineSrcs(violations))
+	}
+	if got := violations[0].Labels["baseline_bytes"]; got != "3000000000" {
+		t.Errorf("baseline_bytes = %s; want 3000000000 (the weekdays only)", got)
+	}
+}
+
+// TestEvaluator_TopTalkerBaselineAnomaly_WeekendJudgedOnWeekend: on a
+// Sunday the baseline is Saturday and the Sunday before, not the busy
+// weekdays between them, and a pair needs both (min_baseline_weekend_days,
+// default 2) unless an instance asks for fewer.
+func TestEvaluator_TopTalkerBaselineAnomaly_WeekendJudgedOnWeekend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	// Sunday 8 June 2025: 1 day back is Saturday, 7 the Sunday before,
+	// 2 to 6 the weekdays.
+	now := time.Date(2025, 6, 8, 10, 30, 0, 0, time.UTC)
+	h := startBaselineCH(ctx, t, now, time.Sunday)
+	weekdays := []int{2, 3, 4, 5, 6}
+	var rows []fixtureFlow
+	// Both weekend days at 1 GB: 4 GB now is 4× and fires. Against all
+	// seven days (52 GB / 7) it would be 0.5×.
+	rows = append(rows, currentRow(now, "198.51.100.1", "203.0.113.9", 4_000_000_000))
+	rows = append(rows, baselinePairRows(now, "198.51.100.1", "203.0.113.9", 1_000_000_000, []int{1, 7})...)
+	rows = append(rows, baselinePairRows(now, "198.51.100.1", "203.0.113.9", 10_000_000_000, weekdays)...)
+	// Saturday only, plus the weekdays: one weekend day is no baseline.
+	rows = append(rows, currentRow(now, "198.51.100.2", "203.0.113.9", 4_000_000_000))
+	rows = append(rows, baselinePairRows(now, "198.51.100.2", "203.0.113.9", 1_000_000_000, []int{1})...)
+	rows = append(rows, baselinePairRows(now, "198.51.100.2", "203.0.113.9", 10_000_000_000, weekdays)...)
+	insertFlows(ctx, t, h.Conn, rows)
+
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if len(violations) != 1 || violations[0].Labels["src_addr"] != "198.51.100.1" {
+		t.Fatalf("fired for %v; want only 198.51.100.1", baselineSrcs(violations))
+	}
+	if got := violations[0].Labels["baseline_bytes"]; got != "1000000000" {
+		t.Errorf("baseline_bytes = %s; want 1000000000 (the weekend days only)", got)
 	}
 
-	// An instance that sets it to 1 gets the old behaviour.
-	violations, err = rule.EvaluateScoped(ctx, h.Conn, ScopeSelector{}, map[string]any{
-		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_days": float64(1),
-	})
+	violations, err = defaultBaselineRule.evaluateAt(ctx, h.Conn, map[string]any{
+		"multiplier": 3.0, "min_baseline_bytes": float64(1_000_000_000), "min_baseline_weekend_days": float64(1),
+	}, now)
 	if err != nil {
-		t.Fatalf("EvaluateScoped: %v", err)
+		t.Fatalf("Evaluate: %v", err)
 	}
-	if got := srcs(violations); len(got) != 3 {
-		t.Fatalf("min_baseline_days=1: fired for %v; want all three pairs", got)
+	if got := baselineSrcs(violations); len(got) != 2 {
+		t.Fatalf("min_baseline_weekend_days=1: fired for %v; want both pairs", got)
+	}
+}
+
+// TestEvaluator_TopTalkerBaselineAnomaly_SiteTimezone: days and hours
+// are the site's (app_settings timezone). 02:30 UTC on Monday 2 June
+// 2025 is 22:30 on Sunday 1 June in New York: a weekend hour, whose
+// baseline is 22:00 New York time on Saturday 31 May and Sunday 25 May
+// (02:00 UTC on 1 June and 26 May). The pair is quiet at those hours
+// and busy at 22:00 on weekday evenings. In UTC the same instant is a
+// Monday hour judged against the busy evenings, and nothing fires.
+func TestEvaluator_TopTalkerBaselineAnomaly_SiteTimezone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	now := time.Date(2025, 6, 2, 2, 30, 0, 0, time.UTC)
+	h := startBaselineCH(ctx, t, now, time.Monday)
+	const src, dst = "198.51.100.1", "203.0.113.9"
+	rows := []fixtureFlow{currentRow(now, src, dst, 4_000_000_000)}
+	// 22:00 EDT on Saturday 31 May and Sunday 25 May.
+	rows = append(rows, baselinePairRows(now, src, dst, 1_000_000_000, []int{1, 7})...)
+	// 22:00 EDT Monday 26 to Friday 30 May (02:00 UTC 27 to 31 May).
+	rows = append(rows, baselinePairRows(now, src, dst, 10_000_000_000, []int{2, 3, 4, 5, 6})...)
+	insertFlows(ctx, t, h.Conn, rows)
+
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
+	if err != nil {
+		t.Fatalf("Evaluate (UTC): %v", err)
+	}
+	if len(violations) != 0 {
+		t.Fatalf("UTC: fired for %v; want none (a Monday hour, against busy weekdays)", baselineSrcs(violations))
+	}
+
+	if err := settings.New(h.Conn, nil).AppSettings.Set(ctx, settings.AppSettingValue{
+		Name: "timezone", Value: "America/New_York",
+	}, "test"); err != nil {
+		t.Fatalf("set timezone: %v", err)
+	}
+	violations, err = defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
+	if err != nil {
+		t.Fatalf("Evaluate (New York): %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("New York: fired for %v; want the pair, against its weekend evenings", baselineSrcs(violations))
+	}
+	if got := violations[0].Labels["baseline_bytes"]; got != "1000000000" {
+		t.Errorf("baseline_bytes = %s; want 1000000000", got)
 	}
 }
 
@@ -817,9 +943,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_MultiplierOverride(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 
 	store := settings.New(h.Conn, nil)
 	if err := store.AlertRules.Upsert(ctx, settings.AlertRuleSetting{
@@ -833,21 +958,10 @@ func TestEvaluator_TopTalkerBaselineAnomaly_MultiplierOverride(t *testing.T) {
 		t.Fatalf("upsert override: %v", err)
 	}
 
-	now, thisHour := baselineAnchorPair()
-	const baselineBytesPerDay uint64 = 1_000_000_000
-	const currentHourBytes uint64 = 2_000_000_000 // 2× baseline → trips 1.5× override
-
-	rows := []fixtureFlow{
-		{Observed: now, Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1", Bytes: currentHourBytes, Packets: 100},
-	}
-	for d := 1; d <= 6; d++ {
-		rows = append(rows, fixtureFlow{
-			Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(1 * time.Minute),
-			Exporter: "10.0.0.1", SrcAddr: "10.1.0.1", DstAddr: "10.2.0.1",
-			Bytes: baselineBytesPerDay, Packets: 100,
-		})
-	}
-	insertFlows(ctx, t, h.Conn, rows)
+	// 2× baseline → trips the 1.5× override.
+	insertFlows(ctx, t, h.Conn, append(
+		baselinePairRows(now, "10.1.0.1", "10.2.0.1", 1_000_000_000, baselineWeekdaysBack),
+		currentRow(now, "10.1.0.1", "10.2.0.1", 2_000_000_000)))
 
 	rules, _, err := LoadRules(ctx, store.AlertRules)
 	if err != nil {
@@ -868,7 +982,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_MultiplierOverride(t *testing.T) {
 		t.Fatalf("loaded Multiplier = %v; want 1.5 (override didn't stick)", rule.Multiplier)
 	}
 
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	// What Evaluate runs, at the fixture's instant.
+	violations, err := rule.evaluateAt(ctx, h.Conn, rule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
@@ -908,20 +1023,17 @@ func TestEvaluator_TopTalkerBaselineAnomaly_IgnoresUnscaledSFlowBaseline(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
-
-	now, thisHour := baselineAnchorPair()
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 	const (
 		baselineBytes uint64 = 1_000_000_000
 		currentBytes  uint64 = 5_000_000_000
 	)
 	baseline := func(src, dst string) []fixtureFlow {
 		var out []fixtureFlow
-		for d := 1; d <= 6; d++ {
+		for _, d := range baselineWeekdaysBack {
 			out = append(out, fixtureFlow{
-				Observed: thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(1 * time.Minute),
+				Observed: hourBack(now, d, time.Minute),
 				Exporter: "192.0.2.1", SrcAddr: src, DstAddr: dst, Bytes: baselineBytes, Packets: 100,
 			})
 		}
@@ -954,8 +1066,7 @@ func TestEvaluator_TopTalkerBaselineAnomaly_IgnoresUnscaledSFlowBaseline(t *test
 	insertSFlowRows(ctx, t, h.Conn, 1024, current("198.51.100.4", "203.0.113.4"))
 	insertSFlowRows(ctx, t, h.Conn, 0, []fixtureFlow{{Observed: now, Exporter: "192.0.2.1", SrcAddr: "198.51.100.4", DstAddr: "203.0.113.4", Bytes: 1500, Packets: 1}})
 
-	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: 1_000_000_000}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	violations, err := defaultBaselineRule.evaluateAt(ctx, h.Conn, defaultBaselineRule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}

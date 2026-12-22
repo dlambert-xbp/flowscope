@@ -29,11 +29,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	h := integration.StartClickHouse(t, ctx)
-	t.Cleanup(h.Cleanup)
-	h.Truncate(ctx, t)
-
-	now, thisHour := baselineAnchorPair()
+	now := baselineMonday
+	h := startBaselineCH(ctx, t, now, time.Monday)
 	const (
 		gb       uint64 = 1_000_000_000
 		edge            = "192.0.2.1"
@@ -60,8 +57,8 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 		// An IPv6 pair on an IPv6 exporter.
 		{Observed: now, Exporter: v6Device, SrcAddr: "2001:db8::1", DstAddr: "2001:db8::2", Bytes: 6 * gb, Packets: 100},
 	}
-	for d := 1; d <= 6; d++ {
-		at := thisHour.Add(-time.Duration(d) * 24 * time.Hour).Add(time.Minute)
+	for _, d := range baselineWeekdaysBack {
+		at := hourBack(now, d, time.Minute)
 		rows = append(rows,
 			// The baseline came from the edge alone: where the pair used
 			// to be seen says nothing about where it is seen now.
@@ -71,10 +68,10 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 	}
 	insertFlows(ctx, t, h.Conn, rows)
 	insertOne(ctx, t, h.Conn, `INSERT INTO device_decisions (exporter, decision, decided_at, decided_by)`,
-		toIPv6Bytes(ignored), "ignored", now.Add(-time.Second), "tester")
+		toIPv6Bytes(ignored), "ignored", time.Now(), "tester")
 
 	rule := TopTalkerBaselineAnomaly{Multiplier: 3.0, MinBaselineBytes: gb}
-	violations, err := rule.Evaluate(ctx, h.Conn)
+	violations, err := rule.evaluateAt(ctx, h.Conn, rule.DefaultParams(), now)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
@@ -98,7 +95,7 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 	// The lookup by itself: a pair with no rows this hour is simply not
 	// in the answer, next to one that is. Neither is a pair that only
 	// a hidden sender reported.
-	top, err := baselineTopExporters(ctx, h.Conn, []flowPair{
+	top, err := baselineTopExporters(ctx, h.Conn, now.Truncate(time.Hour), []flowPair{
 		{src: "::ffff:198.51.100.7", dst: "::ffff:203.0.113.9"},
 		{src: "::ffff:198.51.100.99", dst: "::ffff:203.0.113.99"},
 		{src: "::ffff:198.51.100.30", dst: "::ffff:203.0.113.30"},
@@ -113,7 +110,7 @@ func TestEvaluator_TopTalkerBaselineAnomaly_NamesTopReporter(t *testing.T) {
 	// And a rule whose pairs the lookup finds nothing for still returns
 	// them: labelling from an empty answer leaves the violations whole.
 	orphan := []Violation{buildBaselineAnomalyViolation("198.51.100.99", "203.0.113.99", 5*gb, gb, 3)}
-	none, err := baselineTopExporters(ctx, h.Conn, []flowPair{{src: "::ffff:198.51.100.99", dst: "::ffff:203.0.113.99"}})
+	none, err := baselineTopExporters(ctx, h.Conn, now.Truncate(time.Hour), []flowPair{{src: "::ffff:198.51.100.99", dst: "::ffff:203.0.113.99"}})
 	if err != nil {
 		t.Fatalf("baselineTopExporters for an unseen pair: %v", err)
 	}
