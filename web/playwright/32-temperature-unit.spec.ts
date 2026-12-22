@@ -66,7 +66,7 @@ const RESOURCES = [
 
 type Stub = { unit: string | null; puts: { name: string; value: unknown }[] }
 
-async function stubAll(page: Page, unit: string | null): Promise<Stub> {
+async function stubAll(page: Page, unit: string | null, resources: unknown[] = RESOURCES): Promise<Stub> {
   const stub: Stub = { unit, puts: [] }
   await page.route(
     (url) => url.pathname === '/api/config/effective',
@@ -156,7 +156,7 @@ async function stubAll(page: Page, unit: string | null): Promise<Stub> {
           return route.fulfill({ json: DEVICE })
         case '/resources':
           return route.fulfill({
-            json: { exporter: EXPORTER, count: RESOURCES.length, rows: RESOURCES, window: '5m0s' },
+            json: { exporter: EXPORTER, count: resources.length, rows: resources, window: '5m0s' },
           })
         case '/neighbors':
           return route.fulfill({ json: { exporter: EXPORTER, count: 0, neighbors: [] } })
@@ -255,5 +255,33 @@ test('Settings → General offers the unit and saves the choice', async ({ page 
   // The device page now reads in Celsius, with no reload.
   await page.goto(`/?tab=devices&device=${EXPORTER}`)
   await expect(tileValue(page, 'temperature')).toHaveText('45.0 °C')
+  expectNoErrors(errors)
+})
+
+// A sensor that reports itself broken is stored as a fault row (unit
+// 'fault', value_percent 100, no reading). It reads FAULT, never 0 rpm,
+// and its faulted points are not drawn as readings.
+test('a faulted fan reads FAULT, not 0 rpm', async ({ page }) => {
+  const errors = recordConsoleErrors(page)
+  const failed = sensor('fan', 'Fan 2', 'fault', 0)
+  for (const p of failed.points) p.value_percent = 100
+  failed.latest_percent = 100
+  // An optic's faulted sensor is not device health either.
+  const opticFault = { ...sensor('power', 'DOM TX Power Sensor for Ethernet2', 'fault', 0), latest_percent: 100 }
+  await stubAll(page, 'C', [...RESOURCES, failed, opticFault])
+  await page.goto(`/?tab=devices&device=${EXPORTER}`)
+
+  const fan = page.getByTestId('resource-tile-fan')
+  await expect(fan.getByTestId('resource-tile-value')).toHaveText('1 FAULT')
+  await expect(fan.getByTestId('resource-tile-context')).toHaveText('1 of 2 faulted')
+  await expect(page.getByTestId('resource-tile-power').getByTestId('resource-tile-value')).toHaveText('ALL OK')
+
+  await fan.click()
+  const legend = page.getByTestId('resource-legend-row')
+  await expect(legend).toHaveCount(2)
+  await expect(legend.nth(0)).toContainText('Fan 1')
+  await expect(legend.nth(0)).toContainText('8400 RPM')
+  await expect(legend.nth(1)).toContainText('Fan 2')
+  await expect(legend.nth(1)).toContainText('FAULT')
   expectNoErrors(errors)
 })
