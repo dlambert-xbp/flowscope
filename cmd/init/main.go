@@ -19,10 +19,14 @@
 //     dependency.
 //
 // Idempotency: the ALTER TABLE … MODIFY TTL statement is a no-op when
-// the new TTL matches the current one. ClickHouse does NOT rewrite
-// the existing data parts on a TTL change — it only changes the
-// merge expression, and background TTL merges drop expired data
-// lazily over time. This is documented in the PR runbook.
+// the new TTL matches the current one. It changes the table's TTL
+// expression only (materialize_ttl_after_modify = 0), so it returns at
+// once whatever the table's size. When the TTL actually changed, init
+// then queues ALTER TABLE … MATERIALIZE TTL without waiting for it
+// (mutations_sync = 0): ClickHouse rewrites the existing parts to the
+// new TTL in the background, and system.mutations shows the progress.
+// Waiting for that rewrite inside the ALTER, the default, outlasted the
+// client's read timeout on a 19 GiB flows table and failed init.
 //
 // Audit: when the desired retention differs from the current TTL, an
 // audit_events row is written so operators can see "we shifted flow
@@ -123,6 +127,17 @@ func applyRetention(ctx context.Context, conn driver.Conn) error {
 		)
 		if err := conn.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("ALTER %s: %w", t.Table, err)
+		}
+		if !currentKnown || current != desired {
+			mat, err := store.BuildMaterializeTTLStatement(t)
+			if err != nil {
+				return fmt.Errorf("build materialize %s: %w", t.Table, err)
+			}
+			if err := conn.Exec(ctx, mat); err != nil {
+				return fmt.Errorf("MATERIALIZE TTL %s: %w", t.Table, err)
+			}
+			slog.Info("retention: existing data is being brought to the new TTL in the background",
+				"table", t.Table, "days", desired)
 		}
 
 		// Emit an audit row only when the value actually changed (or
