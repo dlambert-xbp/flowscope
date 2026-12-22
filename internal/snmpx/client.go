@@ -99,7 +99,9 @@ const (
 //	temperature → ValueNumeric + Unit ("C")
 //	fan         → ValueNumeric + Unit ("rpm")
 //	power       → ValueNumeric + Unit ("W") when watts known; otherwise
-//	              ValuePercent overloaded to 0/100 for "PSU not OK / OK"
+//	              ValuePercent overloaded to 0/100 for "PSU OK / FAULT" (Unit "state")
+//	any sensor  → Unit "fault", ValuePercent 100: the sensor reported itself
+//	              nonoperational and there is no reading (SensorFaultUnit)
 type ResourceSample struct {
 	Kind         ResourceKind
 	Component    string // human-readable, e.g. "Processor 1", "Pool: Processor"
@@ -701,8 +703,10 @@ func classifyHRStorage(typeOID string) ResourceKind {
 
 // walkEntitySensors walks ENTITY-SENSOR-MIB and emits one sample per
 // sensor whose entPhySensorType maps to one of our resource kinds.
-// Reading = raw * 10^(scale - 9) / 10^precision, per RFC 3433. Sensors
-// in nonoperational state are skipped — the value is meaningless there.
+// Reading = raw * 10^(scale - 9) / 10^precision, per RFC 3433. A sensor
+// that is not ok has no meaningful value: one that reports itself
+// nonoperational is written as a fault row (Unit SensorFaultUnit), one
+// that is unavailable is skipped.
 // Rows are labelled from entPhysicalTable by their entPhysicalIndex
 // (sensors share that index space with PSUs, CPUs, etc.).
 //
@@ -788,9 +792,25 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 				supplyFault[supply] = false
 			}
 		}
-		if r.operStatus != 1 { // 1 = ok
+		if r.operStatus != sensorStatusOK {
 			if inSupply {
+				// The supply's state row says it; the sensor is not
+				// written.
 				supplyFault[supply] = true
+				continue
+			}
+			// A sensor that reports itself broken is written as a fault
+			// row, so a failed fan shows as failed instead of vanishing.
+			// unavailable (2) is not a fault: the agent just has no
+			// reading now, and nothing is written, as before.
+			if kind, _ := sensorKindAndUnit(r.typ); kind != "" && r.operStatus == sensorStatusNonoperational {
+				out = append(out, ResourceSample{
+					Kind:         kind,
+					Component:    sensorName(physName, r.idx),
+					ValuePercent: 100,
+					Unit:         SensorFaultUnit,
+					Source:       ResourceSourceEntitySensor,
+				})
 			}
 			continue
 		}
@@ -816,10 +836,7 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 		if r.unitsDispl != "" {
 			unit = r.unitsDispl
 		}
-		comp := physName[r.idx]
-		if comp == "" {
-			comp = fmt.Sprintf("Sensor %d", r.idx)
-		}
+		comp := sensorName(physName, r.idx)
 		if inSupply {
 			if kind == ResourceKindVoltage && actual < supplyDeadVolts {
 				supplyFault[supply] = true
@@ -860,6 +877,30 @@ func walkEntitySensors(s *session, phys *entityNames) ([]ResourceSample, error) 
 // supplyStateUnit marks a "power" sample as a power supply's state (0
 // OK, 100 FAULT in ValuePercent), not a measured power.
 const supplyStateUnit = "state"
+
+// SensorFaultUnit marks a sensor sample (temperature, fan, voltage,
+// current or measured power) whose sensor reported itself
+// nonoperational: ValuePercent is 100, as for a supply in FAULT, and
+// there is no reading (ValueNumeric 0, which is not a value). A sensor
+// inside a power supply never gets one: its supply's state row says
+// FAULT instead. The SPA (web/src/lib/sensorRows.ts) and the
+// device_hardware_fault rule read this marker.
+const SensorFaultUnit = "fault"
+
+// entPhySensorOperStatus values (RFC 3433).
+const (
+	sensorStatusOK             = 1
+	sensorStatusNonoperational = 3 // the agent believes the sensor is broken
+)
+
+// sensorName is a sensor's component label: its entPhysicalName, or
+// "Sensor <index>" when it has none.
+func sensorName(physName map[uint32]string, idx uint32) string {
+	if n := physName[idx]; n != "" {
+		return n
+	}
+	return fmt.Sprintf("Sensor %d", idx)
+}
 
 // supplyDeadVolts: a power supply whose input or output voltage reads
 // under this is not delivering (no feed, or switched off).

@@ -4987,6 +4987,11 @@ components:
         latest_numeric:
           type: number
         unit:
+          description: >-
+            The reading's unit (C, RPM, V, A, W ...), or a marker: "state" is a
+            power supply's state (latest_percent 0 OK, 100 FAULT); "fault" is a
+            sensor that reported itself nonoperational (latest_percent 100, no
+            reading in latest_numeric).
           type: string
         points:
           type: array

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { healthRows, isOpticSensor, powerIsState, powerStateRows } from './sensorRows'
+import {
+  SENSOR_FAULT_UNIT,
+  healthRows,
+  isFaultPoint,
+  isOpticSensor,
+  isSensorFault,
+  powerIsState,
+  powerStateRows,
+  readingUnit,
+  sensorPointValue,
+} from './sensorRows'
 
 const row = (kind: string, component: string, unit: string) => ({ kind, component, unit })
 
@@ -83,5 +93,33 @@ describe('healthRows', () => {
     const got = healthRows([row('power', 'PSU 1 output', 'W'), row('power', 'PSU 2 output', 'W')])
     expect(got.rows).toHaveLength(2)
     expect(got.optics).toBe(0)
+  })
+})
+
+describe('faulted sensors', () => {
+  const fan = row('fan', 'Fan 1', 'RPM')
+  const failed = row('fan', 'Fan 2', SENSOR_FAULT_UNIT)
+
+  it('knows a fault row by its unit', () => {
+    expect(isSensorFault(failed)).toBe(true)
+    expect(isSensorFault(fan)).toBe(false)
+  })
+
+  it('draws a faulted point as a gap, not as 0', () => {
+    expect(sensorPointValue({ value_percent: 100, value_numeric: 0 })).toBeNaN()
+    expect(sensorPointValue({ value_percent: 0, value_numeric: 0 })).toBe(0)
+    expect(sensorPointValue({ value_percent: 0, value_numeric: 7200 })).toBe(7200)
+    expect(isFaultPoint({ value_percent: 100 })).toBe(true)
+  })
+
+  it('takes the reading unit from a component that is not faulted', () => {
+    expect(readingUnit([failed, fan])).toBe('RPM')
+    expect(readingUnit([failed])).toBe('')
+    expect(readingUnit([])).toBe('')
+  })
+
+  it('keeps a faulted sensor in the health rows, and leaves out an optic one', () => {
+    const optic = row('power', 'DOM TX Power Sensor for Ethernet1', SENSOR_FAULT_UNIT)
+    expect(healthRows([fan, failed, optic]).rows).toEqual([fan, failed])
   })
 })

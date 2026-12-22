@@ -55,7 +55,14 @@ import {
   type TraceQuery,
 } from '../lib/topology'
 import { lagMemberNames, lagOf } from '../lib/lagMembers'
-import { healthRows, powerIsState, powerStateRows } from '../lib/sensorRows'
+import {
+  healthRows,
+  isSensorFault,
+  powerIsState,
+  powerStateRows,
+  readingUnit,
+  sensorPointValue,
+} from '../lib/sensorRows'
 import { sensorDisplay, temperatureUnitOf } from '../lib/temperature'
 import { memoryExcludesCache, memoryPressureComponents } from '../lib/memoryRollup'
 import {
@@ -2106,7 +2113,9 @@ function ExpandedKindChart({
     Math.floor(new Date(p.ts).getTime() / 1000),
   )
   const decimals = kind === 'fan' ? 0 : 1
-  const shown = sensorDisplay(kind, comps[0]?.unit || '', temperatureUnitOf(getConfig().temperature_unit))
+  // A faulted sensor has no reading: its unit is 'fault', so the unit
+  // comes from a sensor that has one, and its faulted points are gaps.
+  const shown = sensorDisplay(kind, readingUnit(comps), temperatureUnitOf(getConfig().temperature_unit))
   const unitSuffix = shown.unit ? ` ${shown.unit}` : ''
   const yFormat = (v: number) => {
     if (supplyState) return v >= 50 ? 'FAULT' : 'OK'
@@ -2120,7 +2129,7 @@ function ExpandedKindChart({
     label: c.component,
     color: palette[i % palette.length],
     values: c.points.map((p) =>
-      usesNumeric ? shown.convert(p.value_numeric) : p.value_percent,
+      usesNumeric ? shown.convert(sensorPointValue(p)) : p.value_percent,
     ),
     format: yFormat,
   }))
@@ -2163,7 +2172,9 @@ function ExpandedKindChart({
                 ? 'FAULT'
                 : 'OK'
               : usesNumeric
-                ? `${shown.convert(c.latest_numeric).toFixed(decimals)}${unitSuffix}`
+                ? isSensorFault(c)
+                  ? 'FAULT'
+                  : `${shown.convert(c.latest_numeric).toFixed(decimals)}${unitSuffix}`
                 : `${c.latest_percent.toFixed(0)}%`
           }
         />
@@ -2273,13 +2284,24 @@ function rollupOf(
     }
   }
 
-  // Sensor kinds.
+  // Sensor kinds. A sensor that reports itself broken has no reading
+  // and outranks every reading: the tile says how many are faulted,
+  // as it does for power supplies.
+  const faulted = comps.filter(isSensorFault).length
+  if (faulted > 0) {
+    return {
+      headline: `${faulted} FAULT`,
+      unit: '',
+      context: comps.length === 1 ? truncate(comps[0].component, 28) : `${faulted} of ${comps.length} faulted`,
+      tone: { text: 'text-crit', stroke: 'var(--color-crit-mark, var(--color-crit, #ed424f))' },
+    }
+  }
   // Readings are judged as stored (a temperature in Celsius) and
   // shown through `shown`, which converts a temperature to the unit
   // the site chose.
   const values = comps.map((c) => c.latest_numeric)
   const decimals = kind === 'fan' ? 0 : 1
-  const shown = sensorDisplay(kind, comps[0]?.unit || '', temperatureUnitOf(getConfig().temperature_unit))
+  const shown = sensorDisplay(kind, readingUnit(comps), temperatureUnitOf(getConfig().temperature_unit))
   const unit = shown.unit
   let agg: number
   let contextLabel: string
@@ -2345,9 +2367,12 @@ function aggregateSparkline(
   const xs: number[] = []
   const values: number[] = []
   for (let i = 0; i < minLen; i++) {
-    const valsAtI = rows.map((c) =>
-      usesNumeric ? c.points[i].value_numeric : c.points[i].value_percent,
-    )
+    // A faulted sensor's point has no reading and is left out; a tick
+    // with no reading at all is left out of the sparkline.
+    const valsAtI = rows
+      .map((c) => (usesNumeric ? sensorPointValue(c.points[i]) : c.points[i].value_percent))
+      .filter((v) => Number.isFinite(v))
+    if (valsAtI.length === 0) continue
     values.push(reducer(valsAtI))
     xs.push(Math.floor(new Date(comps[0].points[i].ts).getTime() / 1000))
   }

@@ -19,7 +19,9 @@ export function powerIsState(comps: readonly { unit: string }[]): boolean {
 // (its light levels, laser bias, temperature and supply voltage, read
 // by digital optical monitoring), going by the name the device gives
 // it: Arista's all start "DOM ". An optic's readings describe a link,
-// not the health of the device.
+// not the health of the device. The device_hardware_fault rule uses the
+// same test in SQL (hwOpticComponentRE, internal/alerteng/rules_hardware.go):
+// change both together.
 export function isOpticSensor(component: string): boolean {
   return /^DOM\s/i.test(component) || /\b(xcvr|transceiver)\b/i.test(component)
 }
@@ -38,4 +40,36 @@ export function healthRows<T extends { kind: string; component: string; unit: st
     rows: kept.filter((r) => r.kind !== 'power' || !states || r.unit === 'state'),
     optics: rows.length - kept.length,
   }
+}
+
+// A sensor that reports itself broken (ENTITY-SENSOR nonoperational) is
+// stored as a fault: unit 'fault', value_percent 100, and no reading
+// (value_numeric 0 is not a value). It is shown as FAULT, never as 0.
+// A sensor inside a power supply never gets one; its supply's state
+// row says FAULT.
+export const SENSOR_FAULT_UNIT = 'fault'
+
+// isSensorFault says whether a sensor's newest row is a fault.
+export function isSensorFault(r: { unit: string }): boolean {
+  return r.unit === SENSOR_FAULT_UNIT
+}
+
+// isFaultPoint says whether one point of a sensor's history was a
+// fault: a reading leaves value_percent at 0, a fault sets it to 100.
+// Only for sensor kinds (temperature, fan, voltage, current, measured
+// power), whose readings are in value_numeric.
+export function isFaultPoint(p: { value_percent: number }): boolean {
+  return p.value_percent >= 50
+}
+
+// sensorPointValue is the reading a chart draws for one point of a
+// sensor: value_numeric, or NaN (a gap) where the sensor was faulted.
+export function sensorPointValue(p: { value_percent: number; value_numeric: number }): number {
+  return isFaultPoint(p) ? Number.NaN : p.value_numeric
+}
+
+// readingUnit is the unit of a kind's readings, taken from a component
+// whose newest row is a reading: a faulted one's unit is 'fault'.
+export function readingUnit(comps: readonly { unit: string }[]): string {
+  return comps.find((c) => !isSensorFault(c))?.unit ?? ''
 }

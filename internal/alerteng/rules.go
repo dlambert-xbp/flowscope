@@ -69,6 +69,9 @@ func DefaultRules() []Rule {
 			StaleSeconds:  2700,
 			LookbackHours: 24,
 		},
+		DeviceHardwareFault{
+			LookbackHours: defaultHardwareLookbackHours,
+		},
 		BGPNeighborDown{
 			EstablishedMinSeconds: 60,
 			LookbackSeconds:       3600,

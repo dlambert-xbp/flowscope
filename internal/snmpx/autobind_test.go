@@ -103,7 +103,7 @@ func TestAutoBind_BackoffEndsWhenProfilesChangeOrAWalkIsAsked(t *testing.T) {
 	// "Walk now": dispatch drops the backoff for a forced exporter.
 	s.lastWalked[agentAddr] = time.Now().Add(-time.Second)
 	s.conn.(*countingConn).lastSeen = []string{"::ffff:" + agentAddr}
-	jobs := make(chan string, 1)
+	jobs := make(chan walkJob, 1)
 	creds2 := &walkRequestCreds{bindingCreds: creds, requests: map[string]time.Time{agentAddr: time.Now()}}
 	s.creds = creds2
 	s.dispatch(ctx, jobs)

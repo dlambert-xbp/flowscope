@@ -147,6 +147,13 @@ func applyOverride(base Rule, o settings.AlertRuleSetting, hasOverride bool) Rul
 			return severityWrap{Rule: r, severity: o.Severity}
 		}
 		return r
+	case DeviceHardwareFault:
+		r.LookbackHours = paramInt(params, "lookback_hours", r.LookbackHours)
+		r.TemperatureCMax = paramInt(params, "temperature_c_max", r.TemperatureCMax)
+		if o.Severity != "" {
+			return severityWrap{Rule: r, severity: o.Severity}
+		}
+		return r
 	case BGPNeighborDown:
 		r.EstablishedMinSeconds = paramInt(params, "established_min_seconds", r.EstablishedMinSeconds)
 		r.LookbackSeconds = paramInt(params, "lookback_seconds", r.LookbackSeconds)
@@ -258,6 +265,8 @@ func describe(r Rule) map[string]any {
 			"stale_seconds":  x.StaleSeconds,
 			"lookback_hours": x.LookbackHours,
 		}
+	case DeviceHardwareFault:
+		return x.DefaultParams()
 	case BGPNeighborDown:
 		return map[string]any{
 			"established_min_seconds": x.EstablishedMinSeconds,

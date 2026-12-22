@@ -373,3 +373,68 @@ func TestWalkResourcesSensorsWithoutAnEntityTree(t *testing.T) {
 		}
 	}
 }
+
+// chassisSensors adds sensors outside any power supply to a MIB: a fan
+// for each entPhySensorOperStatus given, named "Fan <n>", and an optic's
+// power sensor, nonoperational.
+func chassisSensors(mib []gosnmp.SnmpPDU, fanStatus ...int) []gosnmp.SnmpPDU {
+	add := func(idx int, name string, class, typ, value, status int, units string) {
+		i := fmt.Sprint(idx)
+		mib = append(mib,
+			pduStr(OIDEntPhysicalName+"."+i, name),
+			pduStr(OIDEntPhysicalDescr+"."+i, name),
+			pduInt(OIDEntPhysicalClass+"."+i, class),
+			pduInt(OIDEntPhysicalContainedIn+"."+i, 1),
+			pduInt(OIDEntPhySensorType+"."+i, typ),
+			pduInt(OIDEntPhySensorScale+"."+i, 9),
+			pduInt(OIDEntPhySensorPrecision+"."+i, 0),
+			pduInt(OIDEntPhySensorValue+"."+i, value),
+			pduInt(OIDEntPhySensorOperStatus+"."+i, status),
+			pduStr(OIDEntPhySensorUnitsDisplay+"."+i, units),
+		)
+	}
+	for n, status := range fanStatus {
+		add(30+n, fmt.Sprintf("Fan %d", n+1), 8, 10, 7000, status, "RPM")
+	}
+	add(50, "DOM Tx Power for Ethernet1", 8, 6, 0, 3, "mW")
+	return mib
+}
+
+// A sensor outside a supply that reports itself nonoperational is kept
+// as a fault row (no reading, 100%); one that is unavailable is still
+// left out; a sensor inside a supply never gets one (the supply's state
+// says FAULT).
+func TestWalkResourcesFaultedSensors(t *testing.T) {
+	agent := startAgent(t, map[string][]gosnmp.SnmpPDU{"public": chassisSensors(supplyMIB(120, 3), 1, 3, 2)})
+	got, err := walkResources(openAgentSession(t, agent, "public"))
+	if err != nil {
+		t.Fatalf("walkResources: %v", err)
+	}
+	byComp := map[string]ResourceSample{}
+	for _, r := range got {
+		byComp[string(r.Kind)+"/"+r.Component] = r
+	}
+	if r, ok := byComp["fan/Fan 1"]; !ok || r.Unit != "RPM" || r.ValueNumeric != 7000 {
+		t.Errorf("healthy fan = %+v (found %v), want 7000 RPM", r, ok)
+	}
+	r, ok := byComp["fan/Fan 2"]
+	if !ok || r.Unit != SensorFaultUnit || r.ValuePercent != 100 || r.ValueNumeric != 0 || r.Source != ResourceSourceEntitySensor {
+		t.Errorf("nonoperational fan = %+v (found %v), want a fault row: unit %q, 100%%, no reading", r, ok, SensorFaultUnit)
+	}
+	if r, ok := byComp["fan/Fan 3"]; ok {
+		t.Errorf("an unavailable fan was written: %+v", r)
+	}
+	// The optic's sensor is written like any other; the SPA and the
+	// hardware-fault rule leave optics out by name.
+	if r := byComp["power/DOM Tx Power for Ethernet1"]; r.Unit != SensorFaultUnit {
+		t.Errorf("optic sensor = %+v, want a fault row", r)
+	}
+	if r := byComp["power/PowerSupply2"]; r.Unit != supplyStateUnit || r.ValuePercent != 100 {
+		t.Errorf("supply 2 = %+v, want state FAULT", r)
+	}
+	for k, r := range byComp {
+		if r.Unit == SensorFaultUnit && strings.Contains(k, "PowerSupply") {
+			t.Errorf("a fault row for a sensor inside a supply: %s", k)
+		}
+	}
+}
