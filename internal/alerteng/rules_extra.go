@@ -51,6 +51,10 @@ import (
 //     walk. With walks minutes apart a flap shorter than the walk
 //     interval is not seen at all; a larger value (say two walk
 //     intervals) waits for more than one walk to see it down.
+//   - MaxDownDays (default 7, at most 90) is how long after its last up
+//     walk a link still counts: one down longer is treated as retired
+//     (a dead or disused port) and does not fire, so its alert closes
+//     max_down_days after the link was last up.
 //   - Hidden senders (store.SQLHiddenExporters) are left out.
 //
 // Only down interfaces cost more than one row: the current state comes
@@ -62,6 +66,26 @@ import (
 type InterfaceOperStatusChange struct {
 	DebounceSeconds int
 	LookbackHours   int // how old the device's newest walk may be; default 24
+	MaxDownDays     int // how long after its last up walk a link still fires; default 7
+}
+
+// Bounds of max_down_days: the default, and the most iface_last_up
+// (90-day TTL) can answer for.
+const (
+	defaultMaxDownDays = 7
+	mostMaxDownDays    = 90
+)
+
+// clampMaxDownDays holds max_down_days to 1..90, the default for an
+// unset, zero or negative value.
+func clampMaxDownDays(n int) int {
+	switch {
+	case n <= 0:
+		return defaultMaxDownDays
+	case n > mostMaxDownDays:
+		return mostMaxDownDays
+	}
+	return n
 }
 
 func (InterfaceOperStatusChange) ID() string              { return "interface_oper_status_change" }
@@ -80,17 +104,23 @@ func (InterfaceOperStatusChange) MinInterval() time.Duration { return time.Minut
 
 func (InterfaceOperStatusChange) Runbook() string {
 	return "Fires (critical) when an admin-up interface's SNMP if_oper_status is down or " +
-		"lowerLayerDown in the device's newest walk, a walk saw it up at some point (within the " +
-		"last 90 days), and it has been down for debounce_seconds (default 60) since the first " +
+		"lowerLayerDown in the device's newest walk, a walk saw it up within the last " +
+		"max_down_days (default 7), and it has been down for debounce_seconds (default 60) since the first " +
 		"walk after the last one that saw it up. It stays open, however long the link stays " +
-		"down, until a walk sees the interface up again or admin down. A port that was never up " +
+		"down, until a walk sees the interface up again or admin down, or until max_down_days " +
+		"have passed since it was last up: a link down longer is treated as retired (a dead or " +
+		"disused port) and its alert closes. A port that was never up " +
 		"(an unused access port) does not fire. The alert also closes when the device has not " +
 		"been walked for lookback_hours (default 24) or no longer reports the interface. " +
 		"Investigate the device's interface for a hardware fault, a cable or optic, or an upstream " +
 		"link failure."
 }
 func (r InterfaceOperStatusChange) DefaultParams() map[string]any {
-	return map[string]any{"debounce_seconds": r.DebounceSeconds, "lookback_hours": r.LookbackHours}
+	return map[string]any{
+		"debounce_seconds": r.DebounceSeconds,
+		"lookback_hours":   r.LookbackHours,
+		"max_down_days":    clampMaxDownDays(r.MaxDownDays),
+	}
 }
 
 func (r InterfaceOperStatusChange) Evaluate(ctx context.Context, conn driver.Conn) ([]Violation, error) {
@@ -98,8 +128,9 @@ func (r InterfaceOperStatusChange) Evaluate(ctx context.Context, conn driver.Con
 }
 
 // operStatusDownQuery is the rule's query. It binds lookback_hours and
-// the scope arguments (for the down_ifaces CTE), lookback_hours again
-// (for the walk history) and debounce_seconds.
+// the scope arguments (for the down_ifaces CTE), max_down_days (for
+// iface_last_up), lookback_hours again (for the walk history) and
+// debounce_seconds.
 //
 // down_ifaces is the interfaces down now that were up once. The current
 // state is each interface's newest row in device_snmp_interfaces_latest
@@ -108,7 +139,8 @@ func (r InterfaceOperStatusChange) Evaluate(ctx context.Context, conn driver.Con
 // interface missing from its device's newest walk is no longer reported
 // and is left out: every row of a walk carries the walk's polled_at, so
 // a_latest < a_walk says so. The INNER JOIN with iface_last_up drops
-// the interfaces never seen up.
+// the interfaces never seen up, and those last up more than
+// max_down_days ago (retired).
 //
 // a_down_since is the first walk after the last up walk, read from
 // device_snmp_interfaces for the keys in down_ifaces only
@@ -145,6 +177,7 @@ WITH down_ifaces AS (
         SELECT exporter, ifindex, max(last_up) AS a_last_up
         FROM iface_last_up
         GROUP BY exporter, ifindex
+        HAVING a_last_up >= now() - INTERVAL ? DAY
     ) AS u USING (exporter, ifindex)
 )
 SELECT
@@ -176,9 +209,10 @@ func (r InterfaceOperStatusChange) EvaluateScoped(ctx context.Context, conn driv
 		lookbackHours = 24
 	}
 	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
+	maxDownDays := clampMaxDownDays(paramInt(params, "max_down_days", r.MaxDownDays))
 	args := []any{uint64(lookbackHours)}
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(lookbackHours), uint64(debounce))
+	args = append(args, uint64(maxDownDays), uint64(lookbackHours), uint64(debounce))
 	rows, err := conn.Query(ctx, operStatusDownQuery(scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("interface_oper_status_change: %w", err)

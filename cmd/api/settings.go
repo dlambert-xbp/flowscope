@@ -747,10 +747,13 @@ func availableRules() any {
 		{
 			"rule_id":     "interface_oper_status_change",
 			"label":       "Interface oper-status change",
-			"description": "Fires (critical) while an admin-up interface is down or lowerLayerDown in its device's newest walk after some walk saw it up (within 90 days), once it has been down for debounce_seconds (counted from the first walk after its last up walk). Stays open, however long the link is down, until a walk sees it up or admin down; a port never up (an unused access port) does not fire. lookback_hours is how old the device's newest walk may be before its interfaces drop out.",
+			"description": "Fires (critical) while an admin-up interface is down or lowerLayerDown in its device's newest walk after a walk saw it up within the last max_down_days, once it has been down for debounce_seconds (counted from the first walk after its last up walk). Stays open until a walk sees it up or admin down, or until max_down_days have passed since it was last up (a link down longer is treated as retired); a port never up (an unused access port) does not fire. lookback_hours is how old the device's newest walk may be before its interfaces drop out.",
 			"params": []map[string]any{
 				{"name": "debounce_seconds", "kind": "int", "default": 60, "min": 10, "max": 3600},
 				{"name": "lookback_hours", "kind": "int", "default": 24, "min": 1, "max": 168},
+				// A link down longer than this since it was last up is treated as
+				// retired. The max is iface_last_up's TTL.
+				{"name": "max_down_days", "kind": "int", "default": 7, "min": 1, "max": 90},
 			},
 			"default_severity": "warning",
 		},

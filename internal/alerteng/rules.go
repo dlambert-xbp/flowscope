@@ -32,6 +32,7 @@ func DefaultRules() []Rule {
 		InterfaceOperStatusChange{
 			DebounceSeconds: 60,
 			LookbackHours:   24,
+			MaxDownDays:     defaultMaxDownDays,
 		},
 		InterfaceUtilizationHigh{
 			ThresholdPct:    80,

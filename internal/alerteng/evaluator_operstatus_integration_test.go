@@ -248,3 +248,72 @@ func TestEvaluator_InterfaceOperStatus_ScopeAndHidden(t *testing.T) {
 		t.Errorf("ifindex scope with no such interface: %s, want none", got)
 	}
 }
+
+// TestEvaluator_InterfaceOperStatus_MaxDownDays: a link last up longer
+// ago than max_down_days (default 7) is treated as retired and does not
+// fire; the parameter moves the line.
+func TestEvaluator_InterfaceOperStatus_MaxDownDays(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	h := integration.StartClickHouse(t, ctx)
+	t.Cleanup(h.Cleanup)
+	h.Truncate(ctx, t)
+
+	now := time.Now().UTC()
+	day := 24 * time.Hour
+	// Last up 3 days ago, down in every walk since.
+	insertOperHistory(ctx, t, h.Conn, "10.0.0.1", 1, []operWalk{
+		{at: now.Add(-3 * day), oper: "up"},
+		{at: now.Add(-3*day + 15*time.Minute), oper: "down"},
+		{at: now.Add(-12 * time.Hour), oper: "down"},
+		{at: now.Add(-1 * time.Minute), oper: "down"},
+	})
+	// Last up 10 days ago.
+	insertOperHistory(ctx, t, h.Conn, "10.0.0.2", 1, []operWalk{
+		{at: now.Add(-10 * day), oper: "up"},
+		{at: now.Add(-10*day + 15*time.Minute), oper: "down"},
+		{at: now.Add(-12 * time.Hour), oper: "down"},
+		{at: now.Add(-1 * time.Minute), oper: "down"},
+	})
+
+	rule := InterfaceOperStatusChange{DebounceSeconds: 60, LookbackHours: 24, MaxDownDays: 7}
+	violations, err := rule.Evaluate(ctx, h.Conn)
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if got, want := operKeys(violations), "10.0.0.1/1"; got != want {
+		t.Fatalf("default 7 days: violations = %s, want %s", got, want)
+	}
+
+	// A stored instance that predates the parameter has no
+	// max_down_days: the template's 7 applies.
+	violations, err = rule.EvaluateScoped(ctx, h.Conn, ScopeSelector{}, map[string]any{
+		"debounce_seconds": float64(60), "lookback_hours": float64(24),
+	})
+	if err != nil {
+		t.Fatalf("EvaluateScoped: %v", err)
+	}
+	if got, want := operKeys(violations), "10.0.0.1/1"; got != want {
+		t.Fatalf("absent max_down_days: violations = %s, want %s", got, want)
+	}
+
+	for _, c := range []struct {
+		days float64
+		want string
+	}{
+		{14, "10.0.0.1/1,10.0.0.2/1"},
+		{2, ""},
+		{0, "10.0.0.1/1"}, // 0 = the default
+	} {
+		violations, err = rule.EvaluateScoped(ctx, h.Conn, ScopeSelector{}, map[string]any{
+			"debounce_seconds": float64(60), "lookback_hours": float64(24), "max_down_days": c.days,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateScoped(max_down_days %v): %v", c.days, err)
+		}
+		if got := operKeys(violations); got != c.want {
+			t.Errorf("max_down_days %v: violations = %s, want %s", c.days, got, c.want)
+		}
+	}
+}
