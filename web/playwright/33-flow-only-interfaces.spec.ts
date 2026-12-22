@@ -94,6 +94,7 @@ async function stubAll(page: Page) {
           if_alias: '',
           window_seconds: 300,
           source: row?.source ?? 'counters',
+          step_seconds: row?.source === 'flows' ? 60 : 0,
           points: [
             { ts: '2026-12-17T10:12:00Z', in_bps: 8_000_000, out_bps: 2_000_000 },
             { ts: '2026-12-17T10:13:00Z', in_bps: 16_000_000, out_bps: 4_000_000 },
@@ -176,6 +177,6 @@ test('a device with counters is still labelled as counters', async ({ page }) =>
   await expect(page.getByTestId('device-ifaces-source')).toHaveText('SOURCE · COUNTERS')
   await expect(page.getByTestId('device-ifaces-flows-note')).toHaveCount(0)
   await rows.nth(0).getByTestId('device-iface-chart').click()
-  await expect(page.getByTestId('iface-chart-source')).toHaveText('SOURCE · COUNTERS · 1s SAMPLE')
+  await expect(page.getByTestId('iface-chart-source')).toHaveText('SOURCE · COUNTERS · PER SAMPLE')
   expectNoErrors(errors)
 })

@@ -50,6 +50,13 @@ export type InterfaceRow = {
   source: string
 }
 
+// IFACE_PEAK_TITLE explains the "peak" columns of an interface list: a
+// counter row's rates are averages over about a minute (the per-minute
+// counter rollup), not single sample steps; a flow row's over one flow
+// bucket.
+export const IFACE_PEAK_TITLE =
+  'highest rate in the range: from counters, the highest average over about a minute; from flow records, the busiest flow bucket'
+
 export type InterfaceTimeseriesPoint = {
   ts: string
   in_bps: number
@@ -64,6 +71,10 @@ export type InterfaceTimeseries = {
   if_alias: string
   window_seconds: number
   source: string
+  // What one point averages over: 0 = one counter-sample step (ranges up
+  // to an hour), 60 = about a minute from the counter rollup (longer
+  // ranges); the flow bucket when source is "flows".
+  step_seconds: number
   points: InterfaceTimeseriesPoint[]
 }
 

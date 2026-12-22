@@ -1727,7 +1727,7 @@ paths:
       operationId: listInterfaces
       tags: [interfaces]
       summary: "Interfaces with traffic in the range, ranked by peak rate."
-      description: "An exporter that sent counter samples in the range is listed from them. One that sent none (NetFlow, IPFIX) is listed from its flow records, an estimate, and those rows say source flows. Across all exporters the list is capped at 50 rows and total says how many there are; with exporter, all of its interfaces are returned."
+      description: "An exporter that sent counter samples in the range is listed from them. One that sent none (NetFlow, IPFIX) is listed from its flow records, an estimate, and those rows say source flows. Counter rates are read from the per-minute counter rollup: peak is the highest average over about a minute, latest the average over the newest such span, and every minute that overlaps the range counts whole. Across all exporters the list is capped at 50 rows and total says how many there are; with exporter, all of its interfaces are returned."
       x-flowscope-scope: read
       parameters:
         - $ref: "#/components/parameters/Window"
@@ -1777,7 +1777,8 @@ paths:
     get:
       operationId: getInterfaceTimeseries
       tags: [interfaces]
-      summary: "In/out bits per second of one interface, from successive counter samples."
+      summary: "In/out bits per second of one interface, from its counter samples."
+      description: "Up to an hour of range, one point per counter-sample step. Over longer ranges, one point per minute from the per-minute counter rollup, each the average over about a minute (step_seconds 60). With no counter samples in the range, estimated from flow records (source flows)."
       x-flowscope-scope: read
       parameters:
         - $ref: "#/components/parameters/ExporterPath"
@@ -5308,7 +5309,7 @@ components:
     InterfaceTimeseries:
       type: object
       x-go-type: internal/store.InterfaceTimeseries
-      required: [exporter, sys_name, ifindex, if_descr, if_alias, window_seconds, source, points]
+      required: [exporter, sys_name, ifindex, if_descr, if_alias, window_seconds, source, step_seconds, points]
       properties:
         exporter:
           type: string
@@ -5324,6 +5325,9 @@ components:
           type: integer
         source:
           type: string
+        step_seconds:
+          type: integer
+          description: "What one point averages over. 0: one counter-sample step (ranges up to an hour). 60: about a minute, from the per-minute counter rollup (longer ranges). With source flows, the flow bucket."
         points:
           type: array
           items:

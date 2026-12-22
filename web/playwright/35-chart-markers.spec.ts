@@ -178,6 +178,7 @@ async function stubAll(page: Page, opts: { alertsFail?: boolean } = {}): Promise
           if_alias: '',
           window_seconds: 3600,
           source: 'counters',
+          step_seconds: 0,
           points,
         },
       })
@@ -535,7 +536,7 @@ test('a lookup that fails leaves the chart and says events are unavailable', asy
   await expect(unavailable).toHaveText('anomalies unavailable')
   await expect(page.getByTestId('chart-events-count')).toHaveText('1 alert in this window')
   await expect(page.getByTestId('timeseries-chart')).toHaveAttribute('data-plot-theme', /.+/)
-  await expect(page.getByTestId('iface-chart-source')).toHaveText('SOURCE · COUNTERS · 1s SAMPLE')
+  await expect(page.getByTestId('iface-chart-source')).toHaveText('SOURCE · COUNTERS · PER SAMPLE')
   await expect(markers(page)).toHaveCount(1)
 })
 

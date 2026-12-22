@@ -28,6 +28,12 @@
 // Waiting for that rewrite inside the ALTER, the default, outlasted the
 // client's read timeout on a 19 GiB flows table and failed init.
 //
+// Counter rollup backfill: after retention, init copies the counter
+// samples stored before migration 000035 into iface_counter_rollup_1m
+// (store.BackfillCounterRollup), once; later runs find it recorded and
+// skip it. On an install with weeks of samples this first run takes
+// longer than the others (one statement per day and exporter).
+//
 // Audit: when the desired retention differs from the current TTL, an
 // audit_events row is written so operators can see "we shifted flow
 // retention from 30d to 7d at 14:02 UTC".
@@ -92,6 +98,20 @@ func run() error {
 	if err := applyRetention(ctx, conn); err != nil {
 		return fmt.Errorf("retention: %w", err)
 	}
+
+	// Copy the counter samples stored before migration 000035 into its
+	// per-minute rollup, which the interface list and long interface
+	// charts read, one statement per day and exporter. A no-op once done; a run
+	// stopped part way resumes after the last whole day it copied.
+	// The new api must not serve before this has finished: it reads the
+	// rollup, and history not yet copied would read as no traffic.
+	start := time.Now()
+	if err := store.BackfillCounterRollup(ctx, conn, func(day time.Time, left int) {
+		slog.Info("counter rollup backfill: day copied", "day", day.Format("2006-01-02"), "days_left", left)
+	}); err != nil {
+		return fmt.Errorf("counter rollup backfill: %w", err)
+	}
+	slog.Info("counter rollup backfill done", "took", time.Since(start).Round(time.Millisecond).String())
 	return nil
 }
 

@@ -1158,7 +1158,7 @@ func advancedFields() []AdvancedField {
 		},
 		{
 			Name: "Counter retention", Service: "store",
-			Description: "Days iface_counter_samples are kept.",
+			Description: "Days iface_counter_samples and their per-minute rollup (iface_counter_rollup_1m) are kept.",
 			Reload:      "restart", DefaultText: "30",
 		},
 		{

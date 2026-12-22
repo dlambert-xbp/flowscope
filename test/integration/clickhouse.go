@@ -169,6 +169,11 @@ func (h *ClickHouseHandle) Truncate(ctx context.Context, t testing.TB) {
 		// rows and count them, so a row left by another test would
 		// show up as a wrong page.
 		"device_logs",
+		// The per-minute counter rollup (000035), fed from
+		// iface_counter_samples by a materialized view; cleared with it
+		// so an interface can't outlive its samples in the interface
+		// list, the device interface count or a chart.
+		"iface_counter_rollup_1m",
 	}
 	for _, tbl := range tables {
 		// TRUNCATE on MergeTree is supported and synchronous.

@@ -32,6 +32,10 @@ type RetentionTarget struct {
 var RetentionTargets = []RetentionTarget{
 	{Table: "flows", TSColumn: "observed", SettingKey: "flow_retention_days", DefaultDays: 7},
 	{Table: "iface_counter_samples", TSColumn: "ts", SettingKey: "counter_retention_days", DefaultDays: 30},
+	// The per-minute rollup of the samples (000035) is kept as long as
+	// they are: the interface list and long charts read it, and a range
+	// the samples still cover must not come up empty there.
+	{Table: "iface_counter_rollup_1m", TSColumn: "bucket", SettingKey: "counter_retention_days", DefaultDays: 30},
 	// Device syslog. Short on purpose: it is event context beside the
 	// flows, not a log archive.
 	{Table: "device_logs", TSColumn: "received_at", SettingKey: "log_retention_days", DefaultDays: 14},

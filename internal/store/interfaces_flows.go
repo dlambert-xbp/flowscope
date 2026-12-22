@@ -148,8 +148,11 @@ func queryFlowInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, ex
 		exporterPredicate = " AND exporter = ?"
 		args = append(args, toIPv6(addr))
 	}
-	tsPred, tsArgs := tr.Predicate("ts")
-	args = append(args, tsArgs...)
+	// "Has counters in the range" is read from the rollup over the same
+	// whole minutes the counter half lists from, so an exporter is
+	// listed by one half or the other, never both or neither.
+	bucketPred, bucketArgs := rollupBucketPredicate(tr)
+	args = append(args, bucketArgs...)
 	cut := flowRateCut(tr, step)
 	args = append(args, cut, cut, cut, cut, cut)
 	limit := ""
@@ -171,7 +174,7 @@ buckets AS (
     WHERE `+obsPred+exporterPredicate+`
       AND t.1 != 0
       AND `+sqlNotHidden("")+`
-      AND exporter NOT IN (SELECT DISTINCT exporter FROM iface_counter_samples WHERE `+tsPred+`)
+      AND exporter NOT IN (SELECT DISTINCT exporter FROM `+counterRollupTable+` WHERE `+bucketPred+`)
     GROUP BY exporter, ifindex, bucket
 ),
 agg AS (

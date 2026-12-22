@@ -112,8 +112,10 @@ GROUP BY exporter, ifindex`
 // device from either source, for the interface count on the Devices
 // list and detail:
 //
-//   - interfaces with at least one counter sample in the range (tsPred
-//     is the range on ts; only sFlow exporters send these), and
+//   - interfaces with at least one counter sample in the range, read
+//     from the per-minute rollup (counter_rollup.go; tsPred is
+//     rollupBucketPredicate, the range widened to whole minutes, as the
+//     interface list reads it; only sFlow exporters send these), and
 //   - interfaces in the SNMP interface table: device_snmp_interfaces_latest,
 //     over the 7 days every reader of that table uses.
 //
@@ -129,7 +131,7 @@ GROUP BY exporter, ifindex`
 func sqlKnownInterfaces(tsPred, exporterPred string) string {
 	return `
     SELECT exporter, ifindex
-    FROM iface_counter_samples
+    FROM ` + counterRollupTable + `
     WHERE ` + tsPred + exporterPred + `
     UNION ALL
     SELECT exporter, ifindex
@@ -152,7 +154,10 @@ type Summary struct {
 
 // InterfaceRow is the row shape returned by /api/interfaces. It
 // summarises one (exporter, ifindex) pair over the requested window:
-// the most recent counter sample plus the trailing-window peak rate.
+// the newest rate and the highest rate in the window. From counters
+// (Source "counters") each is an average over about a minute, a span of
+// the per-minute rollup (counter_rollup.go); from flow records, over
+// one flow bucket (flowRateStep).
 type InterfaceRow struct {
 	Exporter      string    `json:"exporter"`
 	SysName       string    `json:"sys_name"` // populated when SNMP has walked the exporter
@@ -181,6 +186,11 @@ type InterfaceTimeseries struct {
 	IfAlias       string                  `json:"if_alias"`
 	WindowSeconds int                     `json:"window_seconds"`
 	Source        string                  `json:"source"`
+	// StepSeconds is what one point averages over: 0 when each point is
+	// one counter-sample step (ranges up to an hour), 60 when each is
+	// the ~1-minute span of the counter rollup (longer ranges), and the
+	// flow bucket when Source is "flows".
+	StepSeconds   int                     `json:"step_seconds"`
 	Points        []InterfaceTimeseriesPt `json:"points"`
 }
 
@@ -463,10 +473,17 @@ WHERE ` + pred + `
 
 // queryCounterInterfaces is the counter-sample half of QueryInterfaces
 // (interfaces_flows.go): the pairs that produced at least one counter
-// sample in the range, by most recent peak in_bps + out_bps. Rates come
-// from successive-sample diffs, as in QueryInterfaceTimeseries.
+// sample in the range, by peak in_bps + out_bps.
+//
+// It reads the per-minute rollup (counter_rollup.go), not the samples,
+// so its cost grows with interfaces x minutes, not with samples. Every
+// minute that overlaps the range counts whole (rollupBucketPredicate).
+// Rates are those of the rollup's spans: peak is the highest span rate,
+// about a 1-minute average, and latest is the rate of the newest span,
+// the one ending at the interface's newest sample. An interface whose
+// only sample in the range is one is listed with no rate.
 func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange, exporter string) (rows []InterfaceRow, total uint64, err error) {
-	tsPred, args := tr.Predicate("ts")
+	bucketPred, args := rollupBucketPredicate(tr)
 	exporterPredicate := ""
 	if exporter != "" {
 		addr, err := netip.ParseAddr(exporter)
@@ -482,30 +499,18 @@ func queryCounterInterfaces(ctx context.Context, conn driver.Conn, tr TimeRange,
 	}
 	q := `
 WITH
-diffed AS (
-    SELECT
-        ts,
-        exporter,
-        ifindex,
-        toFloat64(in_octets - lagInFrame(in_octets) OVER w) AS d_in,
-        toFloat64(out_octets - lagInFrame(out_octets) OVER w) AS d_out,
-        date_diff('millisecond', lagInFrame(ts) OVER w, ts) AS dt_ms
-    FROM iface_counter_samples
-    WHERE ` + tsPred + exporterPredicate + `
-      AND ` + sqlNotHidden("") + `
-    WINDOW w AS (PARTITION BY exporter, ifindex ORDER BY ts)
-),
+spans AS (` + counterSpansSQL(bucketPred+exporterPredicate+`
+      AND `+sqlNotHidden("")) + `),
 agg AS (
     SELECT
         exporter,
         ifindex,
-        max(ts) AS last_seen,
-        toUInt64(argMax(if(d_in >= 0 AND dt_ms > 0, d_in * 8000 / dt_ms, 0), ts))  AS in_latest,
-        toUInt64(argMax(if(d_out >= 0 AND dt_ms > 0, d_out * 8000 / dt_ms, 0), ts)) AS out_latest,
-        toUInt64(max(if(d_in >= 0 AND dt_ms > 0, d_in * 8000 / dt_ms, 0)))  AS in_peak,
-        toUInt64(max(if(d_out >= 0 AND dt_ms > 0, d_out * 8000 / dt_ms, 0))) AS out_peak
-    FROM diffed
-    WHERE dt_ms > 0
+        max(l_ts) AS last_seen,
+        toUInt64(argMaxIf(in_bps, bucket, dt_ms > 0))  AS in_latest,
+        toUInt64(argMaxIf(out_bps, bucket, dt_ms > 0)) AS out_latest,
+        toUInt64(maxIf(in_bps, dt_ms > 0))  AS in_peak,
+        toUInt64(maxIf(out_bps, dt_ms > 0)) AS out_peak
+    FROM spans
     GROUP BY exporter, ifindex
 ),
 inv AS (` + sqlLatestInventory + `),
@@ -576,34 +581,62 @@ WHERE last_seen >= now64(3, 'UTC') - toIntervalMillisecond(?)
 	return n, nil
 }
 
-// QueryInterfaceTimeseries returns successive-sample bytes/sec rates
-// for one (exporter, ifindex) over the trailing window. Counter
-// samples carry ABSOLUTE octets; rate-per-second comes from differing
-// adjacent samples and dividing by the inter-sample interval.
-// Negative diffs (counter rollover, device reboot) are clamped to
-// zero.
+// QueryInterfaceTimeseries returns one interface's in/out bits per
+// second over the range, from its counter samples. Counter samples
+// carry ABSOLUTE octets; a rate is the difference of two samples over
+// the time between them. A counter that went back (rollover, device
+// reboot) reads as 0.
+//
+// Up to counterSeriesRawMaxSeconds of range, there is a point per
+// sample step (StepSeconds 0), read from the samples. Over longer
+// ranges there is a point per minute, the rollup's spans
+// (counter_rollup.go), each an average over about a minute
+// (StepSeconds 60), so a day is 1 440 points rather than 43 200 and a
+// week of range does not read a week of samples.
+//
+// With no counter samples in the range, the points are estimated from
+// flow records (Source "flows", StepSeconds the flow bucket).
 func QueryInterfaceTimeseries(ctx context.Context, conn driver.Conn, exporter netip.Addr, ifindex uint32, tr TimeRange) (*InterfaceTimeseries, error) {
-	tsPred, tsArgs := tr.Predicate("ts")
-	q := `
+	var (
+		q    string
+		args []any
+		step int
+	)
+	if tr.Seconds() > counterSeriesRawMaxSeconds {
+		bucketPred, bucketArgs := rollupBucketPredicate(tr)
+		step = int(counterRollupStep.Seconds())
+		q = `
+SELECT l_ts AS ts, toUInt64(in_bps), toUInt64(out_bps), dt_ms > 0 AS valid
+FROM (` + counterSpansSQL(bucketPred+" AND exporter = ? AND ifindex = ?") + `)
+ORDER BY ts`
+		args = append(append(args, bucketArgs...), toIPv6(exporter), ifindex)
+	} else {
+		// The first sample in the range has no sample before it: no point.
+		// (lagInFrame gives it the epoch and 0, which read as a small,
+		// false rate.)
+		tsPred, tsArgs := tr.Predicate("ts")
+		q = `
 WITH diffed AS (
     SELECT
         ts,
+        row_number() OVER w AS rn,
         toFloat64(in_octets - lagInFrame(in_octets) OVER w) AS d_in,
         toFloat64(out_octets - lagInFrame(out_octets) OVER w) AS d_out,
         date_diff('millisecond', lagInFrame(ts) OVER w, ts) AS dt_ms
     FROM iface_counter_samples
     WHERE exporter = ? AND ifindex = ?
       AND ` + tsPred + `
-    WINDOW w AS (ORDER BY ts)
+    WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
 )
 SELECT
     ts,
     toUInt64(if(d_in  >= 0 AND dt_ms > 0, d_in  * 8000 / dt_ms, 0)) AS in_bps,
-    toUInt64(if(d_out >= 0 AND dt_ms > 0, d_out * 8000 / dt_ms, 0)) AS out_bps
+    toUInt64(if(d_out >= 0 AND dt_ms > 0, d_out * 8000 / dt_ms, 0)) AS out_bps,
+    rn > 1 AND dt_ms > 0 AS valid
 FROM diffed
-WHERE dt_ms > 0
 ORDER BY ts`
-	args := append([]any{toIPv6(exporter), ifindex}, tsArgs...)
+		args = append([]any{toIPv6(exporter), ifindex}, tsArgs...)
+	}
 	rows, err := conn.Query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: query interface timeseries: %w", err)
@@ -614,19 +647,29 @@ ORDER BY ts`
 		IfIndex:       ifindex,
 		WindowSeconds: int(tr.Seconds()),
 		Source:        "counters",
+		StepSeconds:   step,
 		Points:        make([]InterfaceTimeseriesPt, 0, 64),
 	}
+	// A row with valid 0 is a sample (or minute) with nothing before it
+	// in the range: no rate, but the interface has counter samples here.
+	hasCounters := false
 	for rows.Next() {
-		var p InterfaceTimeseriesPt
-		if err := rows.Scan(&p.Ts, &p.InBps, &p.OutBps); err != nil {
+		var (
+			p     InterfaceTimeseriesPt
+			valid uint8
+		)
+		if err := rows.Scan(&p.Ts, &p.InBps, &p.OutBps, &valid); err != nil {
 			return nil, fmt.Errorf("store: scan ts point: %w", err)
 		}
-		out.Points = append(out.Points, p)
+		hasCounters = true
+		if valid == 1 {
+			out.Points = append(out.Points, p)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(out.Points) == 0 {
+	if !hasCounters {
 		// No counter samples for this interface in the range: estimate
 		// from flow records and say so.
 		pts, err := queryFlowInterfaceTimeseries(ctx, conn, exporter, ifindex, tr)
@@ -636,6 +679,7 @@ ORDER BY ts`
 		if len(pts) > 0 {
 			out.Points = pts
 			out.Source = "flows"
+			out.StepSeconds = flowRateStep(tr)
 		}
 	}
 
@@ -735,7 +779,7 @@ func ServerNow(ctx context.Context, conn driver.Conn) (time.Time, error) {
 // ignored senders; and, in approval mode, senders still pending.
 func QueryDevices(ctx context.Context, conn driver.Conn, tr TimeRange) ([]Device, error) {
 	obsPred, obsArgs := tr.Predicate("observed")
-	tsPred, tsArgs := tr.Predicate("ts")
+	tsPred, tsArgs := rollupBucketPredicate(tr)
 	q := `
 WITH
   inv AS (
@@ -947,7 +991,7 @@ GROUP BY exporter`
 	// The count always answers one row (zero when neither source knows
 	// the device), so an error here is a failed query, not a device
 	// without interfaces.
-	tsPred, tsArgs := tr.Predicate("ts")
+	tsPred, tsArgs := rollupBucketPredicate(tr)
 	qi := `SELECT uniqExact(ifindex) FROM (` + sqlKnownInterfaces(tsPred, " AND exporter = ?") + `)`
 	ifaceArgs := append([]any{}, tsArgs...)
 	ifaceArgs = append(ifaceArgs, expIP, expIP)
