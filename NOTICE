@@ -1,0 +1,11 @@
+FlowScope
+Copyright 2026 The FlowScope Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes data from the IANA Service Name and Transport
+Protocol Port Number Registry (internal/services/data/iana-ports.csv),
+https://www.iana.org/assignments/service-names-port-numbers/.
+
+Third-party Go modules and npm packages keep their own licenses; see
+go.mod and web/package.json for the list.
