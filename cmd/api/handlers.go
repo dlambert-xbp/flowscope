@@ -22,6 +22,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/notifier"
 	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/rdns"
+	"github.com/dlambert-xbp/flowscope/internal/ringtail"
 	"github.com/dlambert-xbp/flowscope/internal/snmpx"
 	"github.com/dlambert-xbp/flowscope/internal/store"
 	"github.com/dlambert-xbp/flowscope/internal/stream"
@@ -71,6 +72,10 @@ type handlers struct {
 	// streamHub serves WS /api/stream. nil only in tests that build
 	// handlers without it; the route then answers 503.
 	streamHub *stream.Hub
+	// ringTail answers the live tail (/api/flows/recent and the "flows"
+	// stream) from ingest's hot rings. nil: ClickHouse only (tests, and
+	// FLOWSCOPE_INGEST_RING_URLS=off).
+	ringTail *ringtail.Tail
 	// retentionMu serialises applying a saved retention setting to its
 	// tables (settings_retention.go): the read of the stored value and
 	// the ALTERs run under it, so the TTL ends at the value saved last.
@@ -339,7 +344,8 @@ func (h *handlers) flowsList(w http.ResponseWriter, r *http.Request) {
 }
 
 // recentFlows returns the most recent flows, newest first. Powers the
-// Flows tab's live tail.
+// Flows tab's live tail, polled and as the "flows" stream of
+// WS /api/stream (which calls this handler).
 //
 //	GET /api/flows/recent?limit=100
 //	     &exporter=...&src_addr=...&dst_addr=...&src_port=...&dst_port=...&proto=...
@@ -352,9 +358,26 @@ func (h *handlers) flowsList(w http.ResponseWriter, r *http.Request) {
 // No time range is taken: the search is always the trailing
 // store.RecentFlowsWindowSeconds, reported as window_seconds. A narrow
 // filter can therefore return fewer than limit rows.
+//
+// The rows come from ingest's hot rings when they are configured
+// (h.ringTail, FLOWSCOPE_INGEST_RING_URLS), so a flow shows within a
+// second of its datagram instead of after the batch flush; from the
+// ClickHouse query otherwise, or when the rings cannot answer
+// (counted in flowscope_api_stream_ring_fallback_total). "source" says
+// which: "ring" or "clickhouse". Either way hidden senders are left
+// out.
 func (h *handlers) recentFlows(w http.ResponseWriter, r *http.Request) {
 	limit := parseInt(r.URL.Query().Get("limit"), 100)
-	flows, err := store.QueryRecentFlows(r.Context(), h.conn, limit, parseFilter(r))
+	var (
+		flows  []store.RecentFlow
+		source = ringtail.SourceClickHouse
+		err    error
+	)
+	if h.ringTail.Enabled() {
+		flows, source, err = h.ringTail.Recent(r.Context(), parseFilter(r), limit)
+	} else {
+		flows, err = store.QueryRecentFlows(r.Context(), h.conn, limit, parseFilter(r))
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -362,52 +385,20 @@ func (h *handlers) recentFlows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"count":          len(flows),
 		"flows":          flows,
+		"source":         source,
 		"window_seconds": store.RecentFlowsWindowSeconds,
 	})
 }
 
 // parseFilter pulls the supported filter query parameters off a
-// request and returns a store.FlowFilter. Unknown params are ignored;
-// invalid IPs and ports are also ignored (silently dropped) so a
+// request and returns a store.FlowFilter (store.ParseFlowFilter, which
+// the hot ring's /ring/flows reads too). Unknown params are ignored;
+// invalid ports and numbers are also ignored (silently dropped) so a
 // half-typed URL doesn't break the dashboard. The store's
 // where-builders (buildWhere, filterTerms) validate IPs at query time
 // and report parse errors, which the handlers answer with a 400.
 func parseFilter(r *http.Request) store.FlowFilter {
-	q := r.URL.Query()
-	return store.FlowFilter{
-		Exporter:      q.Get("exporter"),
-		SrcAddr:       q.Get("src_addr"),
-		DstAddr:       q.Get("dst_addr"),
-		SrcPort:       parseUint16(q.Get("src_port")),
-		DstPort:       parseUint16(q.Get("dst_port")),
-		Proto:         parseUint16(q.Get("proto")),
-		InputIfIndex:  parseUint32(q.Get("input_ifindex")),
-		OutputIfIndex: parseUint32(q.Get("output_ifindex")),
-		SrcAS:         parseUint32(q.Get("src_as")),
-		DstAS:         parseUint32(q.Get("dst_as")),
-	}
-}
-
-func parseUint32(s string) uint32 {
-	if s == "" {
-		return 0
-	}
-	n, err := strconv.ParseUint(s, 10, 32)
-	if err != nil {
-		return 0
-	}
-	return uint32(n)
-}
-
-func parseUint16(s string) uint16 {
-	if s == "" {
-		return 0
-	}
-	n, err := strconv.ParseUint(s, 10, 16)
-	if err != nil {
-		return 0
-	}
-	return uint16(n)
+	return store.ParseFlowFilter(r.URL.Query())
 }
 
 // topTalkers / topServices / topProtocols / topConversations all

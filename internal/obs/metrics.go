@@ -122,6 +122,24 @@ var (
 		},
 		[]string{"stream"},
 	)
+
+	// StreamRingFallback counts live-tail answers (/api/flows/recent,
+	// and so the "flows" stream) that came from the ClickHouse query
+	// instead of ingest's hot rings, by reason: unreachable (an ingest
+	// ring could not be resolved or fetched), gap (a ring had already
+	// overwritten flows the tail had not seen, or an ingest replica
+	// restarted or appeared, and the ring alone could not fill the
+	// tail), directory (the hidden-sender set could not be read),
+	// capacity (too many distinct filters live at once). The first
+	// answer for a filter reads ClickHouse too (older rows than the
+	// rings hold); that is not a fallback and is not counted.
+	StreamRingFallback = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_api_stream_ring_fallback_total",
+			Help: "Live-tail answers read from ClickHouse instead of ingest's hot rings, by reason.",
+		},
+		[]string{"reason"},
+	)
 )
 
 // Listener / receiver metrics.

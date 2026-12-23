@@ -105,6 +105,8 @@ func run() error {
 	// ignored. "off" disables it.
 	ipfixAddr := envOr("FLOWSCOPE_IPFIX_ADDR", ":4739")
 	metricsAddr := envOr("FLOWSCOPE_METRICS_ADDR", ":9100")
+	// The hot ring, for the api's live tail (ringserver.go). "off" disables.
+	ringAddr := envOr("FLOWSCOPE_RING_ADDR", defaultRingAddr)
 	chDSN := envOr("FLOWSCOPE_CLICKHOUSE_DSN", "")
 	rcvBuf, err := envInt("FLOWSCOPE_UDP_RCVBUF_BYTES", defaultUDPRcvBuf)
 	if err != nil {
@@ -306,6 +308,15 @@ func run() error {
 			fail("metrics server", err)
 		}
 	}()
+	if ringAddr != listenerOff {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := serveRing(ctx, ringAddr, ring); err != nil {
+				fail("ring server", err)
+			}
+		}()
+	}
 	go ringSizeReporter(ctx, ring)
 	go udpStats.run(ctx, udpStatsInterval)
 	if chConn != nil {
@@ -319,6 +330,7 @@ func run() error {
 		"syslog", syslogAddr,
 		"syslog_rate_per_sender", syslogRate,
 		"metrics", metricsAddr,
+		"ring", ringAddr,
 		"udp_rcvbuf_bytes", rcvBuf,
 		"ring_capacity", ringCapacity,
 		"clickhouse", chDSN != "",

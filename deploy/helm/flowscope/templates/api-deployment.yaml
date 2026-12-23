@@ -49,6 +49,10 @@ spec:
             # so a non-default release name still resolves.
             - name: FLOWSCOPE_INGEST_HEALTH_URL
               value: "http://{{ include "flowscope.fullname" . }}-ingest-metrics:9100/health/ingest"
+            # The live tail reads every ingest replica's hot ring: the
+            # headless -ingest-ring Service resolves to each ready pod.
+            - name: FLOWSCOPE_INGEST_RING_URLS
+              value: "dns+http://{{ include "flowscope.fullname" . }}-ingest-ring:9110/ring/flows"
             {{- include "flowscope.snmpKeyEnv" . | nindent 12 }}
             # Auth gate: "required" (chart default) makes the api
             # refuse to start with no credential source; see

@@ -48,6 +48,12 @@ spec:
             - name: metrics
               containerPort: 9100
               protocol: TCP
+            # The hot ring, read by the api's live tail through the
+            # headless -ingest-ring Service below. Flow rows: not on
+            # the metrics port, which Prometheus may scrape from outside.
+            - name: ring
+              containerPort: 9110
+              protocol: TCP
           env:
             - name: FLOWSCOPE_CLICKHOUSE_DSN
               value: {{ .Values.global.clickhouseDSN | quote }}
@@ -61,6 +67,8 @@ spec:
               value: ":{{ .Values.ingest.service.sflowPort }}"
             - name: FLOWSCOPE_IPFIX_ADDR
               value: ":{{ .Values.ingest.service.ipfixPort }}"
+            - name: FLOWSCOPE_RING_ADDR
+              value: ":9110"
             # Device syslog listens on its container port, not on the
             # Service port devices send to (see ingest.syslog in values).
             {{- if .Values.ingest.syslog.enabled }}
@@ -162,6 +170,29 @@ spec:
     - name: metrics
       port: 9100
       targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "flowscope.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+---
+# Headless: its DNS name resolves to every ready ingest pod, so the api
+# reads each replica's hot ring (FLOWSCOPE_INGEST_RING_URLS with a
+# dns+http:// entry) and merges them. A ClusterIP Service would hand
+# each request to one replica at random. Cluster-internal only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "flowscope.fullname" . }}-ingest-ring
+  labels:
+    {{- include "flowscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingest
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - name: ring
+      port: 9110
+      targetPort: ring
       protocol: TCP
   selector:
     {{- include "flowscope.selectorLabels" . | nindent 4 }}

@@ -7,15 +7,21 @@ import "sync"
 // overwrites the oldest entry when the buffer is full; Snapshot returns
 // a stable copy of the contents in oldest-first order.
 //
-// Ring is safe for concurrent Push and Snapshot. Lock contention is
-// negligible relative to the cost of a syscall — the parser pool can
+// Every pushed flow has a sequence number: the number of flows pushed
+// before it since the ring was made (the first is 0). Pushed() is the
+// next one to be given. Since reads the flows from a sequence number
+// on, which is how a reader that polls (ingest's /ring/flows, read by
+// the api's live tail) asks only for what it has not seen, and learns
+// when what it had not seen has already been overwritten.
+//
+// Ring is safe for concurrent Push, Snapshot and Since. Lock contention
+// is negligible relative to the cost of a syscall — the parser pool can
 // drive multiple goroutines into Push without serializing.
 type Ring struct {
-	mu   sync.RWMutex // guards buf, head, full
-	buf  []Flow
-	head int
-	full bool
-	cap  int
+	mu    sync.RWMutex // guards buf, total
+	buf   []Flow
+	total uint64 // flows pushed so far; the next one goes in buf[total % cap]
+	cap   int
 }
 
 // NewRing returns a Ring of the given capacity. Capacity must be > 0.
@@ -37,12 +43,8 @@ func (r *Ring) Cap() int { return r.cap }
 // is best-effort by design.
 func (r *Ring) Push(f Flow) {
 	r.mu.Lock()
-	r.buf[r.head] = f
-	r.head++
-	if r.head == r.cap {
-		r.head = 0
-		r.full = true
-	}
+	r.buf[r.total%uint64(r.cap)] = f
+	r.total++
 	r.mu.Unlock()
 }
 
@@ -50,10 +52,22 @@ func (r *Ring) Push(f Flow) {
 func (r *Ring) Len() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if r.full {
-		return r.cap
+	return r.lenLocked()
+}
+
+func (r *Ring) lenLocked() int {
+	if r.total < uint64(r.cap) {
+		return int(r.total)
 	}
-	return r.head
+	return r.cap
+}
+
+// Pushed returns the number of flows pushed since the ring was made,
+// which is the sequence number the next Push will be given.
+func (r *Ring) Pushed() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.total
 }
 
 // Snapshot returns a copy of all currently-held records, oldest first.
@@ -62,13 +76,68 @@ func (r *Ring) Len() int {
 func (r *Ring) Snapshot() []Flow {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if !r.full {
-		out := make([]Flow, r.head)
-		copy(out, r.buf[:r.head])
+	n := r.lenLocked()
+	out := make([]Flow, n)
+	if n < r.cap {
+		copy(out, r.buf[:n])
 		return out
 	}
-	out := make([]Flow, r.cap)
-	copy(out, r.buf[r.head:])
-	copy(out[r.cap-r.head:], r.buf[:r.head])
+	head := int(r.total % uint64(r.cap))
+	copy(out, r.buf[head:])
+	copy(out[r.cap-head:], r.buf[:head])
 	return out
+}
+
+// SinceResult is what Since read.
+type SinceResult struct {
+	// Flows are the matching flows, newest first (highest sequence
+	// number first). Copies: safe to retain.
+	Flows []Flow
+	// Next is the cursor to pass to the following call: the sequence
+	// number the next Push will be given.
+	Next uint64
+	// Gap is true when cursor named flows the ring no longer holds
+	// (overwritten, or a cursor from the future, which is a cursor from
+	// another ring): flows were missed between the caller's last read
+	// and the oldest flow held, which is where this read started.
+	Gap bool
+	// Truncated is true when more than limit flows matched: Flows holds
+	// the newest limit of them and the older ones were skipped.
+	Truncated bool
+}
+
+// Since returns the flows with a sequence number of cursor or more
+// that match (nil matches every flow), newest first and at most limit
+// of them (limit <= 0 reads no flows: only Next and Gap). It runs under
+// the read lock and looks at no more than Cap entries, from the newest
+// back to cursor or to the oldest held, whichever is newer; it stops
+// early once limit flows matched. match runs under that lock, so it
+// must be cheap and must not call back into the ring.
+func (r *Ring) Since(cursor uint64, limit int, match func(*Flow) bool) SinceResult {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	res := SinceResult{Next: r.total}
+	oldest := r.total - uint64(r.lenLocked())
+	start := cursor
+	if cursor < oldest || cursor > r.total {
+		res.Gap = true
+		start = oldest
+	}
+	if limit <= 0 {
+		return res
+	}
+	c := uint64(r.cap)
+	for seq := r.total; seq > start; {
+		seq--
+		f := &r.buf[seq%c]
+		if match != nil && !match(f) {
+			continue
+		}
+		if len(res.Flows) == limit {
+			res.Truncated = true
+			break
+		}
+		res.Flows = append(res.Flows, *f)
+	}
+	return res
 }

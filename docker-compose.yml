@@ -92,6 +92,9 @@ services:
     environment:
       FLOWSCOPE_NETFLOW_ADDR: ":2055"
       FLOWSCOPE_SYSLOG_ADDR: ":5514"   # "off" disables the syslog listener
+      # The hot ring the api's live tail reads (GET /ring/flows). Not
+      # published on the host, unlike 9100: it serves flow rows.
+      FLOWSCOPE_RING_ADDR: ":9110"
       FLOWSCOPE_CLICKHOUSE_DSN: "clickhouse://flowscope:flowscope@clickhouse:9000/flowscope"
       FLOWSCOPE_LOG_LEVEL: "info"
     mem_limit: 1g
@@ -201,6 +204,9 @@ services:
       # it here makes the convention explicit for operators editing
       # the compose file.
       FLOWSCOPE_INGEST_HEALTH_URL: "http://flowscope-ingest:9100/health/ingest"
+      # The live tail reads ingest's hot ring (sub-second) and falls
+      # back to ClickHouse when it cannot. "off" = ClickHouse only.
+      FLOWSCOPE_INGEST_RING_URLS: "http://flowscope-ingest:9110/ring/flows"
       FLOWSCOPE_LOG_LEVEL: "info"
     secrets:
       - snmp_master
