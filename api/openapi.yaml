@@ -2104,6 +2104,28 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+  /api/settings/retention:
+    get:
+      operationId: getRetentionState
+      tags: [settings]
+      summary: "Each retention setting, and for every table it drives the TTL in force, whether a TTL rewrite is running, and the table's size and oldest data."
+      description: "Read from app_settings and ClickHouse's system tables (tables, parts, mutations); no table data is read. A table whose ttl_days differs from its setting's days did not get the setting applied (the PUT said so); saving the setting again retries."
+      x-flowscope-scope: read
+      responses:
+        "200":
+          description: Retention state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetentionState"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /api/settings/alert-rules:
     get:
       operationId: listAlertRuleSettings
@@ -2382,15 +2404,17 @@ paths:
               required: [value]
               properties:
                 value:
-                  description: "Any JSON value. new_devices takes \"auto\" or \"approval\"; temperature_unit takes \"F\" or \"C\"."
+                  description: "Any JSON value. new_devices takes \"auto\" or \"approval\"; temperature_unit takes \"F\" or \"C\"; flow_retention_days, counter_retention_days and log_retention_days take a whole number of days from 1 to 3650 (a JSON number)."
+      description: "Saving a retention setting also sets the TTL of the tables it drives, before answering: an ALTER that changes the TTL expression only, then, when the TTL changed, MATERIALIZE TTL queued without waiting. No data is rewritten inside the request; GET /api/settings/retention shows the rewrite while it runs. The statements are bounded at 20 s. If a table's TTL could not be set the answer is 500 with the setting still saved, failed naming each table (counted in flowscope_retention_apply_failures_total{table}); saving again retries."
       responses:
         "200":
-          description: The saved setting. For new_devices the second form is returned.
+          description: The saved setting. For new_devices the second form is returned, for a retention setting the third.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/AppSettingValue"
+                  - $ref: "#/components/schemas/RetentionSaved"
                   - type: object
                     required: [name, value, added]
                     properties:
@@ -2409,7 +2433,13 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: "The api failed. For a retention setting that was saved but whose TTL could not be set on every table, the body is RetentionSaved with error and failed."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Error"
+                  - $ref: "#/components/schemas/RetentionSaved"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /api/settings/integrations/webhooks:
@@ -5135,6 +5165,117 @@ components:
         error:
           type: string
           description: What went wrong.
+    RetentionSaved:
+      type: object
+      required: [name, value, applied]
+      properties:
+        name:
+          type: string
+        value:
+          type: integer
+          description: The days stored.
+        applied:
+          type: array
+          description: The tables whose TTL was set.
+          items:
+            $ref: "#/components/schemas/RetentionApplied"
+        failed:
+          type: array
+          description: Present (with error) when a table's TTL could not be set.
+          items:
+            type: object
+            required: [table, error]
+            properties:
+              table:
+                type: string
+              error:
+                type: string
+        error:
+          type: string
+    RetentionApplied:
+      type: object
+      x-go-type: internal/store.RetentionApplied
+      required: [table, setting, days, before_days, before_known, rewriting]
+      properties:
+        table:
+          type: string
+        setting:
+          type: string
+        days:
+          type: integer
+        before_days:
+          type: integer
+          description: The TTL in force before, in days; 0 when before_known is false.
+        before_known:
+          type: boolean
+        rewriting:
+          type: boolean
+          description: The TTL changed and MATERIALIZE TTL was queued; existing data is brought to it in the background.
+    RetentionState:
+      type: object
+      x-go-type: internal/store.RetentionState
+      required: [settings, min_days, max_days, server_time]
+      properties:
+        settings:
+          type: array
+          items:
+            $ref: "#/components/schemas/RetentionSettingState"
+        min_days:
+          type: integer
+        max_days:
+          type: integer
+        server_time:
+          type: string
+          format: date-time
+          description: ClickHouse's clock when this was read; age oldest against it.
+    RetentionSettingState:
+      type: object
+      x-go-type: internal/store.RetentionSettingState
+      required: [setting, days, stored, default_days, tables]
+      properties:
+        setting:
+          type: string
+          enum: [flow_retention_days, counter_retention_days, log_retention_days]
+        days:
+          type: integer
+          description: The stored value, or default_days when none is stored (stored false).
+        stored:
+          type: boolean
+        default_days:
+          type: integer
+        tables:
+          type: array
+          items:
+            $ref: "#/components/schemas/RetentionTableState"
+    RetentionTableState:
+      type: object
+      x-go-type: internal/store.RetentionTableState
+      required: [table, ttl_days, ttl_known, applying, bytes_on_disk, rows]
+      properties:
+        table:
+          type: string
+        ttl_days:
+          type: integer
+          description: The TTL in force, in days; 0 when ttl_known is false.
+        ttl_known:
+          type: boolean
+          description: False when the table has no TTL of the shape FlowScope writes.
+        applying:
+          type: boolean
+          description: A MATERIALIZE TTL mutation on the table has not finished.
+        applying_fail_reason:
+          type: string
+          description: ClickHouse's latest_fail_reason for that mutation, when it has failed and is retrying.
+        bytes_on_disk:
+          type: integer
+          format: int64
+        rows:
+          type: integer
+          format: int64
+        oldest:
+          type: string
+          format: date-time
+          description: The earliest time in the table's active parts (up to a day earlier than the oldest row once the TTL has trimmed the oldest day); absent when the table is empty.
     ExporterHealthRow:
       type: object
       x-go-type: internal/store.ExporterHealthRow

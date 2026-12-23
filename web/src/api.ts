@@ -1041,6 +1041,43 @@ export type AppSettingValue = {
   updated_by?: string
 }
 
+// The retention settings. Saving one sets the TTL of the tables it
+// drives in the same request (GET /api/settings/retention shows them).
+export type RetentionSettingKey = 'flow_retention_days' | 'counter_retention_days' | 'log_retention_days'
+
+// RetentionTableState is one retention-driven table as ClickHouse has
+// it now (store.RetentionTableState).
+export type RetentionTableState = {
+  table: string
+  // The TTL in force; 0 when ttl_known is false.
+  ttl_days: number
+  ttl_known: boolean
+  // A MATERIALIZE TTL rewrite has not finished.
+  applying: boolean
+  applying_fail_reason?: string
+  bytes_on_disk: number
+  rows: number
+  // Earliest time in the table's parts; absent when it is empty.
+  oldest?: string
+}
+
+export type RetentionSettingState = {
+  setting: RetentionSettingKey
+  // The stored value, or default_days when none is stored.
+  days: number
+  stored: boolean
+  default_days: number
+  tables: RetentionTableState[]
+}
+
+export type RetentionState = {
+  settings: RetentionSettingState[]
+  min_days: number
+  max_days: number
+  // ClickHouse's clock: age `oldest` against it.
+  server_time: string
+}
+
 export type AlertRuleParamSpec = {
   name: string
   kind: 'int' | 'float' | 'string' | 'bool'
@@ -2139,6 +2176,20 @@ export const api = {
     getJSON<{ rows: AppSettingValue[] }>(`/api/settings/general`),
   putGeneralSetting: (name: string, value: unknown) =>
     settingsWrite(`/api/settings/general/${encodeURIComponent(name)}`, 'PUT', { value }),
+  getRetentionState: () => getJSON<RetentionState>(`/api/settings/retention`),
+  // putRetentionSetting saves a retention setting; the api sets the
+  // tables' TTL before answering. A 500 means the setting was saved but
+  // a table's TTL was not set: it rejects with the server's sentence
+  // naming the table.
+  putRetentionSetting: async (name: RetentionSettingKey, days: number): Promise<void> => {
+    const r = await apiFetch(`/api/settings/general/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: authHeaders(true),
+      body: JSON.stringify({ value: days }),
+      credentials: 'same-origin',
+    })
+    if (!r.ok) throw new HttpError(await errorMessage(r), r.status)
+  },
 
   /* --------------------- Allowlist --------------------- */
   listAllowlist: () =>

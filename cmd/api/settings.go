@@ -40,6 +40,13 @@ type settingsDeps struct {
 // request — losing an audit row is preferable to losing the
 // operator's mutation.
 func (h *handlers) recordAudit(r *http.Request, action audit.Action, resource, target string, before, after any) {
+	h.recordAuditCtx(r.Context(), r, action, resource, target, before, after)
+}
+
+// recordAuditCtx is recordAudit writing under ctx instead of the
+// request's context, for work that outlives the client's wait
+// (retention applied on a detached context).
+func (h *handlers) recordAuditCtx(ctx context.Context, r *http.Request, action audit.Action, resource, target string, before, after any) {
 	if h.settings.audit == nil {
 		return
 	}
@@ -48,7 +55,7 @@ func (h *handlers) recordAudit(r *http.Request, action audit.Action, resource, t
 	if actor == "" {
 		actor = "anonymous"
 	}
-	_ = h.settings.audit.Record(r.Context(), audit.Event{
+	_ = h.settings.audit.Record(ctx, audit.Event{
 		Actor:     actor,
 		Action:    action,
 		Resource:  resource,
@@ -337,11 +344,25 @@ func (h *handlers) putGeneralSetting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	retention := store.IsRetentionSetting(name)
+	if retention {
+		days, err := store.RetentionDays(body.Value)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, name+": "+err.Error())
+			return
+		}
+		// Stored as a JSON integer, whatever form the number came in.
+		v.Value = days
+	}
 	if err := h.settings.store.AppSettings.Set(r.Context(), v, h.actor(r)); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	h.recordAudit(r, audit.ActionUpdate, audit.ResourceAppSetting, name, before, v)
+	if retention {
+		h.applyRetentionSetting(w, r, v)
+		return
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -378,10 +399,8 @@ func (h *handlers) putNewDevicesMode(w http.ResponseWriter, r *http.Request, bef
 // defaults. Used by the SPA on boot to seed theme / time range
 // without each component re-fetching.
 //
-// Retention values are deliberately omitted — they take effect only
-// at init-container time via ALTER TABLE TTL, not at request time,
-// and surfacing them here would invite the misimpression that the
-// SPA can change them on the fly.
+// Retention values are omitted: Settings → General reads them, with
+// the TTL each table has now, from GET /api/settings/retention.
 //
 //	GET /api/config/effective
 func (h *handlers) effectiveConfig(w http.ResponseWriter, r *http.Request) {
@@ -1153,21 +1172,6 @@ func advancedFields() []AdvancedField {
 			Name: "FLOWSCOPE_SNMP_KEY", Service: "snmp + api", EnvVar: "FLOWSCOPE_SNMP_KEY",
 			Description: "Master key for v3 credential sealing. MUST stay constant — rotating invalidates every stored credential.",
 			Reload:      "restart",
-		},
-		{
-			Name: "Flow retention (warm)", Service: "store",
-			Description: "Days the flows table keeps records before TTL. Adjust via app_settings.flow_retention_days; restart required for the schema-level TTL change.",
-			Reload:      "restart", DefaultText: "30",
-		},
-		{
-			Name: "Counter retention", Service: "store",
-			Description: "Days iface_counter_samples and their per-minute rollup (iface_counter_rollup_1m) are kept.",
-			Reload:      "restart", DefaultText: "30",
-		},
-		{
-			Name: "Device log retention", Service: "store",
-			Description: "Days device_logs (syslog) are kept. Adjust via app_settings.log_retention_days; applied when the init container next runs.",
-			Reload:      "restart", DefaultText: "14",
 		},
 	}
 }

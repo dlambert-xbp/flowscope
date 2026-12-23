@@ -612,6 +612,20 @@ var (
 		},
 	)
 
+	// RetentionApplyFailuresTotal counts tables whose TTL the api could
+	// not set after a retention setting was saved (the ALTER, the
+	// queueing of MATERIALIZE TTL, or the timeout around them). The
+	// setting itself was stored, the PUT answered 500 naming the table,
+	// and Settings → General shows the table's TTL still differing from
+	// the setting; cmd/init applies it on its next run.
+	RetentionApplyFailuresTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "flowscope_retention_apply_failures_total",
+			Help: "Tables whose TTL could not be set when a retention setting was saved, by table.",
+		},
+		[]string{"table"},
+	)
+
 	// OIDCConfigReadFailuresTotal counts reads of the stored OIDC
 	// config, made to answer oidc_enabled in /api/config/effective,
 	// that failed. Each one is a sign-in page told that SSO is off

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
@@ -177,4 +178,296 @@ func parseDaysJSON(raw string, def int) (int, error) {
 func ParseRetentionDaysJSON(raw string, def int) int {
 	n, _ := parseDaysJSON(raw, def)
 	return n
+}
+
+// RetentionMinDays and RetentionMaxDays bound a retention setting. The
+// settings PUT refuses anything outside them; the Settings form uses
+// the same range.
+const (
+	RetentionMinDays = 1
+	RetentionMaxDays = 3650
+)
+
+// RetentionSettingKeys lists the retention settings, each once, in the
+// order of RetentionTargets.
+func RetentionSettingKeys() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, t := range RetentionTargets {
+		if !seen[t.SettingKey] {
+			seen[t.SettingKey] = true
+			out = append(out, t.SettingKey)
+		}
+	}
+	return out
+}
+
+// RetentionTargetsFor returns the tables whose TTL follows the setting
+// key; none when it is not a retention setting.
+func RetentionTargetsFor(settingKey string) []RetentionTarget {
+	var out []RetentionTarget
+	for _, t := range RetentionTargets {
+		if t.SettingKey == settingKey {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// IsRetentionSetting reports whether key is one of the retention
+// settings.
+func IsRetentionSetting(key string) bool {
+	return len(RetentionTargetsFor(key)) > 0
+}
+
+// RetentionDays checks a retention value as it arrives in a settings
+// PUT body (decoded by encoding/json, so a number is a float64): a
+// whole number of days from RetentionMinDays to RetentionMaxDays. A
+// string is refused, so what is stored is always a JSON number.
+func RetentionDays(v any) (int, error) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, fmt.Errorf("retention must be a number of days from %d to %d", RetentionMinDays, RetentionMaxDays)
+	}
+	if f != float64(int64(f)) || f < RetentionMinDays || f > RetentionMaxDays {
+		return 0, fmt.Errorf("retention must be a whole number of days from %d to %d, got %v", RetentionMinDays, RetentionMaxDays, f)
+	}
+	return int(f), nil
+}
+
+// RetentionApplied is what ApplyRetention did to one table.
+type RetentionApplied struct {
+	Table   string `json:"table"`
+	Setting string `json:"setting"`
+	Days    int    `json:"days"`
+	// BeforeDays is the TTL in force before, in days; BeforeKnown is
+	// false when it could not be parsed (BeforeDays is then 0).
+	BeforeDays  int  `json:"before_days"`
+	BeforeKnown bool `json:"before_known"`
+	// Rewriting is true when the TTL changed and MATERIALIZE TTL was
+	// queued: ClickHouse is bringing the existing parts to the new TTL
+	// in the background.
+	Rewriting bool `json:"rewriting"`
+}
+
+// Changed reports whether the TTL in force before differed from the
+// one applied (or could not be read).
+func (a RetentionApplied) Changed() bool {
+	return !a.BeforeKnown || a.BeforeDays != a.Days
+}
+
+// ApplyRetention sets the table's TTL to days without rewriting any
+// data: the ALTER changes the TTL expression only
+// (BuildAlterTTLStatement), and when the TTL in force was different
+// (or unreadable) it queues MATERIALIZE TTL without waiting for it
+// (BuildMaterializeTTLStatement). Both statements return in seconds
+// whatever the table's size. cmd/init and the api's settings PUT both
+// apply retention through this.
+//
+// On an error the result says how far it got: an error after the ALTER
+// leaves the new TTL in force (new parts and merges follow it) with
+// the rewrite of the existing parts not queued.
+func ApplyRetention(ctx context.Context, conn driver.Conn, t RetentionTarget, days int) (RetentionApplied, error) {
+	res := RetentionApplied{Table: t.Table, Setting: t.SettingKey, Days: days}
+	stmt, err := BuildAlterTTLStatement(t, days)
+	if err != nil {
+		return res, fmt.Errorf("build alter %s: %w", t.Table, err)
+	}
+	mat, err := BuildMaterializeTTLStatement(t)
+	if err != nil {
+		return res, fmt.Errorf("build materialize %s: %w", t.Table, err)
+	}
+	res.BeforeDays, res.BeforeKnown, err = CurrentTTLDays(ctx, conn, t.Table)
+	if err != nil {
+		return res, fmt.Errorf("inspect current TTL for %s: %w", t.Table, err)
+	}
+	// Always emit the ALTER. ClickHouse no-ops when the expression
+	// matches, and the cost of a redundant ALTER is negligible next to
+	// the cost of getting the comparison wrong.
+	if err := conn.Exec(ctx, stmt); err != nil {
+		return res, fmt.Errorf("ALTER %s: %w", t.Table, err)
+	}
+	if res.Changed() {
+		if err := conn.Exec(ctx, mat); err != nil {
+			return res, fmt.Errorf("MATERIALIZE TTL %s: %w", t.Table, err)
+		}
+		res.Rewriting = true
+	}
+	return res, nil
+}
+
+// RetentionTableState is one retention-driven table as ClickHouse has
+// it now.
+type RetentionTableState struct {
+	Table string `json:"table"`
+	// TTLDays is the TTL in force, in days; TTLKnown is false when the
+	// table has no TTL of the shape FlowScope writes (TTLDays is 0).
+	TTLDays  int  `json:"ttl_days"`
+	TTLKnown bool `json:"ttl_known"`
+	// Applying is true while a MATERIALIZE TTL mutation on the table
+	// has not finished; ApplyingFailReason is ClickHouse's
+	// latest_fail_reason for it, when it has failed and is retrying.
+	Applying           bool   `json:"applying"`
+	ApplyingFailReason string `json:"applying_fail_reason,omitempty"`
+	// BytesOnDisk and Rows sum the table's active parts.
+	BytesOnDisk uint64 `json:"bytes_on_disk"`
+	Rows        uint64 `json:"rows"`
+	// Oldest is the earliest time in the table's active parts (their
+	// partition-column min, so up to a day earlier than the oldest row
+	// once the TTL has trimmed the oldest day); nil when it holds none.
+	Oldest *time.Time `json:"oldest,omitempty"`
+}
+
+// RetentionSettingState is one retention setting with the tables it
+// drives.
+type RetentionSettingState struct {
+	Setting string `json:"setting"`
+	// Days is the stored setting, or DefaultDays when none is stored
+	// (Stored false): the value cmd/init and the api apply.
+	Days        int                   `json:"days"`
+	Stored      bool                  `json:"stored"`
+	DefaultDays int                   `json:"default_days"`
+	Tables      []RetentionTableState `json:"tables"`
+}
+
+// RetentionState is every retention setting and its tables, read live.
+type RetentionState struct {
+	Settings []RetentionSettingState `json:"settings"`
+	MinDays  int                     `json:"min_days"`
+	MaxDays  int                     `json:"max_days"`
+	// ServerTime is ClickHouse's clock when this was read, to age
+	// Oldest against.
+	ServerTime time.Time `json:"server_time"`
+}
+
+// QueryRetentionState reads, for each retention setting, the stored
+// value and, for each table it drives, the TTL in force
+// (system.tables), whether a MATERIALIZE TTL is still running
+// (system.mutations), and the size and oldest time held
+// (system.parts). Metadata only: no table data is read.
+func QueryRetentionState(ctx context.Context, conn driver.Conn) (RetentionState, error) {
+	out := RetentionState{MinDays: RetentionMinDays, MaxDays: RetentionMaxDays}
+	tables := make([]string, 0, len(RetentionTargets))
+	for _, t := range RetentionTargets {
+		tables = append(tables, t.Table)
+	}
+	keys := RetentionSettingKeys()
+
+	if err := conn.QueryRow(ctx, `SELECT now64(3)`).Scan(&out.ServerTime); err != nil {
+		return out, fmt.Errorf("retention state: server time: %w", err)
+	}
+
+	stored := map[string]string{}
+	rows, err := conn.Query(ctx, `SELECT name, value_json FROM app_settings FINAL WHERE name IN (?)`, keys)
+	if err != nil {
+		return out, fmt.Errorf("retention state: settings: %w", err)
+	}
+	for rows.Next() {
+		var name, raw string
+		if err := rows.Scan(&name, &raw); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("retention state: scan setting: %w", err)
+		}
+		stored[name] = raw
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("retention state: settings: %w", err)
+	}
+
+	state := map[string]*RetentionTableState{}
+	for _, name := range tables {
+		state[name] = &RetentionTableState{Table: name}
+	}
+
+	rows, err = conn.Query(ctx, `
+SELECT name, engine_full
+FROM system.tables
+WHERE database = currentDatabase() AND name IN (?)`, tables)
+	if err != nil {
+		return out, fmt.Errorf("retention state: tables: %w", err)
+	}
+	for rows.Next() {
+		var name, engineFull string
+		if err := rows.Scan(&name, &engineFull); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("retention state: scan table: %w", err)
+		}
+		if s := state[name]; s != nil {
+			s.TTLDays, s.TTLKnown = ttlDays(engineFull)
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("retention state: tables: %w", err)
+	}
+
+	rows, err = conn.Query(ctx, `
+SELECT table, sum(bytes_on_disk), sum(rows), minIf(min_time, min_time > toDateTime(0))
+FROM system.parts
+WHERE database = currentDatabase() AND active AND table IN (?)
+GROUP BY table`, tables)
+	if err != nil {
+		return out, fmt.Errorf("retention state: parts: %w", err)
+	}
+	for rows.Next() {
+		var (
+			name        string
+			bytes, nrow uint64
+			oldest      time.Time
+		)
+		if err := rows.Scan(&name, &bytes, &nrow, &oldest); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("retention state: scan parts: %w", err)
+		}
+		if s := state[name]; s != nil {
+			s.BytesOnDisk, s.Rows = bytes, nrow
+			if oldest.Unix() > 0 {
+				o := oldest.UTC()
+				s.Oldest = &o
+			}
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("retention state: parts: %w", err)
+	}
+
+	rows, err = conn.Query(ctx, `
+SELECT table, anyIf(latest_fail_reason, latest_fail_reason != '')
+FROM system.mutations
+WHERE database = currentDatabase() AND NOT is_done AND table IN (?)
+  AND positionCaseInsensitive(command, 'MATERIALIZE TTL') > 0
+GROUP BY table`, tables)
+	if err != nil {
+		return out, fmt.Errorf("retention state: mutations: %w", err)
+	}
+	for rows.Next() {
+		var name, reason string
+		if err := rows.Scan(&name, &reason); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("retention state: scan mutations: %w", err)
+		}
+		if s := state[name]; s != nil {
+			s.Applying = true
+			s.ApplyingFailReason = reason
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, fmt.Errorf("retention state: mutations: %w", err)
+	}
+
+	for _, key := range keys {
+		targets := RetentionTargetsFor(key)
+		ss := RetentionSettingState{Setting: key, DefaultDays: targets[0].DefaultDays}
+		raw, ok := stored[key]
+		ss.Days = ParseRetentionDaysJSON(raw, ss.DefaultDays)
+		ss.Stored = ok
+		for _, t := range targets {
+			ss.Tables = append(ss.Tables, *state[t.Table])
+		}
+		out.Settings = append(out.Settings, ss)
+	}
+	return out, nil
 }

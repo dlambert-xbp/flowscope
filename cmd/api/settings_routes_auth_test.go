@@ -61,6 +61,7 @@ func TestSettingsRoutesAuthTiers(t *testing.T) {
 		{"GET", "/api/settings/exporters/allowlist", "read"},
 		{"GET", "/api/settings/alert-rules", "read"},
 		{"GET", "/api/settings/advanced", "read"},
+		{"GET", "/api/settings/retention", "read"},
 		{"GET", "/api/settings/integrations/webhooks", "write"},
 		{"GET", "/api/settings/tokens", "admin"},
 		{"GET", "/api/settings/audit", "admin"},

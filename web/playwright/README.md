@@ -348,6 +348,16 @@ notice immediately if broken:
     api, shown as a chip, kept across states and cleared by the chip;
     and both parameters are dropped when another tab opens.
 
+38. Retention in Settings → General (`38-retention-settings.spec.ts`),
+    with the settings and retention answers stubbed: each table shows
+    the TTL in force, its size and an estimate at the days entered;
+    below 8 days of flow retention the baseline warning shows; an
+    out-of-range value keeps save off; lowering a retention asks in
+    the app's dialog (cancel sends nothing), then the new TTL and
+    "applying…" show; raising one asks nothing; and a TTL the api could
+    not set shows the server's reason, the table as not applied, and
+    save offered again.
+
 Every spec but 36 runs with the live stream switched off
 (`storageState` in `playwright.config.ts` sets `flowscope.stream` to
 `off` in localStorage), so the app polls. `page.route` does not see a

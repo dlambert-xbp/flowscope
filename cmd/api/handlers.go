@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -70,6 +71,10 @@ type handlers struct {
 	// streamHub serves WS /api/stream. nil only in tests that build
 	// handlers without it; the route then answers 503.
 	streamHub *stream.Hub
+	// retentionMu serialises applying a saved retention setting to its
+	// tables (settings_retention.go): the read of the stored value and
+	// the ALTERs run under it, so the TTL ends at the value saved last.
+	retentionMu sync.Mutex
 }
 
 // health is a minimal liveness probe used by Kubernetes / Container

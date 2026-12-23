@@ -50,6 +50,10 @@ const (
 	// ResourceDeviceDecision is a Discovered-inbox decision about one
 	// or more senders: added, ignored, or an ignore cleared.
 	ResourceDeviceDecision = "device_decision"
+	// ResourceRetention is a table TTL set from a retention setting, by
+	// cmd/init or by the api when the setting is saved; the target is
+	// the table.
+	ResourceRetention = "retention"
 )
 
 // Event is one ledger row. Before / After are arbitrary structs the
