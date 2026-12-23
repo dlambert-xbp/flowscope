@@ -481,6 +481,7 @@ func mountSettingsRoutes(r chi.Router, authCfg authz.Config, h *handlers) {
 		r.Get("/api/settings/exporters/allowlist", h.listAllowlist)
 		r.Get("/api/settings/alert-rules", h.listAlertRules)
 		r.Get("/api/settings/advanced", h.listAdvanced)
+		r.Get("/api/settings/retention", h.retentionState)
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(authCfg.RequireWrite())

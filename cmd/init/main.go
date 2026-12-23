@@ -28,6 +28,11 @@
 // Waiting for that rewrite inside the ALTER, the default, outlasted the
 // client's read timeout on a 19 GiB flows table and failed init.
 //
+// The api applies the same statements (store.ApplyRetention) when a
+// retention setting is saved in Settings → General, so a change takes
+// effect without a restart; init re-applies every setting on each run,
+// which also catches a save whose ALTER failed.
+//
 // Counter rollup backfill: after retention, init copies the counter
 // samples stored before migration 000035 into iface_counter_rollup_1m
 // (store.BackfillCounterRollup), newest day first, for at most
@@ -58,6 +63,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/dlambert-xbp/flowscope/internal/audit"
 	"github.com/dlambert-xbp/flowscope/internal/store"
 )
 
@@ -152,9 +158,10 @@ func parseBackfillBudget(s string) (time.Duration, error) {
 }
 
 // applyRetention runs through every entry in store.RetentionTargets,
-// reads the desired value from app_settings, and emits the ALTER
-// statement. When the current TTL differs from the new one, it also
-// writes an audit_events row.
+// reads the desired value from app_settings and applies it with
+// store.ApplyRetention (the same code the api's settings PUT uses).
+// When the current TTL differs from the new one, it also writes an
+// audit_events row.
 func applyRetention(ctx context.Context, conn driver.Conn) error {
 	for _, t := range store.RetentionTargets {
 		desired, err := store.ReadRetentionDays(ctx, conn, t.SettingKey, t.DefaultDays)
@@ -162,45 +169,26 @@ func applyRetention(ctx context.Context, conn driver.Conn) error {
 			return fmt.Errorf("read setting %q: %w", t.SettingKey, err)
 		}
 
-		current, currentKnown, err := store.CurrentTTLDays(ctx, conn, t.Table)
-		if err != nil {
-			return fmt.Errorf("inspect current TTL for %s: %w", t.Table, err)
-		}
-
-		stmt, err := store.BuildAlterTTLStatement(t, desired)
-		if err != nil {
-			return fmt.Errorf("build alter %s: %w", t.Table, err)
-		}
-
-		// Always emit the ALTER. ClickHouse no-ops when the expression
-		// matches, and the cost of a redundant ALTER is negligible
-		// next to the cost of getting the comparison wrong.
 		slog.Info("applying retention",
 			"table", t.Table,
 			"days", desired,
-			"current_days", currentDaysForLog(current, currentKnown),
 			"setting", t.SettingKey,
 		)
-		if err := conn.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("ALTER %s: %w", t.Table, err)
+		res, err := store.ApplyRetention(ctx, conn, t, desired)
+		if err != nil {
+			return err
 		}
-		if !currentKnown || current != desired {
-			mat, err := store.BuildMaterializeTTLStatement(t)
-			if err != nil {
-				return fmt.Errorf("build materialize %s: %w", t.Table, err)
-			}
-			if err := conn.Exec(ctx, mat); err != nil {
-				return fmt.Errorf("MATERIALIZE TTL %s: %w", t.Table, err)
-			}
+		if res.Rewriting {
 			slog.Info("retention: existing data is being brought to the new TTL in the background",
-				"table", t.Table, "days", desired)
+				"table", t.Table, "days", desired,
+				"previous_days", currentDaysForLog(res.BeforeDays, res.BeforeKnown))
 		}
 
 		// Emit an audit row only when the value actually changed (or
 		// when we couldn't parse the current TTL — log it as a
 		// reconciliation event so the operator has a breadcrumb).
-		if !currentKnown || current != desired {
-			if err := writeRetentionAudit(ctx, conn, t, current, currentKnown, desired); err != nil {
+		if res.Changed() {
+			if err := writeRetentionAudit(ctx, conn, t, res.BeforeDays, res.BeforeKnown, desired); err != nil {
 				// Audit failures are loud but non-fatal — the schema
 				// change has already landed, and refusing to start
 				// because we couldn't write the ledger row would be
@@ -250,7 +238,7 @@ INSERT INTO audit_events
 		time.Now().UTC(),
 		auditActor,
 		"update",
-		"retention",
+		audit.ResourceRetention,
 		t.Table,
 		beforeJSON,
 		afterJSON,

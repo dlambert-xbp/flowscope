@@ -1,9 +1,16 @@
 import { hydrateConfig } from '../../../config'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { api } from '../../../api'
+import { api, fmt, type RetentionSettingKey, type RetentionSettingState, type RetentionState } from '../../../api'
+import {
+  daysHeld,
+  flowRetentionWarning,
+  projectedBytes,
+  validRetentionDays,
+} from '../../../lib/retention'
+import { useAppConfirm } from '../../ui/appConfirm'
 import { SectionHeader } from '../Shell'
-import { Banner, Btn, Field, LoadError, SaveErrorBanner, Section, StyleScope } from '../shared'
+import { Btn, Field, LoadError, SaveErrorBanner, Section, StyleScope, Tag } from '../shared'
 
 // General: small set of curated app-wide settings stored in
 // app_settings (KV). The closed key set lives on the api side
@@ -20,11 +27,13 @@ type Form = {
   temperature_unit: 'F' | 'C'
 }
 
+// The retention defaults are the api's (store.RetentionTargets): what
+// is in force while nothing is stored.
 const DEFAULTS: Form = {
   default_time_range: '5m',
   default_theme: 'system',
   timezone: 'UTC',
-  flow_retention_days: 30,
+  flow_retention_days: 7,
   counter_retention_days: 30,
   log_retention_days: 14,
   new_devices: 'auto',
@@ -39,6 +48,22 @@ function timeZoneOptions(current: string): string[] {
     typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []
   const all = ['UTC', ...known.filter((tz) => tz !== 'UTC')]
   return current && !all.includes(current) ? [current, ...all] : all
+}
+
+const RETENTION_KEYS: RetentionSettingKey[] = [
+  'flow_retention_days',
+  'counter_retention_days',
+  'log_retention_days',
+]
+
+const RETENTION_LABEL: Record<RetentionSettingKey, string> = {
+  flow_retention_days: 'flow retention',
+  counter_retention_days: 'counter retention',
+  log_retention_days: 'device log retention',
+}
+
+function isRetentionKey(k: string): k is RetentionSettingKey {
+  return (RETENTION_KEYS as string[]).includes(k)
 }
 
 export function General() {
@@ -67,13 +92,25 @@ export function General() {
     })
   }, [list.dataUpdatedAt])
 
+  // What each retention setting is and what its tables hold now. Polled
+  // while a table's TTL rewrite runs, so "applying…" clears by itself.
+  const retention = useQuery({
+    queryKey: ['retention-state'],
+    queryFn: () => api.getRetentionState(),
+    refetchInterval: (q) =>
+      q.state.data?.settings.some((s) => s.tables.some((t) => t.applying)) ? 5000 : false,
+  })
+  const confirm = useAppConfirm()
+
   const qc = useQueryClient()
   const save = useMutation({
     // Only PUT keys the operator actually changed. Avoids rewriting
-    // every key (and audit-logging it) on every save.
+    // every key (and audit-logging it) on every save. A retention key
+    // is applied to its tables' TTL by the api before it answers.
     mutationFn: async (changes: Partial<Form>) => {
       for (const [key, value] of Object.entries(changes)) {
-        await api.putGeneralSetting(key, value)
+        if (isRetentionKey(key)) await api.putRetentionSetting(key, value as number)
+        else await api.putGeneralSetting(key, value)
       }
     },
     // Re-read the effective config so a new timezone, default or
@@ -84,13 +121,46 @@ export function General() {
       return qc.invalidateQueries()
     },
     // Failed save: mark the attempted keys dirty again so the next
-    // refetch doesn't overwrite them and the operator can retry.
-    onError: (_err, changes) =>
-      setDirty((prev) => new Set([...prev, ...(Object.keys(changes) as (keyof Form)[])])),
+    // refetch doesn't overwrite them and the operator can retry. A
+    // retention setting can be saved with a table's TTL not set (the
+    // api answers 500 naming it): re-read the live state so the table
+    // shows as not applied, and saving again retries.
+    onError: (_err, changes) => {
+      setDirty((prev) => new Set([...prev, ...(Object.keys(changes) as (keyof Form)[])]))
+      return qc.invalidateQueries({ queryKey: ['retention-state'] })
+    },
   })
-  const submit = () => {
+  const invalidRetention = RETENTION_KEYS.filter((k) => dirty.has(k) && !validRetentionDays(form[k]))
+  const submit = async () => {
     const changes: Partial<Form> = {}
     for (const k of dirty) Object.assign(changes, { [k]: form[k] })
+    // Lowering a retention deletes the data past it: say what goes,
+    // and save nothing unless the operator goes ahead.
+    const lowered = RETENTION_KEYS.flatMap((k) => {
+      const live = retention.data?.settings.find((s) => s.setting === k)
+      const next = changes[k]
+      return live && next !== undefined && next < live.days ? [{ key: k, live, next }] : []
+    })
+    if (lowered.length > 0) {
+      const ok = await confirm({
+        title: 'Lower retention?',
+        tone: 'crit',
+        confirmLabel: 'Lower and delete',
+        body: (
+          <div data-testid="retention-lower-confirm">
+            {lowered.map(({ key, live, next }) => (
+              <p key={key} className="mb-2">
+                <strong>{RETENTION_LABEL[key]}</strong> {live.days} → {next} days: data older than {next}{' '}
+                days is deleted from {live.tables.map((t) => t.table).join(' and ')}. It cannot be
+                recovered.
+              </p>
+            ))}
+            <p className="text-dim">The deletion runs in the background after saving.</p>
+          </div>
+        ),
+      })
+      if (!ok) return
+    }
     // Clear dirty up front so the post-save refetch can hydrate the
     // saved keys; anything edited while the save is in flight is
     // re-marked dirty by set() and survives that refetch.
@@ -131,8 +201,8 @@ export function General() {
           <Btn
             tone="accent"
             size="md"
-            disabled={dirty.size === 0 || save.isPending}
-            onClick={submit}
+            disabled={dirty.size === 0 || save.isPending || invalidRetention.length > 0}
+            onClick={() => void submit()}
             data-testid="settings-general-save"
           >
             {save.isPending ? 'saving…' : `save${dirty.size > 0 ? ` (${dirty.size})` : ''}`}
@@ -140,7 +210,11 @@ export function General() {
         }
       >
         {/* Save covers both Display and Retention fields. */}
-        {save.error && <SaveErrorBanner error={save.error} need="write" />}
+        {save.error && (
+          <div data-testid="settings-general-save-error">
+            <SaveErrorBanner error={save.error} need="write" />
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[780px]">
           <Field label="default theme">
             <select
@@ -213,47 +287,132 @@ export function General() {
 
       <Section
         eyebrow="Retention"
-        hint="changing these requires a service restart"
+        hint="saving sets each table's TTL at once · older data is removed in the background"
       >
-        <Banner tone="warn">
-          The numbers below describe what new schema migrations would target. Live
-          retention is set on the ClickHouse table TTL — restart the api / store
-          init container after editing so the migration reapplies.
-        </Banner>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[600px]">
-          <Field label="flow retention (days)" hint="how long flow rows live">
-            <input
-              type="number"
-              min={1}
-              max={3650}
-              value={form.flow_retention_days}
-              onChange={(e) => set('flow_retention_days', Number(e.target.value) || 30)}
-              className="s-input"
+        {retention.error && (
+          <div className="mb-3">
+            <LoadError what="live retention" error={retention.error} need="read" />
+          </div>
+        )}
+        <div className="grid grid-cols-1 gap-5 max-w-[780px]">
+          {RETENTION_KEYS.map((key) => (
+            <RetentionField
+              key={key}
+              setting={key}
+              value={form[key]}
+              onChange={(v) => set(key, v)}
+              state={retention.data}
             />
-          </Field>
-          <Field label="counter retention (days)" hint="iface_counter_samples">
-            <input
-              type="number"
-              min={1}
-              max={3650}
-              value={form.counter_retention_days}
-              onChange={(e) => set('counter_retention_days', Number(e.target.value) || 30)}
-              className="s-input"
-            />
-          </Field>
-          <Field label="device log retention (days)" hint="device_logs (syslog)">
-            <input
-              type="number"
-              min={1}
-              max={3650}
-              value={form.log_retention_days}
-              onChange={(e) => set('log_retention_days', Number(e.target.value) || 14)}
-              className="s-input"
-              data-testid="settings-log-retention"
-            />
-          </Field>
+          ))}
         </div>
       </Section>
+    </div>
+  )
+}
+
+const RETENTION_HINT: Record<RetentionSettingKey, string> = {
+  flow_retention_days: 'how long flow rows are kept',
+  counter_retention_days: 'interface counter samples and their per-minute rollup',
+  log_retention_days: 'device syslog',
+}
+
+// RetentionField is one retention input with what its tables hold now:
+// the TTL in force, "applying…" while ClickHouse removes the data past
+// a new TTL, the size on disk and the size the entered days would come
+// to (an estimate).
+function RetentionField({
+  setting,
+  value,
+  onChange,
+  state,
+}: {
+  setting: RetentionSettingKey
+  value: number
+  onChange: (v: number) => void
+  state: RetentionState | undefined
+}) {
+  const live: RetentionSettingState | undefined = state?.settings.find((s) => s.setting === setting)
+  const valid = validRetentionDays(value, state?.min_days, state?.max_days)
+  const bytes = live?.tables.reduce((n, t) => n + t.bytes_on_disk, 0) ?? 0
+  // Each table projected on its own (they can hold different spans),
+  // then summed; null when none can be.
+  const projections = valid && state
+    ? (live?.tables ?? []).map((t) => projectedBytes(t.bytes_on_disk, t.oldest, state.server_time, value))
+    : []
+  const projected = projections.some((p) => p !== null)
+    ? projections.reduce<number>((n, p) => n + (p ?? 0), 0)
+    : null
+  const warning = setting === 'flow_retention_days' && valid ? flowRetentionWarning(value) : null
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-[220px_1fr] gap-x-5 gap-y-2" data-testid={`retention-${setting}`}>
+      <Field label={`${RETENTION_LABEL[setting]} (days)`} hint={RETENTION_HINT[setting]}>
+        <input
+          type="number"
+          min={state?.min_days ?? 1}
+          max={state?.max_days ?? 3650}
+          step={1}
+          value={Number.isNaN(value) ? '' : value}
+          onChange={(e) => onChange(e.target.value === '' ? Number.NaN : Number(e.target.value))}
+          className="s-input"
+          data-testid={`retention-input-${setting}`}
+        />
+        {!valid && (
+          <span className="block text-[11px] text-crit mt-1" data-testid={`retention-invalid-${setting}`}>
+            a whole number of days from {state?.min_days ?? 1} to {state?.max_days ?? 3650}
+          </span>
+        )}
+        {warning && (
+          <span className="block text-[11px] text-warn mt-1 leading-[1.4]" data-testid="retention-flow-warning">
+            {warning}
+          </span>
+        )}
+      </Field>
+      <div className="text-[12px] font-mono text-dim leading-[1.6] pt-4">
+        {!live && <span className="text-faint">live state unavailable</span>}
+        {live?.tables.map((t) => {
+          const held = state ? daysHeld(t.oldest, state.server_time) : null
+          const mismatch = !t.ttl_known || t.ttl_days !== live.days
+          return (
+            <div key={t.table} data-testid={`retention-table-${t.table}`}>
+              <span className="text-text">{t.table}</span>
+              {' · '}
+              <span data-testid={`retention-ttl-${t.table}`}>
+                {t.ttl_known ? `TTL ${t.ttl_days}d` : 'TTL not set by FlowScope'}
+              </span>
+              {' · '}
+              {fmt.bytes(t.bytes_on_disk)}
+              {held !== null && <span className="text-faint">{` · ${held.toFixed(1)}d held`}</span>}
+              {t.applying && (
+                <>
+                  {' '}
+                  <span data-testid={`retention-applying-${t.table}`}>
+                    <Tag tone="accent" title="ClickHouse is removing the data past the new TTL">
+                      applying…
+                    </Tag>
+                  </span>
+                </>
+              )}
+              {mismatch && (
+                <span className="block text-crit" data-testid={`retention-mismatch-${t.table}`}>
+                  {t.ttl_known
+                    ? `TTL is ${t.ttl_days}d, the setting is ${live.days}d: not applied · save again to retry`
+                    : `the setting (${live.days}d) is not applied · save again to retry`}
+                </span>
+              )}
+              {t.applying_fail_reason && (
+                <span className="block text-crit">rewrite failing, ClickHouse retries: {t.applying_fail_reason}</span>
+              )}
+            </div>
+          )
+        })}
+        {live && valid && (
+          <div className="text-faint" data-testid={`retention-projection-${setting}`}>
+            {projected === null
+              ? 'too little data yet to estimate the size'
+              : `at ${value}d ≈ ${fmt.bytes(projected)} (estimate from the days held; now ${fmt.bytes(bytes)})`}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

@@ -210,3 +210,79 @@ func TestTTLIntervalRegex_NoMatch(t *testing.T) {
 		t.Errorf("expected no match, got %v", m)
 	}
 }
+
+// Each retention setting drives exactly these tables, and every
+// RetentionTarget belongs to one of the three settings.
+func TestRetentionTargetsFor(t *testing.T) {
+	want := map[string][]string{
+		"flow_retention_days":    {"flows"},
+		"counter_retention_days": {"iface_counter_samples", "iface_counter_rollup_1m"},
+		"log_retention_days":     {"device_logs"},
+	}
+	keys := RetentionSettingKeys()
+	if strings.Join(keys, ",") != "flow_retention_days,counter_retention_days,log_retention_days" {
+		t.Fatalf("RetentionSettingKeys() = %v", keys)
+	}
+	n := 0
+	for key, tables := range want {
+		if !IsRetentionSetting(key) {
+			t.Errorf("IsRetentionSetting(%q) = false", key)
+		}
+		var got []string
+		for _, tg := range RetentionTargetsFor(key) {
+			got = append(got, tg.Table)
+		}
+		if strings.Join(got, ",") != strings.Join(tables, ",") {
+			t.Errorf("RetentionTargetsFor(%q) = %v, want %v", key, got, tables)
+		}
+		n += len(got)
+	}
+	if n != len(RetentionTargets) {
+		t.Errorf("settings drive %d tables, RetentionTargets has %d", n, len(RetentionTargets))
+	}
+	for _, key := range []string{"timezone", "", "syslog_retention_days"} {
+		if IsRetentionSetting(key) || len(RetentionTargetsFor(key)) != 0 {
+			t.Errorf("%q treated as a retention setting", key)
+		}
+	}
+}
+
+func TestRetentionDays(t *testing.T) {
+	for _, c := range []struct {
+		in   any
+		want int
+		ok   bool
+	}{
+		{float64(1), 1, true},
+		{float64(8), 8, true},
+		{float64(3650), 3650, true},
+		{float64(0), 0, false},
+		{float64(-1), 0, false},
+		{float64(3651), 0, false},
+		{8.5, 0, false},
+		{"30", 0, false},
+		{nil, 0, false},
+		{true, 0, false},
+		{float64(1e300), 0, false},
+	} {
+		got, err := RetentionDays(c.in)
+		if (err == nil) != c.ok || got != c.want {
+			t.Errorf("RetentionDays(%#v) = %d, %v; want %d, ok=%v", c.in, got, err, c.want, c.ok)
+		}
+	}
+}
+
+func TestRetentionApplied_Changed(t *testing.T) {
+	for _, c := range []struct {
+		a    RetentionApplied
+		want bool
+	}{
+		{RetentionApplied{Days: 8, BeforeDays: 8, BeforeKnown: true}, false},
+		{RetentionApplied{Days: 8, BeforeDays: 7, BeforeKnown: true}, true},
+		{RetentionApplied{Days: 8}, true},
+	} {
+		if got := c.a.Changed(); got != c.want {
+			t.Errorf("%+v.Changed() = %v, want %v", c.a, got, c.want)
+		}
+	}
+}
