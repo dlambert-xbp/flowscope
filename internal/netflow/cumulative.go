@@ -45,27 +45,32 @@ import (
 //   - A TCP record with FIN or RST is the connection's last report:
 //     it is converted as usual and its state deleted.
 //   - State is two generations of map[hash]totals, cur and prev,
-//     rotated every Period (default 12 min): an entry lives between one
-//     and two periods after its last update, so a 10-minute re-report
-//     always finds it. A hit in prev moves the entry to cur. When cur +
-//     prev reach MaxEntries the tracker rotates early, dropping prev
-//     (counted as capacity evictions), and re-enters warm-up.
+//     rotated every Period (default 30 min): an entry lives between one
+//     and two periods after its last update, so the firewall's ~10-minute
+//     re-report always finds it. A hit in prev moves the entry to cur.
+//     When cur + prev reach MaxEntries the tracker rotates early,
+//     dropping prev (counted as capacity evictions).
 //
 // First sighting. A connection not remembered is either new (or all its
 // earlier reports were small and untracked), and its totals are emitted
 // whole — or it is a long-lived connection whose earlier reports this
 // replica missed: ingest restarted, the exporter moved here from
-// another replica, or its state was dropped by a capacity rotation.
-// The second case can only happen during warm-up, the first Period
-// after the tracker starts or after a capacity rotation. During
-// warm-up, a first-seen record whose flowEnd − flowStart exceeds
-// firstSightingWindow is prorated rather than emitted with its lifetime
-// total:
+// another replica, or its state was dropped (a capacity rotation, or
+// nothing at all received for two periods). The tracker keeps
+// memorySince, when its memory became unbroken (its first record, or
+// the last time it dropped state other than by idleness). A connection
+// is a missed one when it is older than that memory: its age on the
+// exporter's own clock (IPFIX export time, else flowEnd, minus
+// flowStart) exceeds now − memorySince on ours, so the two clocks need
+// not agree. Such a first sighting, when longer than firstSightingWindow,
+// is prorated rather than emitted with its lifetime total:
 //
 //	emitted = total × firstSightingWindow / (flowEnd − flowStart)
 //
-// i.e. its lifetime average rate over two minutes, an estimate. Outside
-// warm-up a first sighting is emitted whole.
+// i.e. its lifetime average rate over two minutes, an estimate. Any
+// other first sighting is emitted whole. (Measured on a Check Point:
+// a 30-day-old connection first reported 12 minutes after a restart
+// would otherwise have landed 663 GB in one row.)
 //
 // The state lives in this ingest replica, like the template cache, and
 // relies on the same thing: the 5-tuple-hashed UDP load balancer keeps
@@ -91,16 +96,18 @@ const (
 	// at the 2M cap).
 	DefaultCumulativeMaxEntries = 2_000_000
 
-	// DefaultCumulativePeriod is the generation rotation period, and
-	// the warm-up length. 12 min > the ~10 min re-report sweep.
-	DefaultCumulativePeriod = 12 * time.Minute
+	// DefaultCumulativePeriod is the generation rotation period. Well
+	// above the ~10 min re-report sweep, so a sweep that is late or
+	// skips a connection once still finds its state; the state is
+	// small (tens of thousands of entries on a busy firewall).
+	DefaultCumulativePeriod = 30 * time.Minute
 
 	// DefaultCumulativeMinBytes is the running total below which a
 	// connection not already remembered is not remembered.
 	DefaultCumulativeMinBytes = 16 << 10
 
-	// firstSightingWindow (seconds): during warm-up a first-seen
-	// connection older than this is prorated to this long.
+	// firstSightingWindow (seconds): a first-seen connection older than
+	// the tracker's memory and longer than this is prorated to this long.
 	firstSightingWindow = 120
 
 	tcpFlagFIN = 0x01
@@ -111,7 +118,7 @@ const (
 type CumulativeOptions struct {
 	// MaxEntries bounds cur + prev; ≤ 0 = DefaultCumulativeMaxEntries.
 	MaxEntries int
-	// Period is the generation rotation period and warm-up length;
+	// Period is the generation rotation period;
 	// ≤ 0 = DefaultCumulativePeriod.
 	Period time.Duration
 	// MinBytes: a connection not remembered is remembered only once its
@@ -125,8 +132,11 @@ type cumulativeMeta struct {
 	pen          uint32
 	flowStartSec uint32
 	flowEndSec   uint32
-	haveStart    bool
-	haveEnd      bool
+	// exportSec is the export time from the message header, on the
+	// exporter's clock (0 = unknown).
+	exportSec uint32
+	haveStart bool
+	haveEnd   bool
 }
 
 // cumVal is the remembered state of one connection.
@@ -152,15 +162,15 @@ type CumulativeTracker struct {
 	now        func() time.Time
 
 	mu sync.Mutex
-	// Guarded by mu: cur, prev, rotated, warmUntil, started.
-	cur, prev map[uint64]cumVal
-	rotated   time.Time // when cur became cur
-	warmUntil time.Time // first sightings before this may be prorated
-	started   bool      // rotated / warmUntil set (on the first record)
+	// Guarded by mu: cur, prev, rotated, memorySince, started.
+	cur, prev   map[uint64]cumVal
+	rotated     time.Time // when cur became cur
+	memorySince time.Time // state is unbroken since (see First sighting)
+	started     bool      // rotated / memorySince set (on the first record)
 }
 
-// NewCumulativeTracker returns an empty tracker. It starts in warm-up,
-// counted from the first record it sees.
+// NewCumulativeTracker returns an empty tracker. Its memory starts with
+// the first record it sees.
 func NewCumulativeTracker(opts CumulativeOptions) *CumulativeTracker {
 	if opts.MaxEntries <= 0 {
 		opts.MaxEntries = DefaultCumulativeMaxEntries
@@ -240,17 +250,17 @@ func (t *CumulativeTracker) convert(f *record.Flow, domainID uint32, m *cumulati
 	}
 
 	if !ok {
-		// Warm-up as it stood before this record: a capacity rotation
+		// Memory as it stood before this record: a capacity rotation
 		// the insert below may cause concerns the connections it drops,
 		// not this one.
-		warm := now.Before(t.warmUntil)
+		missed := t.olderThanMemoryLocked(m, now)
 		if curBytes < t.minBytes {
 			return countKept(f, "small_untracked")
 		}
 		if !closed {
 			t.insertLocked(h, cumVal{bytes: curBytes, packets: curPackets, endSec: endSec}, now)
 		}
-		if warm && m.haveStart && m.haveEnd && m.flowEndSec > m.flowStartSec {
+		if missed && m.flowEndSec > m.flowStartSec {
 			if dur := uint64(m.flowEndSec - m.flowStartSec); dur > firstSightingWindow {
 				f.Bytes = prorate(curBytes, dur)
 				f.Packets = prorate(curPackets, dur)
@@ -280,6 +290,28 @@ func (t *CumulativeTracker) convert(f *record.Flow, domainID uint32, m *cumulati
 	return countKept(f, "delta")
 }
 
+// olderThanMemoryLocked reports whether a connection began before the
+// tracker's memory did, comparing its age on the exporter's clock with
+// the memory's age on ours. Without a start time it cannot tell: no.
+// Caller holds t.mu.
+func (t *CumulativeTracker) olderThanMemoryLocked(m *cumulativeMeta, now time.Time) bool {
+	if !m.haveStart {
+		return false
+	}
+	ref := m.exportSec
+	if ref == 0 {
+		if !m.haveEnd {
+			return false
+		}
+		ref = m.flowEndSec
+	}
+	if ref <= m.flowStartSec {
+		return false
+	}
+	age := time.Duration(ref-m.flowStartSec) * time.Second
+	return age > now.Sub(t.memorySince)
+}
+
 // updateLocked stores a remembered connection's new totals, or deletes
 // it when its last report (TCP FIN / RST) arrived. The entry is in cur.
 // Caller holds t.mu.
@@ -300,8 +332,8 @@ func (t *CumulativeTracker) insertLocked(h uint64, v cumVal, now time.Time) {
 		t.prev, t.cur = t.cur, make(map[uint64]cumVal)
 		t.rotated = now
 		// Connections dropped with prev may come back with lifetime
-		// totals: prorate long-lived first sightings again for a period.
-		t.warmUntil = now.Add(t.period)
+		// totals: memory restarts here.
+		t.memorySince = now
 		if len(t.prev) >= t.maxEntries {
 			// cur alone was full (MaxEntries reached within one
 			// period): drop it too, or prev would stay at the cap.
@@ -319,7 +351,7 @@ func (t *CumulativeTracker) rotateLocked(now time.Time) {
 	if !t.started {
 		t.started = true
 		t.rotated = now
-		t.warmUntil = now.Add(t.period)
+		t.memorySince = now
 		return
 	}
 	since := now.Sub(t.rotated)
@@ -328,9 +360,11 @@ func (t *CumulativeTracker) rotateLocked(now time.Time) {
 	}
 	dropped := len(t.prev)
 	if since >= 2*t.period {
-		// Nothing was seen for a whole period: cur is stale too.
+		// Nothing was seen for a whole period: cur is stale too, and
+		// memory restarts here.
 		dropped += len(t.cur)
 		t.cur = make(map[uint64]cumVal)
+		t.memorySince = now
 	}
 	t.prev, t.cur = t.cur, make(map[uint64]cumVal)
 	t.rotated = now

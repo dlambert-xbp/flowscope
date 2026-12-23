@@ -480,30 +480,70 @@ func TestCumulative_RotationKeepsTenMinuteReReport(t *testing.T) {
 	}
 }
 
-// First sightings of long-lived connections are prorated only during
-// warm-up; afterwards a first sighting is a new connection (or one
-// whose earlier reports were small) and is emitted whole.
-func TestCumulative_WarmUpThenWhole(t *testing.T) {
-	tr, clk := newTestTracker(0, 12*time.Minute)
+// A first sighting is prorated only when the connection is older than
+// the tracker's memory; a connection that began after the memory did is
+// new (or its earlier reports were small) and is emitted whole, however
+// long it has run.
+func TestCumulative_FirstSightingByAgeNotWarmUp(t *testing.T) {
+	tr, clk := newTestTracker(0, 30*time.Minute)
 	cache := NewTemplateCache()
+	t0 := uint32(clk.now().Unix())
 
-	a := cpBase.at(cpBase.start+3_600, 3_600_000, 3_600)
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, a)), 120_000, 120)
+	// Something starts the tracker's memory at t0.
+	starter := cpBase
+	starter.sport = 1
+	parseCP(t, cache, tr, cpPacket(0, t0, starter.at(t0, 100, 1)))
 
-	clk.advance(12*time.Minute + time.Second)
-	b := cpBase
-	b.sport++
-	b = b.at(cpBase.start+3_600, 3_600_000, 3_600)
+	// 12 minutes later (just past any fixed warm-up): a 30-day-old
+	// connection's first report since the restart. Measured live: its
+	// 663 GB lifetime total must not land in one row.
+	clk.advance(12 * time.Minute)
+	now := t0 + 720
+	old := cpBase
+	old.start = now - 30*86_400
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, now, old.at(now, 663_462_433_204, 360_000_000))),
+		prorate(663_462_433_204, 30*86_400), prorate(360_000_000, 30*86_400))
+
+	// 30 minutes in: a connection that started 10 minutes after the
+	// tracker did and ran 20 minutes is new — whole, though long.
+	clk.advance(18 * time.Minute)
+	now = t0 + 1_800
+	fresh := cpBase
+	fresh.sport++
+	fresh.start = t0 + 600
 	first0 := outcome("first")
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, b)), 3_600_000, 3_600)
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, now, fresh.at(now, 3_600_000, 3_600))), 3_600_000, 3_600)
 	if d := outcome("first") - first0; d != 1 {
 		t.Errorf("first += %v, want 1", d)
 	}
 }
 
+// The comparison uses each clock for its own side, so an exporter whose
+// clock is an hour ahead of ours is judged the same way.
+func TestCumulative_FirstSightingExporterClockSkew(t *testing.T) {
+	tr, clk := newTestTracker(0, 30*time.Minute)
+	cache := NewTemplateCache()
+	e0 := uint32(clk.now().Unix()) + 3_600 // exporter clock, an hour ahead
+
+	starter := cpBase
+	starter.sport = 1
+	parseCP(t, cache, tr, cpPacket(0, e0, starter.at(e0, 100, 1)))
+
+	clk.advance(20 * time.Minute)
+	e := e0 + 1_200
+	young := cpBase
+	young.start = e - 600 // began after our memory did
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, e, young.at(e, 600_000, 600))), 600_000, 600)
+
+	old := cpBase
+	old.sport++
+	old.start = e - 3_600 // began 40 minutes before our memory did
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, e, old.at(e, 3_600_000, 3_600))), 120_000, 120)
+}
+
 // Reaching MaxEntries rotates early, counts prev as capacity
-// evictions and re-enters warm-up.
-func TestCumulative_CapacityRotationReentersWarmUp(t *testing.T) {
+// evictions and restarts the tracker's memory.
+func TestCumulative_CapacityRotationRestartsMemory(t *testing.T) {
 	tr, clk := newTestTracker(4, 12*time.Minute)
 	cache := NewTemplateCache()
 	cap0 := evictions("capacity")
@@ -513,8 +553,8 @@ func TestCumulative_CapacityRotationReentersWarmUp(t *testing.T) {
 		c.sport = 50000 + i
 		return c
 	}
-	// Two in the first generation, then past warm-up a normal rotation
-	// puts them in prev.
+	// Two in the first generation, then a normal rotation puts them in
+	// prev.
 	parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(cpBase.start+60, 1_000, 10)))
 	parseCP(t, cache, tr, cpPacket(0, 0, conn(1).at(cpBase.start+60, 1_000, 10)))
 	clk.advance(13 * time.Minute)
@@ -523,8 +563,11 @@ func TestCumulative_CapacityRotationReentersWarmUp(t *testing.T) {
 	if tr.Len() != 4 {
 		t.Fatalf("entries = %d, want 4", tr.Len())
 	}
-	// Out of warm-up: a long-lived first sighting is whole.
-	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(4).at(cpBase.start+3_600, 3_600_000, 3_600))), 3_600_000, 3_600)
+	// A connection that began after the memory did is whole, though
+	// longer than the window.
+	c4 := conn(4)
+	c4.start = cpBase.start + 600
+	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, c4.at(cpBase.start+780, 3_600_000, 3_600))), 3_600_000, 3_600)
 	// That insert hit the cap: prev (conn 0, 1) dropped.
 	if d := evictions("capacity") - cap0; d != 2 {
 		t.Errorf("capacity evictions += %v, want 2", d)
@@ -532,8 +575,8 @@ func TestCumulative_CapacityRotationReentersWarmUp(t *testing.T) {
 	if tr.Len() != 3 {
 		t.Errorf("entries = %d, want 3 (conn 2, 3 in prev, conn 4 in cur)", tr.Len())
 	}
-	// Warm-up again: conn 0 comes back with its lifetime total and is
-	// prorated instead of being emitted whole.
+	// Memory restarted at the rotation: conn 0 comes back with its
+	// lifetime total and is prorated instead of being emitted whole.
 	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(0).at(cpBase.start+3_600, 3_600_000, 3_600))), 120_000, 120)
 	// conn 2 survived in prev and is still differenced.
 	wantFlow(t, parseCP(t, cache, tr, cpPacket(0, 0, conn(2).at(cpBase.start+120, 1_500, 15))), 500, 5)

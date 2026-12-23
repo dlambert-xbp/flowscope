@@ -433,6 +433,9 @@ func (ctx *decoderContext) keep(f *record.Flow, m *recordMeta) bool {
 	if ctx.cumulative == nil || !sendsCumulative(&m.cum) {
 		return true
 	}
+	if ctx.isIPFIX && !ctx.exportTime.IsZero() && ctx.exportTime.Unix() > 0 {
+		m.cum.exportSec = uint32(ctx.exportTime.Unix())
+	}
 	return ctx.cumulative.convert(f, ctx.domainID, &m.cum)
 }
 
