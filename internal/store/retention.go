@@ -365,12 +365,12 @@ func QueryRetentionState(ctx context.Context, conn driver.Conn) (RetentionState,
 	for rows.Next() {
 		var name, raw string
 		if err := rows.Scan(&name, &raw); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return out, fmt.Errorf("retention state: scan setting: %w", err)
 		}
 		stored[name] = raw
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("retention state: settings: %w", err)
 	}
@@ -390,14 +390,14 @@ WHERE database = currentDatabase() AND name IN (?)`, tables)
 	for rows.Next() {
 		var name, engineFull string
 		if err := rows.Scan(&name, &engineFull); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return out, fmt.Errorf("retention state: scan table: %w", err)
 		}
 		if s := state[name]; s != nil {
 			s.TTLDays, s.TTLKnown = ttlDays(engineFull)
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("retention state: tables: %w", err)
 	}
@@ -417,7 +417,7 @@ GROUP BY table`, tables)
 			oldest      time.Time
 		)
 		if err := rows.Scan(&name, &bytes, &nrow, &oldest); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return out, fmt.Errorf("retention state: scan parts: %w", err)
 		}
 		if s := state[name]; s != nil {
@@ -428,7 +428,7 @@ GROUP BY table`, tables)
 			}
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("retention state: parts: %w", err)
 	}
@@ -445,7 +445,7 @@ GROUP BY table`, tables)
 	for rows.Next() {
 		var name, reason string
 		if err := rows.Scan(&name, &reason); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return out, fmt.Errorf("retention state: scan mutations: %w", err)
 		}
 		if s := state[name]; s != nil {
@@ -453,7 +453,7 @@ GROUP BY table`, tables)
 			s.ApplyingFailReason = reason
 		}
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return out, fmt.Errorf("retention state: mutations: %w", err)
 	}
