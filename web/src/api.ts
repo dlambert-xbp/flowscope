@@ -1636,8 +1636,9 @@ export const api = {
   // no time range — the server searches a fixed trailing window and
   // reports it as window_seconds, so a narrow filter can return fewer
   // than limit rows.
+  // source: ingest's hot rings (sub-second) or ClickHouse (fallback).
   recentFlows: (limit = 20, filters?: URLSearchParams) =>
-    getJSON<{ count: number; flows: RecentFlow[]; window_seconds: number }>(
+    getJSON<{ count: number; flows: RecentFlow[]; window_seconds: number; source?: 'ring' | 'clickhouse' }>(
       withFilters(`/api/flows/recent?limit=${limit}`, filters ?? new URLSearchParams()),
     ),
   flowsList: (

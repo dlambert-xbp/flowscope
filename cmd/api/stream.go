@@ -27,9 +27,10 @@ func streamSources(h *handlers) map[string]stream.Source {
 		"storage":       src("/api/health/storage", h.healthStorage, 5*time.Second),
 		"exporters":     src("/api/health/exporters", h.healthExporters, 10*time.Second),
 		"ingest":        src("/api/health/ingest", h.healthIngest, 5*time.Second),
-		// Live flow tail. Read from ClickHouse like /api/flows/recent:
-		// the api cannot reach the ingest replicas' hot rings.
-		"flows": src("/api/flows/recent", h.recentFlows, 2*time.Second),
+		// Live flow tail, from the ingest replicas' hot rings when
+		// they answer (internal/ringtail): one fetch per filter per
+		// second, whatever the number of subscribers.
+		"flows": src("/api/flows/recent", h.recentFlows, time.Second),
 	}
 }
 
@@ -56,3 +57,8 @@ func (h *handlers) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	h.streamHub.ServeHTTP(w, r)
 }
+
+// defaultIngestRingURLs is FLOWSCOPE_INGEST_RING_URLS when unset: the
+// compose stack's ingest container on its ring port (cmd/ingest's
+// FLOWSCOPE_RING_ADDR default).
+const defaultIngestRingURLs = "http://flowscope-ingest:9110/ring/flows"

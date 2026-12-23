@@ -14,7 +14,7 @@ example the VM from [`deploy/infra/`](../../infra)).
 | Component | Workload | Services | Notes |
 |---|---|---|---|
 | `init` | pre-install / pre-upgrade Job, and an init container on every Go service | none | Schema migrations and retention TTLs |
-| `ingest` | Deployment, 2 replicas, PodDisruptionBudget | `-ingest` (UDP `LoadBalancer`: 2055, 6343, 4739, and 514 for device syslog), `-ingest-metrics` (ClusterIP 9100) | See [Flow ingest and the load balancer](#flow-ingest-and-the-load-balancer) |
+| `ingest` | Deployment, 2 replicas, PodDisruptionBudget | `-ingest` (UDP `LoadBalancer`: 2055, 6343, 4739, and 514 for device syslog), `-ingest-metrics` (ClusterIP 9100), `-ingest-ring` (headless, TCP 9110: the hot ring the api's live tail reads from every replica) | See [Flow ingest and the load balancer](#flow-ingest-and-the-load-balancer) |
 | `api` | Deployment, HorizontalPodAutoscaler (2 to 6 replicas on CPU), PodDisruptionBudget | `-api` (ClusterIP 8080, also serves `/metrics`) | |
 | `alert` | Deployment, 1 replica | `-alert-metrics` (ClusterIP 9101) | Leader-elected through a ClickHouse lease; no HPA |
 | `snmp` | Deployment, 1 replica | `-snmp-metrics` (ClusterIP 9102) | Must stay at 1 replica, see below |

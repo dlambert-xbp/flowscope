@@ -28,6 +28,7 @@ import (
 	"github.com/dlambert-xbp/flowscope/internal/notifier"
 	"github.com/dlambert-xbp/flowscope/internal/obs"
 	"github.com/dlambert-xbp/flowscope/internal/rdns"
+	"github.com/dlambert-xbp/flowscope/internal/ringtail"
 	"github.com/dlambert-xbp/flowscope/internal/secrets"
 	"github.com/dlambert-xbp/flowscope/internal/services"
 	"github.com/dlambert-xbp/flowscope/internal/sessionsign"
@@ -211,6 +212,25 @@ func run() error {
 			store:   settingsStore.OIDC,
 			crypter: crypter,
 		},
+	}
+	// The live tail reads ingest's hot rings (internal/ringtail).
+	// FLOWSCOPE_INGEST_RING_URLS lists them: the compose default is the
+	// one ingest container; the Helm chart names a headless Service
+	// (dns+http://...) so every replica is read. "off": ClickHouse only.
+	ringTargets, err := ringtail.ParseTargets(envOr("FLOWSCOPE_INGEST_RING_URLS", defaultIngestRingURLs))
+	if err != nil {
+		return fmt.Errorf("FLOWSCOPE_INGEST_RING_URLS: %w", err)
+	}
+	if len(ringTargets) > 0 {
+		h.ringTail = ringtail.New(ringtail.Config{
+			Targets: ringTargets,
+			Query: func(ctx context.Context, limit int, f store.FlowFilter) ([]store.RecentFlow, error) {
+				return store.QueryRecentFlows(ctx, conn, limit, f)
+			},
+			Directory: func(ctx context.Context) (store.LiveTailDirectory, error) {
+				return store.QueryLiveTailDirectory(ctx, conn)
+			},
+		})
 	}
 	// Scan registry is in-memory and only useful when the credential
 	// store is wired (FLOWSCOPE_SNMP_KEY set). Without it, the scan
