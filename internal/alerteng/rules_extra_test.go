@@ -92,21 +92,121 @@ func TestInterfaceOperStatusChange_MinInterval(t *testing.T) {
 	}
 }
 
-func TestBuildUtilizationViolation_CriticalAtBump(t *testing.T) {
-	// 96% on a 1Gbps link, warn=80, crit=95 → critical
-	v := buildUtilizationViolation("10.0.0.2", 5, "Gi0/0/5", 1_000_000_000, 960_000_000, 96, 80, 95)
-	if v.Severity != SeverityCritical {
-		t.Errorf("severity = %q; want critical at pct >= crit threshold", v.Severity)
+// TestJudgeUtilization: each direction is judged on its own against the
+// full speed, and the busier one decides.
+func TestJudgeUtilization(t *testing.T) {
+	const gig = 1_000_000_000
+	cases := []struct {
+		name          string
+		in, out       uint64
+		speed         uint64
+		warnAt        int
+		critAt        int
+		fire          bool
+		dir           string
+		pct           int
+		inPct, outPct int
+		severity      string
+	}{
+		// The sum would read 120%; each direction is at 60%.
+		{"60/60 full duplex", 600_000_000, 600_000_000, gig, 80, 95, false, utilDirBoth, 60, 60, 60, ""},
+		{"60/60 at a 60 threshold", 600_000_000, 600_000_000, gig, 60, 95, true, utilDirBoth, 60, 60, 60, SeverityWarning},
+		// The sum over one speed would read 47%; inbound is at 90%.
+		{"90 in / 5 out", 900_000_000, 50_000_000, gig, 80, 95, true, utilDirIn, 90, 90, 5, SeverityWarning},
+		{"5 in / 96 out", 50_000_000, 960_000_000, gig, 80, 95, true, utilDirOut, 96, 5, 96, SeverityCritical},
+		{"exactly at the threshold", 800_000_000, 0, gig, 80, 95, true, utilDirIn, 80, 80, 0, SeverityWarning},
+		{"just under the threshold", 799_999_999, 0, gig, 80, 95, false, utilDirIn, 79, 79, 0, ""},
+		{"exactly at critical", 0, 950_000_000, gig, 80, 95, true, utilDirOut, 95, 0, 95, SeverityCritical},
+		// critical_bump_pct 0: never critical.
+		{"no escalation", 0, 999_000_000, gig, 80, 0, true, utilDirOut, 99, 0, 99, SeverityWarning},
+		{"unknown speed", gig, gig, 0, 80, 95, false, "", 0, 0, 0, ""},
+		// A mis-set ifSpeed reads over 100%: still judged.
+		{"over the speed", 0, 2 * gig, gig, 80, 95, true, utilDirOut, 200, 0, 200, SeverityCritical},
 	}
-	if v.Labels["pct"] != "96" {
-		t.Errorf("pct label = %q; want 96", v.Labels["pct"])
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, fire := judgeUtilization(tc.in, tc.out, tc.speed, tc.warnAt, tc.critAt)
+			if fire != tc.fire {
+				t.Fatalf("fire = %v, want %v (%+v)", fire, tc.fire, u)
+			}
+			if u.direction != tc.dir || u.pct != tc.pct || u.inPct != tc.inPct || u.outPct != tc.outPct {
+				t.Errorf("direction %q pct %d in %d out %d; want %q %d %d %d",
+					u.direction, u.pct, u.inPct, u.outPct, tc.dir, tc.pct, tc.inPct, tc.outPct)
+			}
+			if fire && u.severity != tc.severity {
+				t.Errorf("severity = %q, want %q", u.severity, tc.severity)
+			}
+		})
 	}
 }
 
-func TestBuildUtilizationViolation_WarnBelowBump(t *testing.T) {
-	v := buildUtilizationViolation("10.0.0.2", 5, "Gi0/0/5", 1_000_000_000, 850_000_000, 85, 80, 95)
+func TestPctOf_NoOverflow(t *testing.T) {
+	if got := pctOf(1<<63, 1<<62); got != 200 {
+		t.Errorf("pctOf(2^63, 2^62) = %d, want 200", got)
+	}
+	if got := pctOf(333, 1000); got != 33 {
+		t.Errorf("pctOf(333, 1000) = %d, want 33 (floor)", got)
+	}
+}
+
+func TestBuildUtilizationViolation_NamesTheDirection(t *testing.T) {
+	u, fire := judgeUtilization(900_000_000, 50_000_000, 1_000_000_000, 80, 95)
+	if !fire {
+		t.Fatal("90% inbound did not fire")
+	}
+	v := buildUtilizationViolation("10.0.0.2", 5, "Gi0/0/5", u, 80, 95)
 	if v.Severity != SeverityWarning {
 		t.Errorf("severity = %q; want warning between thresholds", v.Severity)
+	}
+	want := map[string]string{
+		"direction": "in", "pct": "90", "bps": "900000000",
+		"in_pct": "90", "out_pct": "5", "in_bps": "900000000", "out_bps": "50000000",
+		"if_speed_bps": "1000000000",
+	}
+	for k, w := range want {
+		if v.Labels[k] != w {
+			t.Errorf("label %s = %q, want %q", k, v.Labels[k], w)
+		}
+	}
+	if v.GroupKey != "util_10.0.0.2_5" {
+		t.Errorf("group key = %q", v.GroupKey)
+	}
+	if !strings.Contains(v.Title, "90% utilization inbound") {
+		t.Errorf("title %q does not name the inbound direction", v.Title)
+	}
+	if !strings.Contains(v.Body, "90% inbound") || !strings.Contains(v.Body, "5% outbound") {
+		t.Errorf("body %q does not give both directions", v.Body)
+	}
+
+	u, _ = judgeUtilization(0, 990_000_000, 1_000_000_000, 80, 0)
+	v = buildUtilizationViolation("10.0.0.2", 5, "", u, 80, 0)
+	if v.Severity != SeverityWarning || !strings.Contains(v.Body, "never critical") {
+		t.Errorf("critical_bump_pct 0: severity %q, body %q", v.Severity, v.Body)
+	}
+	if !strings.Contains(v.Title, "outbound") || !strings.Contains(v.Title, "ifindex 5") {
+		t.Errorf("title %q", v.Title)
+	}
+}
+
+// TestInterfaceUtilizationHigh_CriticalBump: critical_bump_pct reads as
+// on the device rules — an explicit 0 turns escalation off, unset is
+// the rule's own value, else 15.
+func TestInterfaceUtilizationHigh_CriticalBump(t *testing.T) {
+	cases := []struct {
+		name   string
+		params map[string]any
+		own    int
+		want   int
+	}{
+		{"explicit 0", map[string]any{"critical_bump_pct": float64(0)}, 15, 0},
+		{"explicit 5", map[string]any{"critical_bump_pct": float64(5)}, 15, 85},
+		{"unset, rule's own", map[string]any{}, 10, 90},
+		{"unset, no own", map[string]any{}, 0, 95},
+	}
+	for _, tc := range cases {
+		if got := criticalAt(tc.params, 80, tc.own, 15); got != tc.want {
+			t.Errorf("%s: critical at %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 

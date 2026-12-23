@@ -770,6 +770,19 @@ var (
 		[]string{"rule"},
 	)
 
+	// AlertUtilUnknownSpeedTotal counts interfaces the
+	// interface_utilization_high rule could not judge: counter traffic in
+	// its window, and no known speed (never walked by SNMP in the last 7
+	// days, or ifSpeed 0). One per interface per evaluation, so its rate
+	// is about the number of such interfaces times the evaluations per
+	// second.
+	AlertUtilUnknownSpeedTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "flowscope_alert_util_unknown_speed_total",
+			Help: "Interfaces with counter traffic that interface_utilization_high skipped because their speed is unknown or 0, counted once per evaluation.",
+		},
+	)
+
 	// AlertWriteFailuresTotal counts alert_events batches the engine
 	// failed to write (one per failed tick). The engine leaves its
 	// in-memory state as it was, so the next tick writes the same opens

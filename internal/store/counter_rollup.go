@@ -491,3 +491,116 @@ agg AS (
     GROUP BY exporter, ifindex
 )`
 }
+
+// Trailing-window counter reads (the alert rules').
+//
+// interface_utilization_high and interface_errors_rate judge each
+// interface on the step from its first to its last counter sample in a
+// trailing window: one value per counter at each end, nothing between.
+// The rollup holds exactly that per minute (the first and the last
+// sample, by time), so over whole minutes the first sample of the first
+// minute and the last sample of the last minute are the first and the
+// last sample of the range: the rollup and the samples give the same
+// two samples, values and times alike, for a range that starts on a
+// minute.
+//
+// A window of CounterRollupMinWindow or more therefore starts at the
+// minute its trailing start falls in (TrailingCounterWindow), at most
+// 59 s earlier, and is read from the rollup once the backfill covers
+// that minute, from the samples before, with the same start: the two
+// agree exactly. A shorter window keeps its exact start and reads the
+// samples: rounding it to the minute would stretch a 60 s window by up
+// to 59 s, and its few samples are a cheap read anyway.
+
+// CounterRollupMinWindow is the shortest trailing window read from the
+// rollup. At 5 minutes the start's rounding down to the minute adds at
+// most a fifth to the window.
+const CounterRollupMinWindow = 5 * time.Minute
+
+// CounterWindow says where a trailing-window counter read reads from.
+type CounterWindow struct {
+	// Start is the range's inclusive start. It is on a UTC minute
+	// whenever the window is CounterRollupMinWindow or more, whichever
+	// table is read, so both read the same samples.
+	Start time.Time
+	// Rollup is true when the range is read from the rollup.
+	Rollup bool
+}
+
+// TrailingCounterWindow is where a read of counters over the trailing
+// window ending at now reads from: the samples from now - window for a
+// window shorter than CounterRollupMinWindow; else from the start of
+// the minute now - window falls in, the rollup when the backfill covers
+// that minute (counterRollupCovers), the samples otherwise.
+func TrailingCounterWindow(ctx context.Context, conn driver.Conn, now time.Time, window time.Duration) (CounterWindow, error) {
+	start := now.Add(-window).UTC()
+	if window < CounterRollupMinWindow {
+		return CounterWindow{Start: start}, nil
+	}
+	start = start.Truncate(time.Minute)
+	rollup, err := counterRollupCovers(ctx, conn, TimeRange{From: start, To: now})
+	if err != nil {
+		return CounterWindow{}, err
+	}
+	return CounterWindow{Start: start, Rollup: rollup}, nil
+}
+
+// counterWindowCounters are the counters CounterWindowSQL returns, as
+// named in both tables (the rollup's first_<c> and last_<c>).
+var counterWindowCounters = []string{
+	"in_octets", "out_octets", "in_packets", "out_packets",
+	"in_errors", "out_errors", "in_discards", "out_discards",
+}
+
+// CounterWindowSQL is a query with one row per (exporter, ifindex) that
+// has a sample in the range starting at w.Start: the interface's first
+// and last sample in the range. Columns: exporter, ifindex, f_ts and
+// l_ts (the two samples' times; equal when the range holds one sample)
+// and, for each counter c of in_octets, out_octets, in_packets,
+// out_packets, in_errors, out_errors, in_discards and out_discards,
+// f_<c> and l_<c> (its value at each).
+//
+// It reads the rollup when w.Rollup, else the samples; the two give the
+// same rows for a range that starts on a minute (see above). where is
+// more predicate on exporter and ifindex, columns both tables have,
+// starting with " AND " (or empty). The query binds w.Start, then
+// where's arguments: append those after CounterWindowArgs(w).
+//
+// The range has no end: it runs to the newest sample, as a trailing
+// window does.
+func CounterWindowSQL(w CounterWindow, where string) string {
+	var b []byte
+	if w.Rollup {
+		b = append(b, `
+SELECT
+    exporter,
+    ifindex,
+    min(first_ts) AS f_ts,
+    max(last_ts)  AS l_ts`...)
+		for _, c := range counterWindowCounters {
+			b = append(b, ",\n    argMinMerge(first_"+c+") AS f_"+c+
+				",\n    argMaxMerge(last_"+c+") AS l_"+c...)
+		}
+		b = append(b, "\nFROM "+counterRollupTable+"\nWHERE bucket >= ?"+where+"\nGROUP BY exporter, ifindex"...)
+		return string(b)
+	}
+	b = append(b, `
+SELECT
+    exporter,
+    ifindex,
+    min(ts) AS f_ts,
+    max(ts) AS l_ts`...)
+	for _, c := range counterWindowCounters {
+		b = append(b, ",\n    argMin("+c+", ts) AS f_"+c+
+			",\n    argMax("+c+", ts) AS l_"+c...)
+	}
+	b = append(b, "\nFROM iface_counter_samples\nWHERE ts >= ?"+where+"\nGROUP BY exporter, ifindex"...)
+	return string(b)
+}
+
+// CounterWindowArgs is CounterWindowSQL's own argument: the start, in
+// whole seconds (a positional bind carries no more; a window of
+// CounterRollupMinWindow or more starts on a minute anyway).
+func CounterWindowArgs(w CounterWindow) []any {
+	return []any{w.Start.UTC().Truncate(time.Second)}
+}
