@@ -779,7 +779,7 @@ func availableRules() any {
 		{
 			"rule_id":     "interface_utilization_high",
 			"label":       "Interface utilization high",
-			"description": "Fires when an interface's recent throughput exceeds the configured percentage of ifSpeed.",
+			"description": "Fires when an interface's throughput in either direction, averaged over window_seconds, reaches threshold_pct of its speed. Inbound and outbound are judged separately, each against the full speed; the alert names the busier one. Critical at threshold_pct + critical_bump_pct; critical_bump_pct 0 keeps it at warning. Interfaces with no known speed are skipped and counted.",
 			"params": []map[string]any{
 				{"name": "threshold_pct", "kind": "int", "default": 80, "min": 1, "max": 100},
 				{"name": "critical_bump_pct", "kind": "int", "default": 15, "min": 0, "max": 50},

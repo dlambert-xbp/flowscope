@@ -74,3 +74,25 @@ func TestRetentionTargets_RollupFollowsCounters(t *testing.T) {
 		t.Errorf("ttlDays = %d, %v; want 30, true", days, ok)
 	}
 }
+
+// A trailing window shorter than CounterRollupMinWindow reads the samples
+// from its exact start without asking the backfill's progress (the nil
+// connection would fail if it did); the SQL reads the table chosen.
+func TestTrailingCounterWindow_ShortWindowReadsSamples(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 17, 42, 0, time.UTC)
+	w, err := TrailingCounterWindow(t.Context(), nil, now, 2*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Rollup || !w.Start.Equal(now.Add(-2*time.Minute)) {
+		t.Errorf("window = %+v; want the samples from %s", w, now.Add(-2*time.Minute))
+	}
+	if q := CounterWindowSQL(w, ""); !strings.Contains(q, "FROM iface_counter_samples") || strings.Contains(q, counterRollupTable) {
+		t.Errorf("samples query reads the wrong table:\n%s", q)
+	}
+	q := CounterWindowSQL(CounterWindow{Start: now, Rollup: true}, " AND ifindex = ?")
+	if !strings.Contains(q, "FROM "+counterRollupTable) || !strings.Contains(q, "argMaxMerge(last_out_discards) AS l_out_discards") ||
+		!strings.Contains(q, "WHERE bucket >= ? AND ifindex = ?") {
+		t.Errorf("rollup query:\n%s", q)
+	}
+}

@@ -273,18 +273,38 @@ func buildOperStatusViolation(exporter string, ifindex uint32, ifDescr, curr str
 
 /* ----------------------- InterfaceUtilizationHigh ----------------------- */
 
-// InterfaceUtilizationHigh fires when the trailing bps utilization on
-// an interface exceeds ThresholdPct of if_speed_bps. Bps comes from
-// successive iface_counter_samples diffs; speed comes from the latest
-// device_snmp_interfaces row.
+// InterfaceUtilizationHigh fires when an interface's trailing throughput
+// in either direction reaches ThresholdPct of its speed. Each direction
+// is judged on its own against if_speed_bps, which a full-duplex link
+// carries in each direction at once: a link at 60% in and 60% out is at
+// 60%, not 120%, and one at 90% in and 5% out is at 90%, not 47%. The
+// alert is the higher direction's, names it, and carries both
+// (judgeUtilization).
 //
-// Severity is dynamic: warning at ThresholdPct, critical at
-// ThresholdPct + CriticalBumpPct (default 15). Two thresholds in one
-// rule keeps the operator UI simple — one knob controls both.
+// Rates come from the interface counters (store.CounterWindowSQL): the
+// step from the first to the last sample in the trailing WindowSeconds,
+// divided by the longer of the window and the time between the two
+// samples. A window of store.CounterRollupMinWindow (5 min) or more
+// starts at the minute its start falls in and is read from the
+// per-minute rollup once the backfill covers it, from the samples before
+// that; a shorter one reads the samples from its exact start
+// (store.TrailingCounterWindow). Both give the same two samples.
+//
+//   - A counter that went back in the window (a reset or a wrap), in
+//     either direction, skips the interface for that evaluation, as it
+//     always has. One sample in the window is no step and no rate.
+//   - Speed is the newest walk's (device_snmp_interfaces_latest, last 7
+//     days). An interface with counter traffic and no known speed (never
+//     walked, or ifSpeed 0) cannot be judged: it is skipped and counted
+//     in flowscope_alert_util_unknown_speed_total.
+//   - Severity is warning at ThresholdPct and critical at ThresholdPct +
+//     critical_bump_pct (default 15); critical_bump_pct 0 keeps it at
+//     warning (paramCriticalBump), as on the device rules.
+//   - Hidden senders (store.SQLHiddenExporters) are left out.
 type InterfaceUtilizationHigh struct {
-	ThresholdPct     int
-	CriticalBumpPct  int
-	WindowSeconds    int // bps measurement window, default 300
+	ThresholdPct    int
+	CriticalBumpPct int
+	WindowSeconds   int // bps measurement window, default 300
 }
 
 func (InterfaceUtilizationHigh) ID() string              { return "interface_utilization_high" }
@@ -295,10 +315,16 @@ func (InterfaceUtilizationHigh) DefaultSeverity() string { return SeverityWarnin
 func (r InterfaceUtilizationHigh) DefaultClass() string { return alertclass.Default(r.ID()) }
 
 func (InterfaceUtilizationHigh) Runbook() string {
-	return "Fires when an interface's recent throughput exceeds the configured percentage of its " +
-		"link speed. Check for a heavy talker, a backup window, or a saturated uplink. Verify " +
-		"if_speed_bps in the SNMP snapshot is correct (mis-set ifSpeed on legacy devices makes the " +
-		"percentage unreliable)."
+	return "Fires when an interface's throughput in either direction, averaged over the last " +
+		"window_seconds (default 300), reaches threshold_pct of its link speed. Inbound and " +
+		"outbound are judged separately, each against the full speed, and the alert names the " +
+		"busier direction and gives both percentages. It is critical at threshold_pct + " +
+		"critical_bump_pct; critical_bump_pct 0 keeps it at warning. An interface whose speed is " +
+		"unknown (not walked by SNMP, or ifSpeed 0) is not judged and is counted in " +
+		"flowscope_alert_util_unknown_speed_total; a counter that went back in the window (a " +
+		"reboot or a wrap) skips the interface until the window is past it. Check for a heavy " +
+		"talker, a backup window, or a saturated uplink. Verify if_speed_bps in the SNMP snapshot " +
+		"is correct (a mis-set ifSpeed on legacy devices makes the percentage unreliable)."
 }
 func (r InterfaceUtilizationHigh) DefaultParams() map[string]any {
 	return map[string]any{
@@ -313,51 +339,62 @@ func (r InterfaceUtilizationHigh) Evaluate(ctx context.Context, conn driver.Conn
 }
 
 func (r InterfaceUtilizationHigh) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
-	threshold := paramInt(params, "threshold_pct", r.ThresholdPct)
-	if threshold <= 0 {
-		threshold = 80
-	}
-	bump := paramInt(params, "critical_bump_pct", r.CriticalBumpPct)
-	if bump <= 0 {
-		bump = 15
-	}
-	window := paramInt(params, "window_seconds", r.WindowSeconds)
+	return r.evaluateAt(ctx, conn, scope, params, time.Now())
+}
+
+// windowParam reads window_seconds, 300 when unset or not positive.
+func windowParam(params map[string]any, fallback int) int {
+	window := paramInt(params, "window_seconds", fallback)
 	if window <= 0 {
 		window = 300
 	}
-	// We compute bps as (latest_octets - earliest_octets) * 8 / window
-	// over the trailing window, then pct = bps * 100 / if_speed_bps.
-	// The join uses the latest snapshot per (exporter, ifindex), read
-	// from device_snmp_interfaces_latest (migration 000021) so a tick
-	// doesn't re-aggregate a week of walks. Counters can wrap on 32-bit interfaces but
-	// most modern gear exports 64-bit ifHC* so we treat negatives as
-	// "skip this interface" rather than complicate the SQL.
-	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
-	q := `
+	return window
+}
+
+// evaluateAt is EvaluateScoped with the window ending at now, read from
+// where store.TrailingCounterWindow says.
+func (r InterfaceUtilizationHigh) evaluateAt(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any, now time.Time) ([]Violation, error) {
+	window := windowParam(params, r.WindowSeconds)
+	cw, err := store.TrailingCounterWindow(ctx, conn, now, time.Duration(window)*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("interface_utilization_high: %w", err)
+	}
+	return r.evaluateWindow(ctx, conn, scope, params, cw)
+}
+
+// utilizationQuery is the rule's query over the counter window cw. It
+// binds the window in milliseconds, cw's own argument
+// (store.CounterWindowArgs), the scope arguments twice (counters, then
+// the speed) and threshold_pct.
+//
+// It returns the interfaces that may fire, with the rate of each
+// direction: those with traffic whose busier direction reaches the
+// threshold (bps * 100 >= threshold * speed is floor(bps * 100 / speed)
+// >= threshold, exactly), and those with traffic and no known speed,
+// for the count. judgeUtilization decides.
+func utilizationQuery(cw store.CounterWindow, scopeFrag string) string {
+	return `
 SELECT
-    IPv6NumToString(s.exporter) AS exporter_ip,
-    s.ifindex,
+    IPv6NumToString(c.exporter) AS exporter_ip,
+    c.ifindex,
     iface.if_descr,
     iface.if_speed_bps,
-    s.bps,
-    intDiv(s.bps * 100, iface.if_speed_bps) AS pct
+    c.in_bps,
+    c.out_bps
 FROM (
     SELECT
         exporter,
         ifindex,
-        intDiv(toInt64((argMax(in_octets, ts)  - argMin(in_octets, ts))
-                     + (argMax(out_octets, ts) - argMin(out_octets, ts))) * 8,
-               greatest(toInt64(?), 1)) AS bps
-    FROM iface_counter_samples
-    WHERE ts >= now() - INTERVAL ? SECOND` + scopeFrag + `
-    GROUP BY exporter, ifindex
-    -- latest < earliest means the counter reset (reboot) or wrapped in
-    -- the window: skip. max >= min would be a tautology and let a
-    -- reset produce a ~full-counter-range "delta".
-    HAVING argMax(in_octets, ts)  >= argMin(in_octets, ts)
-       AND argMax(out_octets, ts) >= argMin(out_octets, ts)
-) AS s
-INNER JOIN (
+        greatest(toInt64(?), date_diff('millisecond', f_ts, l_ts))   AS span_ms,
+        intDiv(toInt64(l_in_octets - f_in_octets) * 8000, span_ms)   AS in_bps,
+        intDiv(toInt64(l_out_octets - f_out_octets) * 8000, span_ms) AS out_bps
+    FROM (` + store.CounterWindowSQL(cw, `
+      AND exporter NOT IN (`+store.SQLHiddenExporters+`)`+scopeFrag) + `
+    )
+    -- A counter that went back (a reset or a wrap): skip the interface.
+    WHERE l_in_octets >= f_in_octets AND l_out_octets >= f_out_octets
+) AS c
+LEFT JOIN (
     SELECT
         exporter,
         ifindex,
@@ -367,72 +404,182 @@ INNER JOIN (
     WHERE polled_at >= now() - INTERVAL 7 DAY` + scopeFrag + `
     GROUP BY exporter, ifindex
 ) AS iface USING (exporter, ifindex)
-WHERE iface.if_speed_bps > 0
-  AND s.bps > 0
-HAVING pct >= ?`
-	args := []any{uint64(window), uint64(window)}
+WHERE (c.in_bps > 0 OR c.out_bps > 0)
+  AND (iface.if_speed_bps = 0
+       OR greatest(c.in_bps, c.out_bps) * 100 >= toInt64(?) * toInt64(iface.if_speed_bps))`
+}
+
+// evaluateWindow is the rule over the counter window cw. Tests call it
+// with either source to compare the two.
+func (r InterfaceUtilizationHigh) evaluateWindow(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any, cw store.CounterWindow) ([]Violation, error) {
+	threshold := paramInt(params, "threshold_pct", r.ThresholdPct)
+	if threshold <= 0 {
+		threshold = 80
+	}
+	critAt := criticalAt(params, threshold, r.CriticalBumpPct, 15)
+	window := windowParam(params, r.WindowSeconds)
+	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
+	args := []any{int64(window) * 1000}
+	args = append(args, store.CounterWindowArgs(cw)...)
 	args = append(args, scopeArgs...)
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(threshold))
-	rows, err := conn.Query(ctx, q, args...)
+	args = append(args, int64(threshold))
+	rows, err := conn.Query(ctx, utilizationQuery(cw, scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("interface_utilization_high: %w", err)
 	}
-	defer rows.Close()
-	var out []Violation
+	defer func() { _ = rows.Close() }()
+	var (
+		out     []Violation
+		unknown int
+	)
 	for rows.Next() {
 		var (
 			rawExporter, ifDescr string
 			ifindex              uint32
 			ifSpeedBps           uint64
-			bps                  int64
-			pct                  int64
+			inBps, outBps        int64
 		)
-		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &ifSpeedBps, &bps, &pct); err != nil {
+		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &ifSpeedBps, &inBps, &outBps); err != nil {
 			return nil, err
 		}
-		exporter := unmap4in6(rawExporter)
-		out = append(out, buildUtilizationViolation(
-			exporter, ifindex, ifDescr, ifSpeedBps, uint64(bps),
-			int(pct), threshold, threshold+bump,
-		))
+		if ifSpeedBps == 0 {
+			unknown++
+			continue
+		}
+		u, fire := judgeUtilization(nonNegative(inBps), nonNegative(outBps), ifSpeedBps, threshold, critAt)
+		if !fire {
+			continue
+		}
+		out = append(out, buildUtilizationViolation(unmap4in6(rawExporter), ifindex, ifDescr, u, threshold, critAt))
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if unknown > 0 {
+		obs.AlertUtilUnknownSpeedTotal.Add(float64(unknown))
+	}
+	return out, nil
 }
 
-func buildUtilizationViolation(
-	exporter string, ifindex uint32, ifDescr string,
-	ifSpeedBps, bps uint64, pct, warnAt, critAt int,
-) Violation {
+func nonNegative(n int64) uint64 {
+	if n < 0 {
+		return 0
+	}
+	return uint64(n)
+}
+
+// Directions a utilization alert can name.
+const (
+	utilDirIn   = "in"
+	utilDirOut  = "out"
+	utilDirBoth = "both" // the two are at the same percentage
+)
+
+// utilReading is one interface's utilization, each direction judged on
+// its own against the full speed.
+type utilReading struct {
+	speedBps      uint64
+	inBps, outBps uint64
+	inPct, outPct int
+	direction     string // utilDirIn, utilDirOut or utilDirBoth
+	pct           int    // the busier direction's percentage
+	bps           uint64 // the busier direction's rate
+	severity      string
+}
+
+// pctOf is floor(bps * 100 / speed), without overflowing for any bps.
+func pctOf(bps, speed uint64) int {
+	if speed == 0 {
+		return 0
+	}
+	return int(bps/speed*100 + bps%speed*100/speed)
+}
+
+// judgeUtilization judges an interface on the busier of its two
+// directions: it fires when that direction's percentage of speedBps is
+// at least warnAt, critical when it is at least critAt (critAt 0: never
+// critical). A speed of 0 (unknown) never fires.
+func judgeUtilization(inBps, outBps, speedBps uint64, warnAt, critAt int) (utilReading, bool) {
+	if speedBps == 0 {
+		return utilReading{}, false
+	}
+	u := utilReading{
+		speedBps: speedBps,
+		inBps:    inBps,
+		outBps:   outBps,
+		inPct:    pctOf(inBps, speedBps),
+		outPct:   pctOf(outBps, speedBps),
+	}
+	switch {
+	case u.inPct > u.outPct:
+		u.direction, u.pct, u.bps = utilDirIn, u.inPct, inBps
+	case u.outPct > u.inPct:
+		u.direction, u.pct, u.bps = utilDirOut, u.outPct, outBps
+	default:
+		u.direction, u.pct, u.bps = utilDirBoth, u.inPct, max(inBps, outBps)
+	}
+	if u.pct < warnAt {
+		return u, false
+	}
+	u.severity = SeverityWarning
+	if critAt > 0 && u.pct >= critAt {
+		u.severity = SeverityCritical
+	}
+	return u, true
+}
+
+// utilDirectionText is how the title names the busier direction.
+func utilDirectionText(d string) string {
+	switch d {
+	case utilDirIn:
+		return "inbound"
+	case utilDirOut:
+		return "outbound"
+	}
+	return "in both directions"
+}
+
+// buildUtilizationViolation formats a firing utilReading. warnAt and
+// critAt are the thresholds (critAt 0: never critical). The group key is
+// the one the rule has always used, so an alert opened before the rule
+// judged directions apart stays the same alert.
+func buildUtilizationViolation(exporter string, ifindex uint32, ifDescr string, u utilReading, warnAt, critAt int) Violation {
 	label := ifDescr
 	if label == "" {
 		label = fmt.Sprintf("ifindex %d", ifindex)
 	}
-	severity := SeverityWarning
-	if pct >= critAt {
-		severity = SeverityCritical
-	}
 	scope := fmt.Sprintf("%s · %s", exporter, label)
+	thresholds := fmt.Sprintf("%d%% warning / %d%% critical", warnAt, critAt)
+	if critAt <= 0 {
+		thresholds = fmt.Sprintf("%d%% warning, never critical", warnAt)
+	}
 	return Violation{
 		Scope:    scope,
 		GroupKey: fmt.Sprintf("util_%s_%d", exporter, ifindex),
 		Title: fmt.Sprintf(
-			"Interface %s on %s at %d%% utilization (%s of %s)",
-			label, exporter, pct, fmtBitsPerSec(bps), fmtBitsPerSec(ifSpeedBps),
+			"Interface %s on %s at %d%% utilization %s (%s of %s)",
+			label, exporter, u.pct, utilDirectionText(u.direction), fmtBitsPerSec(u.bps), fmtBitsPerSec(u.speedBps),
 		),
 		Body: fmt.Sprintf(
-			"Trailing utilization %d%% (%s) exceeds the threshold (%d%% warning / %d%% critical) "+
-				"for a link rated at %s. Investigate top talkers or check for unexpected traffic.",
-			pct, fmtBitsPerSec(bps), warnAt, critAt, fmtBitsPerSec(ifSpeedBps),
+			"Trailing utilization is %d%% inbound (%s) and %d%% outbound (%s) on a link rated at %s, "+
+				"each direction judged against the full speed. The busier one exceeds the threshold (%s). "+
+				"Investigate top talkers or check for unexpected traffic.",
+			u.inPct, fmtBitsPerSec(u.inBps), u.outPct, fmtBitsPerSec(u.outBps), fmtBitsPerSec(u.speedBps), thresholds,
 		),
-		Severity: severity,
+		Severity: u.severity,
 		Labels: map[string]string{
 			"exporter":     exporter,
 			"ifindex":      fmt.Sprintf("%d", ifindex),
 			"if_descr":     ifDescr,
-			"bps":          fmt.Sprintf("%d", bps),
-			"if_speed_bps": fmt.Sprintf("%d", ifSpeedBps),
-			"pct":          fmt.Sprintf("%d", pct),
+			"direction":    u.direction,
+			"bps":          fmt.Sprintf("%d", u.bps),
+			"pct":          fmt.Sprintf("%d", u.pct),
+			"in_bps":       fmt.Sprintf("%d", u.inBps),
+			"out_bps":      fmt.Sprintf("%d", u.outBps),
+			"in_pct":       fmt.Sprintf("%d", u.inPct),
+			"out_pct":      fmt.Sprintf("%d", u.outPct),
+			"if_speed_bps": fmt.Sprintf("%d", u.speedBps),
 		},
 	}
 }
@@ -444,6 +591,14 @@ func buildUtilizationViolation(
 // WindowSeconds exceeds ErrorsPerMin. Counter-sample driven; a noisy
 // interface generates a single sustained alert that auto-closes when
 // the rate drops.
+//
+// The counters are read as InterfaceUtilizationHigh reads them
+// (store.CounterWindowSQL, store.TrailingCounterWindow: the rollup for a
+// window of 5 minutes or more once the backfill covers it, else the
+// samples): the step from the first to the last sample, per minute of
+// the longer of the window and the time between the two. Any of the
+// four counters going back (a reset or a wrap) skips the interface.
+// Hidden senders (store.SQLHiddenExporters) are left out.
 type InterfaceErrorsRate struct {
 	WindowSeconds int
 	ErrorsPerMin  int
@@ -471,41 +626,48 @@ func (r InterfaceErrorsRate) Evaluate(ctx context.Context, conn driver.Conn) ([]
 }
 
 func (r InterfaceErrorsRate) EvaluateScoped(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any) ([]Violation, error) {
-	window := paramInt(params, "window_seconds", r.WindowSeconds)
-	if window <= 0 {
-		window = 300
+	return r.evaluateAt(ctx, conn, scope, params, time.Now())
+}
+
+// evaluateAt is EvaluateScoped with the window ending at now.
+func (r InterfaceErrorsRate) evaluateAt(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any, now time.Time) ([]Violation, error) {
+	window := windowParam(params, r.WindowSeconds)
+	cw, err := store.TrailingCounterWindow(ctx, conn, now, time.Duration(window)*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("interface_errors_rate: %w", err)
 	}
-	threshold := paramInt(params, "errors_per_min", r.ErrorsPerMin)
-	if threshold <= 0 {
-		threshold = 10
-	}
-	// Sum the deltas across all four counters, normalize to per-minute.
-	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
-	q := `
+	return r.evaluateWindow(ctx, conn, scope, params, cw)
+}
+
+// errorsRateQuery is the rule's query over the counter window cw. It
+// binds the window in milliseconds, cw's own argument, the scope
+// arguments twice (counters, then the name) and errors_per_min.
+func errorsRateQuery(cw store.CounterWindow, scopeFrag string) string {
+	return `
 SELECT
     IPv6NumToString(c.exporter) AS exporter_ip,
     c.ifindex,
     iface.if_descr,
     c.errs,
-    intDiv(c.errs * 60, greatest(toInt64(?), 1)) AS per_min
+    c.span_ms,
+    intDiv(c.errs * 60000, c.span_ms) AS per_min
 FROM (
     SELECT
         exporter,
         ifindex,
-        toInt64(
-            (argMax(in_errors, ts)    - argMin(in_errors, ts))    +
-            (argMax(out_errors, ts)   - argMin(out_errors, ts))   +
-            (argMax(in_discards, ts)  - argMin(in_discards, ts))  +
-            (argMax(out_discards, ts) - argMin(out_discards, ts))
-        ) AS errs
-    FROM iface_counter_samples
-    WHERE ts >= now() - INTERVAL ? SECOND` + scopeFrag + `
-    GROUP BY exporter, ifindex
-    -- latest < earliest = counter reset / wrap in window: skip.
-    HAVING argMax(in_errors, ts)    >= argMin(in_errors, ts)
-       AND argMax(out_errors, ts)   >= argMin(out_errors, ts)
-       AND argMax(in_discards, ts)  >= argMin(in_discards, ts)
-       AND argMax(out_discards, ts) >= argMin(out_discards, ts)
+        greatest(toInt64(?), date_diff('millisecond', f_ts, l_ts)) AS span_ms,
+        toInt64(l_in_errors - f_in_errors)
+          + toInt64(l_out_errors - f_out_errors)
+          + toInt64(l_in_discards - f_in_discards)
+          + toInt64(l_out_discards - f_out_discards) AS errs
+    FROM (` + store.CounterWindowSQL(cw, `
+      AND exporter NOT IN (`+store.SQLHiddenExporters+`)`+scopeFrag) + `
+    )
+    -- Any counter that went back (a reset or a wrap): skip the interface.
+    WHERE l_in_errors >= f_in_errors
+      AND l_out_errors >= f_out_errors
+      AND l_in_discards >= f_in_discards
+      AND l_out_discards >= f_out_discards
 ) AS c
 LEFT JOIN (
     SELECT
@@ -517,37 +679,51 @@ LEFT JOIN (
     GROUP BY exporter, ifindex
 ) AS iface USING (exporter, ifindex)
 WHERE c.errs > 0
-HAVING per_min >= ?`
-	args := []any{uint64(window), uint64(window)}
+  AND intDiv(c.errs * 60000, c.span_ms) >= toInt64(?)`
+}
+
+// evaluateWindow is the rule over the counter window cw.
+func (r InterfaceErrorsRate) evaluateWindow(ctx context.Context, conn driver.Conn, scope ScopeSelector, params map[string]any, cw store.CounterWindow) ([]Violation, error) {
+	window := windowParam(params, r.WindowSeconds)
+	threshold := paramInt(params, "errors_per_min", r.ErrorsPerMin)
+	if threshold <= 0 {
+		threshold = 10
+	}
+	scopeFrag, scopeArgs := scopeWhere("exporter", "ifindex", scope)
+	args := []any{int64(window) * 1000}
+	args = append(args, store.CounterWindowArgs(cw)...)
 	args = append(args, scopeArgs...)
 	args = append(args, scopeArgs...)
-	args = append(args, uint64(threshold))
-	rows, err := conn.Query(ctx, q, args...)
+	args = append(args, int64(threshold))
+	rows, err := conn.Query(ctx, errorsRateQuery(cw, scopeFrag), args...)
 	if err != nil {
 		return nil, fmt.Errorf("interface_errors_rate: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Violation
 	for rows.Next() {
 		var (
 			rawExporter, ifDescr string
 			ifindex              uint32
-			errs, perMin         int64
+			errs, spanMs, perMin int64
 		)
-		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &errs, &perMin); err != nil {
+		if err := rows.Scan(&rawExporter, &ifindex, &ifDescr, &errs, &spanMs, &perMin); err != nil {
 			return nil, err
 		}
-		exporter := unmap4in6(rawExporter)
 		out = append(out, buildErrorsRateViolation(
-			exporter, ifindex, ifDescr, uint64(errs), uint64(perMin), window, threshold,
+			unmap4in6(rawExporter), ifindex, ifDescr, nonNegative(errs), nonNegative(perMin),
+			int(spanMs/1000), threshold,
 		))
 	}
 	return out, rows.Err()
 }
 
+// buildErrorsRateViolation formats a violation. seconds is how long the
+// count is over: the window, or the time between the two samples when
+// that is longer (a window that starts on a minute).
 func buildErrorsRateViolation(
 	exporter string, ifindex uint32, ifDescr string,
-	totalErrs, perMin uint64, windowSeconds, thresholdPerMin int,
+	totalErrs, perMin uint64, seconds, thresholdPerMin int,
 ) Violation {
 	label := ifDescr
 	if label == "" {
@@ -559,13 +735,13 @@ func buildErrorsRateViolation(
 		GroupKey: fmt.Sprintf("errs_%s_%d", exporter, ifindex),
 		Title: fmt.Sprintf(
 			"Interface %s on %s: %d errors+discards/min (%d total in last %ds)",
-			label, exporter, perMin, totalErrs, windowSeconds,
+			label, exporter, perMin, totalErrs, seconds,
 		),
 		Body: fmt.Sprintf(
 			"Combined errors+discards rate (%d/min) on %s ifindex %d exceeds the configured "+
 				"threshold of %d/min over the last %d seconds. Likely physical-layer or "+
 				"congestion issue.",
-			perMin, exporter, ifindex, thresholdPerMin, windowSeconds,
+			perMin, exporter, ifindex, thresholdPerMin, seconds,
 		),
 		Severity: SeverityWarning,
 		Labels: map[string]string{

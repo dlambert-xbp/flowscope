@@ -135,8 +135,8 @@ func insertCounterSamples(ctx context.Context, t *testing.T, conn driver.Conn, r
 /* ----------------------- InterfaceUtilizationHigh ----------------------- */
 
 // TestEvaluator_InterfaceUtilizationHigh_FiresAboveThreshold seeds a
-// 1Gbps interface with counter samples showing a 950 Mbps load — above
-// the 80% default threshold AND above the 95% critical bump. We assert
+// 1Gbps interface with counter samples showing a 950 Mbps inbound load — above
+// the 80% default threshold AND at the 95% critical bump. We assert
 // the violation labels match and severity is critical.
 func TestEvaluator_InterfaceUtilizationHigh_FiresAboveThreshold(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -152,16 +152,16 @@ func TestEvaluator_InterfaceUtilizationHigh_FiresAboveThreshold(t *testing.T) {
 		{PolledAt: now.Add(-1 * time.Minute), Exporter: "10.0.0.1", IfIndex: 9, IfDescr: "Gi0/0/9", IfSpeedBps: 1_000_000_000, IfOperStatus: "up"},
 	})
 
-	// Counter samples over a 300s window: 950 Mbps avg.
-	// 950 Mbps × 300s = 285_000_000_000 bits = 35_625_000_000 bytes total.
-	// Split half in/half out: each direction deltas by ~17_812_500_000 octets.
+	// Counter samples over a 300s window: 950 Mbps inbound, 50 Mbps outbound.
+	// 950 Mbps × 300s = 285_000_000_000 bits = 35_625_000_000 bytes inbound.
+	// Each direction is judged against the full speed: inbound is at 95%.
 	// Anchor the oldest sample a couple of seconds inside the window so
 	// any drift between Go's `time.Now()` and CH's `now()` can't push
 	// it outside the WHERE clause.
-	const totalOctetsDelta uint64 = 35_625_000_000 / 2
+	const inDelta, outDelta uint64 = 35_625_000_000, 1_875_000_000
 	insertCounterSamples(ctx, t, h.Conn, []fixtureCounterSample{
 		{TS: now.Add(-295 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: 1_000_000, OutOctets: 1_000_000},
-		{TS: now.Add(-5 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: 1_000_000 + totalOctetsDelta, OutOctets: 1_000_000 + totalOctetsDelta},
+		{TS: now.Add(-5 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: 1_000_000 + inDelta, OutOctets: 1_000_000 + outDelta},
 	})
 
 	rule := InterfaceUtilizationHigh{ThresholdPct: 80, CriticalBumpPct: 15, WindowSeconds: 300}
@@ -186,6 +186,9 @@ func TestEvaluator_InterfaceUtilizationHigh_FiresAboveThreshold(t *testing.T) {
 	if v.GroupKey != "util_10.0.0.1_9" {
 		t.Errorf("group_key = %q; want util_10.0.0.1_9", v.GroupKey)
 	}
+	if v.Labels["direction"] != "in" || v.Labels["in_pct"] != "95" || v.Labels["out_pct"] != "5" {
+		t.Errorf("direction %q in_pct %q out_pct %q; want in, 95, 5", v.Labels["direction"], v.Labels["in_pct"], v.Labels["out_pct"])
+	}
 }
 
 // TestEvaluator_InterfaceUtilizationHigh_QuietBelowThreshold confirms
@@ -205,9 +208,9 @@ func TestEvaluator_InterfaceUtilizationHigh_QuietBelowThreshold(t *testing.T) {
 		{PolledAt: now.Add(-1 * time.Minute), Exporter: "10.0.0.1", IfIndex: 9, IfDescr: "Gi0/0/9", IfSpeedBps: 1_000_000_000, IfOperStatus: "up"},
 	})
 
-	// 100 Mbps over 300s on a 1Gbps link → 10% utilization. Well below
+	// 100 Mbps each way over 300s on a 1Gbps link → 10% in each direction. Well below
 	// the default 80% threshold.
-	const totalOctetsDelta uint64 = 100_000_000 * 300 / 8 / 2
+	const totalOctetsDelta uint64 = 100_000_000 * 300 / 8
 	insertCounterSamples(ctx, t, h.Conn, []fixtureCounterSample{
 		{TS: now.Add(-295 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: 0, OutOctets: 0},
 		{TS: now.Add(-5 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: totalOctetsDelta, OutOctets: totalOctetsDelta},
@@ -253,7 +256,7 @@ func TestEvaluator_InterfaceUtilizationHigh_ThresholdOverride(t *testing.T) {
 	insertIfaces(ctx, t, h.Conn, []fixtureIface{
 		{PolledAt: now.Add(-1 * time.Minute), Exporter: "10.0.0.1", IfIndex: 9, IfDescr: "Gi0/0/9", IfSpeedBps: 1_000_000_000, IfOperStatus: "up"},
 	})
-	// 100 Mbps on 1 Gbps link = 10% utilization, above the 5% override.
+	// 50 Mbps each way on a 1 Gbps link = 5% in each direction, at the 5% override.
 	const totalOctetsDelta uint64 = 100_000_000 * 300 / 8 / 2
 	insertCounterSamples(ctx, t, h.Conn, []fixtureCounterSample{
 		{TS: now.Add(-295 * time.Second), Exporter: "10.0.0.1", IfIndex: 9, InOctets: 0, OutOctets: 0},
