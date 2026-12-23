@@ -56,6 +56,8 @@ See [test/integration/README.md](test/integration/README.md) and [web/playwright
 
 ## Pull requests
 
+FlowScope is licensed under [Apache-2.0](LICENSE). By opening a pull request you agree that your contribution is licensed under it too (section 5 of the license).
+
 1. Branch from `main` and open the pull request against `main`.
 2. Keep it to one change, and say what you tested and what you could not.
 3. Third-party GitHub Actions are pinned to a full commit SHA with a version comment.

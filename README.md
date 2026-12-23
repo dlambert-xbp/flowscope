@@ -18,7 +18,7 @@
 [![ClickHouse](https://img.shields.io/badge/ClickHouse-24.10-FFCC01?logo=clickhouse&logoColor=black)](docker-compose.yml)
 [![Helm chart](https://img.shields.io/badge/Helm%20chart-0.1.0%20(untested)-0F1689?logo=helm&logoColor=white)](deploy/helm/flowscope)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#project-status)
-[![License](https://img.shields.io/badge/license-not%20yet%20chosen-lightgrey)](https://github.com/dlambert-xbp/flowscope/issues/77)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Open issues](https://img.shields.io/github/issues/dlambert-xbp/flowscope)](https://github.com/dlambert-xbp/flowscope/issues)
 
 </div>
@@ -418,7 +418,6 @@ Workflows run on every pull request and on pushes to `main`.
 
 | Issue | Topic |
 |---|---|
-| [#77](https://github.com/dlambert-xbp/flowscope/issues/77) | Choose and add a license |
 | [#78](https://github.com/dlambert-xbp/flowscope/issues/78) | Fail-closed API auth; resolve the auth token through `internal/secrets` |
 | [#79](https://github.com/dlambert-xbp/flowscope/issues/79) | Prove the Helm chart on a cluster (kind / AKS smoke test) |
 | [#80](https://github.com/dlambert-xbp/flowscope/issues/80) | TypeScript client generated from the OpenAPI spec (the spec and its contract test exist) |
@@ -453,4 +452,4 @@ Longer-term direction (multi-replica ClickHouse with Keeper, cold-tier storage, 
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by the author. Choosing one is tracked in [#77](https://github.com/dlambert-xbp/flowscope/issues/77).
+FlowScope is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attributions. Third-party dependencies keep their own licenses.
