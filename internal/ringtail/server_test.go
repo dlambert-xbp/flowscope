@@ -137,7 +137,8 @@ func TestHandler_BadAddressAndMethod(t *testing.T) {
 }
 
 func TestHandler_EpochsDiffer(t *testing.T) {
-	if NewHandler(record.NewRing(1)).Epoch() == NewHandler(record.NewRing(1)).Epoch() {
+	a, b := NewHandler(record.NewRing(1)), NewHandler(record.NewRing(1))
+	if a.Epoch() == b.Epoch() {
 		t.Fatal("two handlers drew the same epoch")
 	}
 }
